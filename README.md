@@ -307,11 +307,12 @@ The main keys are below, and `?` in the browser lists them all:
 * a delete with `R` is not atomic. It deletes the documents under the document in batches of 500, each document after
   the documents under it, and the document itself last, with the update time it was read with. The documents under a
   document that does not exist go too. The confirmation counts the documents deleted as it goes, and Ctrl-C stops the
-  delete once the batch in flight is answered;
+  delete once the batch in flight is answered. A second Ctrl-C stops waiting for that batch;
 * a delete with `R` first reads the document. When it changed since it was read, nothing is deleted, and the
   confirmation shows the delete over what the document holds now, as after a stale write;
 * a delete with `R` that stops or fails keeps the document, and the confirmation shows how many documents under it were
-  deleted. A stop leaves no document under one that was deleted, and `n` closes the confirmation;
+  deleted. A stop leaves no document under one that was deleted, and `n` closes the confirmation. After a second Ctrl-C
+  the batch in flight may still delete documents, the document itself among them, and `r` shows what stays;
 * `a` adds a field next to the one under the cursor or in the popup of its value, or inside the open map under the
   cursor or the map of a popup. On
   the `subcollections` row it adds a top-level field, so a document without fields gets its first one there. In an

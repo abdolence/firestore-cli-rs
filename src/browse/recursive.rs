@@ -475,22 +475,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batch_delete_whose_update_time_no_longer_holds_is_stale_and_deletes_nothing() {
-        let (db, root) = live_collection("batch-stale").await;
+    async fn the_delete_of_the_document_itself_that_finds_it_changed_is_stale_and_keeps_it() {
+        let (db, root) = live_collection("recursive-stale").await;
         let paths = [format!("{root}/top")];
         write_all(&db, &paths, "first").await;
         let delete = delete_of(&db, &paths[0]).await;
         write_all(&db, &paths, "second").await;
         let mut deletion = unstopped_deletion(&db).await;
-        let stale = Precondition {
-            condition_type: Some(ConditionType::UpdateTime(delete.update_time)),
-        };
 
-        let sent = deletion.send(vec![delete.document], Some(stale)).await;
+        let deleted = deletion.delete_top(delete).await;
         let exist = existing(&db, &paths).await;
         delete_all(&db, &paths).await;
 
-        assert!(matches!(sent, Err(Halt::Stale)), "{sent:?}");
+        assert!(matches!(deleted, Err(Halt::Stale)), "{deleted:?}");
         assert_eq!(exist, [true]);
     }
 

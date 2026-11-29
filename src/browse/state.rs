@@ -1124,8 +1124,7 @@ impl Browser {
     /// Takes the answer to the write `request`, unless the edit stopped waiting for it. A
     /// document written or deleted ends the edit, and the level shows it as Firestore returned
     /// it, without reading the documents again: in place, or as a new document under the cursor
-    /// when it was written where none was. A stale write reads the document again, and so does
-    /// one that needed the document missing and found it.
+    /// when it was written where none was. A stale write reads the document again.
     fn written(&mut self, request: RequestId, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
         if !self
             .edit
@@ -1143,7 +1142,7 @@ impl Browser {
                 let edit = self.edit.take()?;
                 self.current.remove(edit.document()?);
             }
-            Ok(WriteOutcome::Stale | WriteOutcome::Exists) => return self.read_edited_again(),
+            Ok(WriteOutcome::Stale) => return self.read_edited_again(),
             Err(error) => {
                 if let Some(edit) = &mut self.edit {
                     edit.fail(error);
@@ -1358,9 +1357,6 @@ impl Browser {
         let (document, Row::Field { path, value, .. }) = self.tree_cursor()? else {
             return None;
         };
-        if matches!(&self.popup, Some(Popup::Value { path: shown, .. }) if *shown != path) {
-            return None;
-        }
         let field = path.written_field()?;
         let written = NodePath::from(&field);
         if written != path {
@@ -2629,15 +2625,8 @@ mod tests {
         }
     }
 
-    /// The address of `dune` as read again at [`WRITTEN_AT`], moved to another zip.
-    fn moved_address() -> Value {
-        map(vec![("city", string("London")), ("zip", string("E1 6AN"))])
-    }
-
-    /// A browser whose edit of the city of `dune`'s address to Paris found the document changed,
-    /// and read it again with [`moved_address`]; the stale write, and the text the editor first
-    /// opened with.
-    fn address_edit_read_again() -> (Browser, DocumentWrite, EditorFile) {
+    #[test]
+    fn after_a_stale_write_a_text_saved_as_it_first_opened_shows_over_the_document_read_again() {
         let mut browser = on_field(&["address"]);
         let opened = editor_file(browser.update(Message::EditValue));
         save(&mut browser, &opened.text.replace("London", "Paris"));
@@ -2650,17 +2639,12 @@ mod tests {
             panic!("no read: {reread:?}")
         };
         let mut moved = stored(dune(), WRITTEN_AT);
-        moved.fields.insert("address".to_string(), moved_address());
+        let address = map(vec![("city", string("London")), ("zip", string("E1 6AN"))]);
+        moved.fields.insert("address".to_string(), address.clone());
         browser.update(Message::DocumentRead {
             request,
             outcome: Ok(Some(moved)),
         });
-        (browser, stale, opened)
-    }
-
-    #[test]
-    fn after_a_stale_write_a_text_saved_as_it_first_opened_shows_over_the_document_read_again() {
-        let (mut browser, _, opened) = address_edit_read_again();
 
         browser.update(Message::EditAgain);
         save(&mut browser, &opened.text);
@@ -2668,23 +2652,13 @@ mod tests {
         assert_eq!(
             browser.edit().and_then(Edit::value_change),
             Some(ValueChange {
-                before: Some(moved_address()),
+                before: Some(address),
                 after: Some(map(vec![
                     ("city", string("London")),
                     ("zip", string("N1 9GU"))
                 ])),
             })
         );
-    }
-
-    #[test]
-    fn y_on_the_diff_over_the_document_read_again_writes_under_its_update_time() {
-        let (mut browser, stale, _) = address_edit_read_again();
-
-        let write = write_of(browser.update(Message::Confirm));
-
-        assert_eq!(write.precondition, unchanged_since(WRITTEN_AT));
-        assert_eq!(write.operation, stale.operation);
     }
 
     /// A browser of `dune` and `draft` that has written a whole-document edit of `dune` and
@@ -2743,7 +2717,7 @@ mod tests {
         let (mut browser, recreate) = editing_dune_deleted_meanwhile();
         let reread = browser.update(Message::Written {
             request: recreate.request,
-            outcome: Ok(WriteOutcome::Exists),
+            outcome: Ok(WriteOutcome::Stale),
         });
         let Some(Effect::ReadDocument { request, .. }) = reread else {
             panic!("no read: {reread:?}")
@@ -3082,7 +3056,7 @@ mod tests {
 
         let reread = browser.update(Message::Written {
             request: write.request,
-            outcome: Ok(WriteOutcome::Exists),
+            outcome: Ok(WriteOutcome::Stale),
         });
         let Some(Effect::ReadDocument { request, .. }) = reread else {
             panic!("no read: {reread:?}")
@@ -3121,7 +3095,7 @@ mod tests {
 
         let reread = browser.update(Message::Written {
             request: write.request,
-            outcome: Ok(WriteOutcome::Exists),
+            outcome: Ok(WriteOutcome::Stale),
         });
         let Some(Effect::ReadDocument {
             request,

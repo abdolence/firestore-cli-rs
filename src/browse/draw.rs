@@ -1737,6 +1737,7 @@ mod tests {
         line_with(&deleting, "500 documents deleted so far");
         line_with(&deleting, "Ctrl-C stop");
         line_with(&stopping, "stopping after the request in flight");
+        line_with(&stopping, "Ctrl-C stop waiting");
         line_with(&stopped, "stopped after deleting 1000 documents under it");
         line_with(&stopped, "n close");
     }

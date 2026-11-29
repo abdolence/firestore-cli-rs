@@ -173,7 +173,12 @@ impl Browser {
 
         let mut hints = Vec::new();
         if edit.is_waiting() {
-            hints.push(Hint::new("Ctrl-C", "stop", 4));
+            let stopping = matches!(
+                confirmation.stage(),
+                Stage::DeletingRecursively(progress) if progress.stopping
+            );
+            let action = if stopping { "stop waiting" } else { "stop" };
+            hints.push(Hint::new("Ctrl-C", action, 4));
         } else if edit.is_gone() || recursive_delete_started {
             if confirmation.has_draft() {
                 hints.push(Hint::new("e", "edit", 2));
@@ -932,7 +937,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpKey {
                 keys: "Ctrl-C",
-                action: "stop waiting for the write, or stop a delete with R once its batch in flight is answered, else discard the change",
+                action: "stop waiting for the write, or stop a delete with R once its batch in flight is answered and, a second time, stop waiting for that batch, else discard the change",
             },
         ],
     },

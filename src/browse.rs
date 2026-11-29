@@ -650,7 +650,7 @@ impl DocumentsQuery {
 
 impl DocumentWrite {
     /// Sends the write. A precondition that does not hold is the outcome [`WriteOutcome::Stale`],
-    /// or [`WriteOutcome::Exists`] for one that needs the document missing, not a failure.
+    /// not a failure.
     async fn send(self, db: &FirestoreDb) -> FsqResult<WriteOutcome> {
         let name = DocumentName::split(&self.document);
         let precondition = self.precondition;
@@ -687,8 +687,9 @@ impl DocumentWrite {
                 .map(|()| WriteOutcome::Deleted),
         };
         match sent {
-            Err(error) if is_failed_precondition(&error) => Ok(WriteOutcome::Stale),
-            Err(error) if is_existing_document(&error) => Ok(WriteOutcome::Exists),
+            Err(error) if is_failed_precondition(&error) || is_existing_document(&error) => {
+                Ok(WriteOutcome::Stale)
+            }
             sent => Ok(sent?),
         }
     }
@@ -1373,7 +1374,7 @@ mod tests {
             .expect("the document is deleted");
 
         assert!(
-            matches!(outcome, Some(Ok(WriteOutcome::Exists))),
+            matches!(outcome, Some(Ok(WriteOutcome::Stale))),
             "{outcome:?}"
         );
         let unchanged = unchanged.expect("a read").expect("the document");
