@@ -50,10 +50,10 @@ impl Change {
     }
 }
 
-/// One document being changed, from the moment an editor opens on it, or `d` asks to delete,
-/// until the change is written or discarded. The document as last read stays here through the
-/// editor, the confirmation and every read again, so that the diff shown and the precondition of
-/// the next write are both of the latest read.
+/// One document being changed, from the moment an editor opens on it, `d` asks to delete or a
+/// field `a` adds gets its type, until the change is written or discarded. The document as last
+/// read stays here through the editor, the confirmation and every read again, so that the diff
+/// shown and the precondition of the next write are both of the latest read.
 #[derive(Debug)]
 pub struct Edit {
     /// The full resource name of the document.
@@ -231,6 +231,22 @@ impl Edit {
             self.confirmation().map(Confirmation::stage),
             Some(Stage::Writing(waited) | Stage::Reading(waited)) if *waited == request
         )
+    }
+
+    /// The field the change gives a value, while the document as last read does not have it.
+    pub fn added_field(&self) -> Option<&MaskPath> {
+        let Change::Field {
+            path,
+            value: Some(_),
+        } = &self.confirmation()?.change
+        else {
+            return None;
+        };
+        let read = self.read.as_ref()?;
+        NodePath::from(path)
+            .value_in(read)
+            .is_none()
+            .then_some(path)
     }
 
     /// Whether the document no longer exists, so that the change has nothing to be written to.

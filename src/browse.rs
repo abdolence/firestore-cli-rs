@@ -9,6 +9,7 @@ mod external;
 mod fixtures;
 mod hex;
 mod matching;
+mod new_field;
 mod state;
 mod tree;
 mod write;
@@ -155,17 +156,18 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
     effect
 }
 
-/// What `key` asks of the browser in `mode`: while the filter or a value is being edited, a typed
-/// character goes into it, a popup takes no key but Esc, Ctrl-C, `y` and `Y`, which copy, and `e`
-/// and `E`, which edit the value it shows, a confirmation no key but `y`, `e`, `n`, Esc and
-/// Ctrl-C, and the error of a text the external editor saved no key but `e`, `n`, Esc and Ctrl-C.
-/// A letter with Ctrl is a key of its own, which does nothing unless it is bound, as Ctrl-C is.
-/// Raw mode delivers Ctrl-C as a key rather than a signal.
+/// What `key` asks of the browser in `mode`: while the filter, a value or the name of a new field
+/// is being edited, a typed character goes into it, a popup takes no key but Esc, Ctrl-C, `y` and
+/// `Y`, which copy, `e` and `E`, which edit the value it shows, and `a`, which adds a field to it,
+/// the list of types of a new field no key but the moves, Enter, Esc and Ctrl-C, a confirmation
+/// no key but `y`, `e`, `n`, Esc and Ctrl-C, and the error of a text the external editor saved no
+/// key but `e`, `n`, Esc and Ctrl-C. A letter with Ctrl is a key of its own, which does nothing
+/// unless it is bound, as Ctrl-C is. Raw mode delivers Ctrl-C as a key rather than a signal.
 fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let boxed = matches!(
         mode,
-        Mode::Popup | Mode::Confirmation | Mode::ExternalEditor
+        Mode::Popup | Mode::Confirmation | Mode::ExternalEditor | Mode::FieldType
     );
     match key.code {
         KeyCode::Char('c') if control => return Some(Message::Interrupt),
@@ -181,13 +183,32 @@ fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
             KeyCode::Char('Y') if !control => Some(Message::Copy(Copied::Path)),
             KeyCode::Char('e') if !control => Some(Message::EditValue),
             KeyCode::Char('E') if !control => Some(Message::EditExternally),
+            KeyCode::Char('a') if !control => Some(Message::AddField),
             _ => None,
         },
         Mode::Confirmation => confirmation_message_for(key, control),
         Mode::ExternalEditor => rejected_text_message_for(key, control),
         Mode::FilterEditor => filter_message_for(key, control),
         Mode::ValueEditor => value_message_for(key, control),
+        Mode::FieldName => field_name_message_for(key, control),
+        Mode::FieldType => field_type_message_for(key, page_rows),
         Mode::Panes => pane_message_for(key, control, page_rows),
+    }
+}
+
+fn field_name_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::SubmitFieldName),
+        KeyCode::Esc => Some(Message::CancelNewField),
+        _ => line_edit_for(key, control).map(Message::Edit),
+    }
+}
+
+fn field_type_message_for(key: KeyEvent, page_rows: usize) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::PickFieldType),
+        KeyCode::Esc => Some(Message::CancelNewField),
+        _ => movement_for(key, page_rows).map(Message::Move),
     }
 }
 
@@ -266,6 +287,7 @@ fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Me
         KeyCode::Char('e') => Message::EditValue,
         KeyCode::Char('E') => Message::EditExternally,
         KeyCode::Char('d') => Message::Delete,
+        KeyCode::Char('a') => Message::AddField,
         KeyCode::Char('y') => Message::Copy(Copied::Value),
         KeyCode::Char('Y') => Message::Copy(Copied::Path),
         KeyCode::Char('r') => Message::Reload,
@@ -1106,6 +1128,38 @@ mod tests {
 
         assert!(opens_the_editor(from_popup));
         assert!(browser.popup().is_none());
+    }
+
+    #[test]
+    fn esc_at_each_step_of_a_new_field_writes_nothing() {
+        let name = [KeyCode::Char('a')];
+        let field_type = [KeyCode::Char('a'), KeyCode::Char('n'), KeyCode::Enter];
+        let integer = [&field_type[..], &[KeyCode::Down, KeyCode::Enter]].concat();
+        let confirmation = [&integer[..], &[KeyCode::Char('7'), KeyCode::Enter]].concat();
+        let steps = [
+            (&name[..], Mode::FieldName),
+            (&field_type[..], Mode::FieldType),
+            (&integer[..], Mode::ValueEditor),
+            (&confirmation[..], Mode::Confirmation),
+        ];
+
+        for (keys, step) in steps {
+            let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+            press(&mut browser, &mut viewport, KeyCode::Tab);
+            let effects: Vec<_> = keys
+                .iter()
+                .map(|key| press(&mut browser, &mut viewport, *key))
+                .collect();
+            let reached = browser.mode();
+
+            let escaped = press(&mut browser, &mut viewport, KeyCode::Esc);
+
+            assert_eq!(reached, step);
+            assert!(effects.iter().all(Option::is_none), "{step:?}: {effects:?}");
+            assert_eq!(escaped, None, "{step:?}");
+            assert_eq!(browser.mode(), Mode::Panes, "{step:?}");
+            assert!(browser.edit().is_none() && browser.new_field().is_none());
+        }
     }
 
     #[cfg(feature = "ci-live")]

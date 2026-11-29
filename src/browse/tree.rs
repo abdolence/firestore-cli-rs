@@ -122,6 +122,33 @@ impl MaskPath {
             HashMap::from([(name.clone(), map)])
         })
     }
+
+    /// The fields this field is one of.
+    pub fn parent(&self) -> FieldParent {
+        match self.0.split_last() {
+            Some((_, [])) | None => FieldParent::Document,
+            Some((_, names)) => FieldParent::Map(Self(names.to_vec())),
+        }
+    }
+}
+
+/// The fields a field is one of: the document's own, or those of a map outside every array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldParent {
+    Document,
+    Map(MaskPath),
+}
+
+impl FieldParent {
+    /// The path of the field `name` among these fields.
+    pub fn field(&self, name: &str) -> MaskPath {
+        let mut names = match self {
+            Self::Document => Vec::new(),
+            Self::Map(map) => map.0.clone(),
+        };
+        names.push(name.to_string());
+        MaskPath(names)
+    }
 }
 
 impl From<&MaskPath> for NodePath {
@@ -358,6 +385,21 @@ impl Tree {
         self.cursor = same
             .unwrap_or(self.cursor)
             .min(rows.len().saturating_sub(1));
+    }
+
+    /// Opens the maps on the way to the value at `path` and puts the cursor on its row, where
+    /// `document` has one.
+    pub fn reveal(&mut self, document: &FirestoreDocument, path: &NodePath) {
+        for len in 1..path.0.len() {
+            self.expanded.insert(NodePath(path.0[..len].to_vec()));
+        }
+        let row = self
+            .rows(document)
+            .iter()
+            .position(|row| matches!(row, Row::Field { path: at, .. } if at == path));
+        if let Some(row) = row {
+            self.cursor = row;
+        }
     }
 
     pub fn cursor_row<'a>(&'a self, document: &'a FirestoreDocument) -> Option<Row<'a>> {

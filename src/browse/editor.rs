@@ -294,6 +294,17 @@ impl ValueEditor {
         })
     }
 
+    /// An editor of a value of `kind` for the field at `path`, which the document does not have
+    /// yet, with no text.
+    pub fn empty(path: MaskPath, kind: ScalarKind) -> Self {
+        Self {
+            path,
+            kind,
+            line: LineEditor::from(""),
+            error: None,
+        }
+    }
+
     pub fn path(&self) -> &MaskPath {
         &self.path
     }
@@ -335,7 +346,7 @@ impl ValueEditor {
 /// The types of value the one-line editor edits, each read back from the text the tree shows of
 /// it.
 #[derive(Debug)]
-enum ScalarKind {
+pub enum ScalarKind {
     /// A string without control characters, which the tree shows as it is.
     String,
     Integer,

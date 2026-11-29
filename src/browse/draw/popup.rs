@@ -1,9 +1,10 @@
 use super::footer::{Hint, Hints};
-use super::{PopupScroll, Viewport};
+use super::{PopupScroll, Viewport, CURSOR_BAR, SELECTION_MARKER};
 use crate::browse::external::ExternalDraft;
 use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
+use crate::browse::new_field::FieldType;
 use crate::browse::state::{Browser, EditorChoice, Popup};
-use crate::browse::tree::{Listing, NodePath};
+use crate::browse::tree::{Listing, MaskPath, NodePath};
 use crate::browse::write::{Change, Confirmation, Edit, Note, Stage, ValueChange};
 use crate::errors::FsqError;
 use crate::field_path::FieldPath;
@@ -14,7 +15,7 @@ use firestore::{FirestoreDb, FirestoreVector};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, HighlightSpacing, List, ListState, Paragraph};
 use ratatui::Frame;
 use similar::{ChangeTag, TextDiff};
 use std::borrow::Cow;
@@ -64,6 +65,9 @@ impl Browser {
         }
         if self.edits_at_cursor(EditorChoice::Fitting) {
             hints.push(Hint::new("e", "edit", 1));
+        }
+        if self.new_field_parent().is_some() {
+            hints.push(Hint::new("a", "add", 1));
         }
         hints.push(Hint::new("Esc", "close", 3));
         draw_box(frame, body, viewport, title, text, hints);
@@ -202,6 +206,49 @@ impl Browser {
         );
     }
 
+    /// Draws the list of types of the new field at `path` over `body`, with the cursor on
+    /// `selected`, scrolled to keep it in view.
+    pub(super) fn draw_type_list(
+        &self,
+        frame: &mut Frame,
+        path: &MaskPath,
+        selected: FieldType,
+        body: Rect,
+        viewport: &mut Viewport,
+    ) {
+        let title = PopupTitle {
+            name: FieldPath::from(&NodePath::from(path)).to_string(),
+            details: vec!["type".to_string()],
+        };
+        let hints = vec![
+            Hint::new("↑↓", "move", 1),
+            Hint::new("Enter", "pick", 3),
+            Hint::new("Esc", "cancel", 2),
+        ];
+        let names: Vec<String> = FieldType::ALL.iter().map(ToString::to_string).collect();
+        let marker = Span::from(SELECTION_MARKER).width();
+        let widest = names
+            .iter()
+            .map(|name| marker + Span::from(name.as_str()).width())
+            .max()
+            .unwrap_or_default();
+        let inner_width = box_width(body, widest, &title, &hints);
+        let (area, rows) = box_area(body, inner_width, names.len());
+        viewport.page_rows = rows;
+        let position = FieldType::ALL.iter().position(|listed| *listed == selected);
+        let list = List::new(names)
+            .block(box_block(&title, hints, inner_width))
+            .highlight_style(CURSOR_BAR)
+            .highlight_symbol(SELECTION_MARKER)
+            .highlight_spacing(HighlightSpacing::Always);
+        frame.render_widget(Clear, area);
+        frame.render_stateful_widget(
+            list,
+            area,
+            &mut ListState::default().with_selected(position),
+        );
+    }
+
     /// The path of the document `edit` changes, from the root of the database.
     fn edited_document_path(&self, edit: &Edit) -> String {
         FirestoreDb::relative_document_name(self.documents_path(), edit.document()).to_string()
@@ -219,19 +266,9 @@ fn draw_box(
     text: PopupText,
     mut hints: Vec<Hint>,
 ) {
-    let most = usize::from(body.width).saturating_sub(2 * POPUP_MARGIN + 2);
-    let hints_width = usize::from(Hints(hints.clone()).columns()) + 2;
-    let inner_width = text
-        .natural_width()
-        .max(title.width())
-        .max(hints_width)
-        .min(most);
+    let inner_width = box_width(body, text.natural_width(), &title, &hints);
     let lines = text.lines(inner_width);
-    let rows = lines.len().min(usize::from(body.height).saturating_sub(2));
-    let area = body.centered(
-        Constraint::Length(u16::try_from(inner_width + 2).unwrap_or(u16::MAX)),
-        Constraint::Length(u16::try_from(rows + 2).unwrap_or(u16::MAX)),
-    );
+    let (area, rows) = box_area(body, inner_width, lines.len());
     let last_top = lines.len() - rows;
     let scroll = viewport.popup.get_or_insert_with(PopupScroll::default);
     scroll.top = scroll.top.min(last_top);
@@ -242,16 +279,41 @@ fn draw_box(
     if last_top > 0 {
         hints.insert(0, Hint::new("↑↓", "scroll", 1));
     }
-    let mut hints = Hints(hints).fitted(inner_width.saturating_sub(2)).line();
-    hints.spans.insert(0, Span::from(" "));
-    hints.spans.push(Span::from(" "));
-    let block = Block::bordered()
-        .title(title.line(inner_width))
-        .title_bottom(hints)
-        .border_style(Style::new().cyan());
+    let block = box_block(&title, hints, inner_width);
     let shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+/// The columns inside a box over `body` that holds text `natural_width` columns wide, `title`
+/// and `hints`: as wide as the widest of them, inside the panes.
+fn box_width(body: Rect, natural_width: usize, title: &PopupTitle, hints: &[Hint]) -> usize {
+    let most = usize::from(body.width).saturating_sub(2 * POPUP_MARGIN + 2);
+    let hints_width = usize::from(Hints(hints.to_vec()).columns()) + 2;
+    natural_width.max(title.width()).max(hints_width).min(most)
+}
+
+/// The area of a box in the middle of `body`, `inner_width` columns inside, for `lines` lines of
+/// text, and how many of them show inside the panes.
+fn box_area(body: Rect, inner_width: usize, lines: usize) -> (Rect, usize) {
+    let rows = lines.min(usize::from(body.height).saturating_sub(2));
+    let area = body.centered(
+        Constraint::Length(u16::try_from(inner_width + 2).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(rows + 2).unwrap_or(u16::MAX)),
+    );
+    (area, rows)
+}
+
+/// The border of a box `inner_width` columns inside, with `title` on top and as many of `hints`
+/// as fit at the bottom.
+fn box_block(title: &PopupTitle, hints: Vec<Hint>, inner_width: usize) -> Block<'static> {
+    let mut hints = Hints(hints).fitted(inner_width.saturating_sub(2)).line();
+    hints.spans.insert(0, Span::from(" "));
+    hints.spans.push(Span::from(" "));
+    Block::bordered()
+        .title(title.line(inner_width))
+        .title_bottom(hints)
+        .border_style(Style::new().cyan())
 }
 
 /// The value before and after a change as a line diff: the lines both share dim, the others
@@ -618,6 +680,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 action: "delete the field under the cursor, or from the documents, the document, once confirmed; an element of an array is not deleted alone",
             },
             HelpKey {
+                keys: "a",
+                action: "add a field beside the one under the cursor, or inside the open map under it: its name, its type, then its value; not in an array",
+            },
+            HelpKey {
                 keys: "r",
                 action: "read the documents again with their filter",
             },
@@ -694,6 +760,27 @@ const HELP_SECTIONS: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "New field",
+        keys: &[
+            HelpKey {
+                keys: "Enter",
+                action: "go on from the name to the list of types, and from the type to the value",
+            },
+            HelpKey {
+                keys: "↑ ↓  k j",
+                action: "choose the type",
+            },
+            HelpKey {
+                keys: "Esc",
+                action: "drop the field and write nothing",
+            },
+            HelpKey {
+                keys: "other keys",
+                action: "edit the name as in the filter editor",
+            },
+        ],
+    },
+    HelpSection {
         title: "Confirmation",
         keys: &[
             HelpKey {
@@ -753,6 +840,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpKey {
                 keys: "e E",
                 action: "edit the value, as e and E do in the tree",
+            },
+            HelpKey {
+                keys: "a",
+                action: "add a field to the map",
             },
             HelpKey {
                 keys: "Esc",

@@ -1,9 +1,10 @@
 use super::Viewport;
 use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
+use crate::browse::new_field::{NewField, NewFieldStep};
 use crate::browse::state::{
     Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, BROWSE_DOCUMENT_LIMIT,
 };
-use crate::browse::tree::{NodePath, Row};
+use crate::browse::tree::{FieldParent, NodePath, Row};
 use crate::browse::write::Edit;
 use crate::errors::FsqError;
 use crate::field_path::FieldPath;
@@ -21,16 +22,24 @@ const FILTER_PROMPT: &str = "/ ";
 /// What the filter editor shows while it is empty.
 const FILTER_PLACEHOLDER: &str = "WHERE … ORDER BY … LIMIT …";
 
+/// What the prompt for the name of a new field starts with, before the path of the map it goes
+/// in.
+const NEW_FIELD_PROMPT: &str = "new field ";
+
+/// What the prompt for the name of a new field shows while the name is empty.
+const NEW_FIELD_PLACEHOLDER: &str = "name";
+
 const HINT_SEPARATOR: &str = " · ";
 
 impl Browser {
-    /// Draws the value editor or the filter editor while one is open, else the keys after the
-    /// note of a copy. A popup or a confirmation over the panes keeps its own keys, and only the
-    /// stop of a load shows here, beside an editor without its cursor.
+    /// Draws the value editor, the prompt for the name of a new field or the filter editor while
+    /// one is open, else the keys after the note of a copy. A popup, a list of types or a
+    /// confirmation over the panes keeps its own keys, and only the stop of a load shows here,
+    /// beside an editor without its cursor.
     pub(super) fn draw_footer(&self, frame: &mut Frame, area: Rect, viewport: &mut Viewport) {
         let boxed = matches!(
             self.mode(),
-            Mode::Popup | Mode::Confirmation | Mode::ExternalEditor
+            Mode::Popup | Mode::Confirmation | Mode::ExternalEditor | Mode::FieldType
         );
         if let Some(editor) = self.edit().and_then(Edit::value_editor) {
             let hints = Hints(vec![
@@ -50,6 +59,33 @@ impl Browser {
                 frame.set_cursor_position(cursor);
             }
             return;
+        }
+        if let Some(new_field) = self.new_field() {
+            if let NewFieldStep::Naming { line, .. } = new_field.step() {
+                let hints = Hints(vec![
+                    Hint::new("Enter", "next", 2),
+                    Hint::new("Esc", "cancel", 1),
+                ]);
+                let prompt = match new_field.parent() {
+                    FieldParent::Document => NEW_FIELD_PROMPT.to_string(),
+                    FieldParent::Map(map) => {
+                        format!(
+                            "{NEW_FIELD_PROMPT}{}.",
+                            FieldPath::from(&NodePath::from(map))
+                        )
+                    }
+                };
+                let decorations = Decorations {
+                    prompt: &prompt,
+                    placeholder: Some(NEW_FIELD_PLACEHOLDER),
+                    ghost: None,
+                };
+                let cursor = line.draw(frame, area, viewport, decorations, hints);
+                if !boxed {
+                    frame.set_cursor_position(cursor);
+                }
+                return;
+            }
         }
         match (self.filter_editor(), boxed) {
             (Some(editor), _) => {
@@ -93,6 +129,9 @@ impl Browser {
         if self.deletion_at_cursor().is_some() {
             hints.push(Hint::new("d", "delete", 2));
         }
+        if self.new_field_parent().is_some() {
+            hints.push(Hint::new("a", "add", 2));
+        }
         if self.has_parent() {
             hints.push(Hint::new("Esc", "back", 7));
         }
@@ -113,14 +152,15 @@ impl Browser {
     }
 
     /// The error under the footer, wrapped at words to `width` columns: of the text the value
-    /// editor could not read, else the one Ctrl-G shows whole. A new filter that failed shows its
-    /// error only under the editor: under the keys, it would sit beside the documents and the
-    /// header of the filter before.
+    /// editor could not read or the name of a new field that was refused, else the one Ctrl-G
+    /// shows whole. A new filter that failed shows its error only under the editor: under the
+    /// keys, it would sit beside the documents and the header of the filter before.
     pub(super) fn footer_error(&self, width: usize) -> Vec<Line<'static>> {
         let rejected = self
             .edit()
             .and_then(Edit::value_editor)
-            .and_then(ValueEditor::error);
+            .and_then(ValueEditor::error)
+            .or_else(|| self.new_field().and_then(NewField::error));
         if let Some(error) = rejected {
             return error.footer_lines(width);
         }

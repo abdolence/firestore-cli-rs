@@ -94,6 +94,8 @@ pub enum FsqError {
     #[error(transparent)]
     InvalidEditedText(InvalidEditedText),
     #[error(transparent)]
+    InvalidFieldName(InvalidFieldName),
+    #[error(transparent)]
     EditorFailed(EditorFailed),
     #[error(transparent)]
     InputsFailed(InputsFailed),
@@ -351,6 +353,15 @@ pub enum InvalidEditedText {
     NotHexDump(#[from] InvalidHexDump),
     #[error("`__name__` is {edited}, not {read}: an edit keeps the ID, and D copies a document under a new one")]
     Renamed { read: String, edited: String },
+}
+
+/// A name the browser does not give a field it adds.
+#[derive(Debug, Error)]
+pub enum InvalidFieldName {
+    #[error("a field needs a name")]
+    Empty,
+    #[error("`{field}` exists already")]
+    Taken { field: String },
 }
 
 /// A line of a hex dump that does not read as bytes.

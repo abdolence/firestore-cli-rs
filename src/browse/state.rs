@@ -1,6 +1,7 @@
 use super::editor::{FilterEditor, FilterHistory, LineEdit, LineEditor, Recall, ValueEditor};
 use super::external::{EditorFile, EditorOutcome, ExternalDraft};
-use super::tree::{Expansion, Fold, Listing, MaskPath, NodePath, Row, Tree};
+use super::new_field::{NewField, NewFieldStep};
+use super::tree::{Expansion, FieldParent, Fold, Listing, MaskPath, NodePath, Row, Tree};
 use super::write::{Change, Confirmation, DocumentWrite, Draft, Edit, Step, WriteOutcome};
 use super::BrowseTarget;
 use crate::describe::CollectionPath;
@@ -8,7 +9,7 @@ use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
-use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument};
+use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreVector};
 use sqlparser::ast::{self, Expr, LimitClause, OrderByKind, Query, Statement, ValueWithSpan};
 use sqlparser::dialect::BigQueryDialect;
 use sqlparser::parser::Parser;
@@ -243,6 +244,18 @@ impl Level {
         }
     }
 
+    /// Opens the maps on the way to the field at `path` of the document `name` and puts the tree
+    /// cursor on it, while that document is the selected one.
+    fn reveal(&mut self, name: &str, path: &NodePath) {
+        let selected = self
+            .documents
+            .as_deref()
+            .and_then(|documents| documents.get(self.selected));
+        if let Some(document) = selected.filter(|document| document.name == name) {
+            self.tree.reveal(document, path);
+        }
+    }
+
     /// Takes the document `name` out of the level, as deleted. The selection stays on its row,
     /// which the next document takes, and the tree moves to that document as the cursor would.
     fn remove(&mut self, name: &str) {
@@ -354,6 +367,10 @@ pub enum Mode {
     /// The external editor, open on a value, or with a text it saved that did not read as one,
     /// waiting for `e` to open it again or `n`.
     ExternalEditor,
+    /// The prompt for the name of a field being added.
+    FieldName,
+    /// The list of types of a field being added.
+    FieldType,
     /// A popup, over the panes and over an editor when one is open too.
     Popup,
 }
@@ -460,6 +477,15 @@ pub enum Message {
     /// Asks to delete the field under the tree cursor, or in the documents pane the document. An
     /// element of an array is not deleted alone, since arrays are written whole.
     Delete,
+    /// Opens the prompt for the name of a field to add where [`Browser::new_field_parent`] says.
+    AddField,
+    /// Goes on from the name of the field being added to the list of types, unless the name is
+    /// refused.
+    SubmitFieldName,
+    /// Goes on from the type of the field being added to its value.
+    PickFieldType,
+    /// Drops the field being added before its value, and writes nothing.
+    CancelNewField,
     /// Writes the change being confirmed.
     Confirm,
     /// Goes back from the confirmation to the editor the change came from, with its text, and
@@ -528,6 +554,8 @@ pub struct Browser {
     filter_editor: Option<FilterEditor>,
     /// The change to a document that is being edited or confirmed.
     edit: Option<Edit>,
+    /// The field being added, until its type is picked and the edit of its value starts.
+    new_field: Option<NewField>,
     popup: Option<Popup>,
     history: FilterHistory,
     documents_path: String,
@@ -551,6 +579,7 @@ impl Browser {
             focus: Pane::Documents,
             filter_editor: None,
             edit: None,
+            new_field: None,
             popup: None,
             history,
             documents_path: documents_path.to_string(),
@@ -593,7 +622,10 @@ impl Browser {
                 }
             }
             Message::Paste(pasted) => {
-                let typing = matches!(self.mode(), Mode::FilterEditor | Mode::ValueEditor);
+                let typing = matches!(
+                    self.mode(),
+                    Mode::FilterEditor | Mode::ValueEditor | Mode::FieldName
+                );
                 if let (true, Some(line)) = (typing, self.line_mut()) {
                     line.paste(&pasted);
                 }
@@ -621,6 +653,14 @@ impl Browser {
             Message::SubmitValue => self.edit = self.edit.take().map(Edit::submitted),
             Message::CancelValue => self.edit = None,
             Message::Delete => return self.delete(),
+            Message::AddField => self.add_field(),
+            Message::SubmitFieldName => {
+                if let Some(new_field) = &mut self.new_field {
+                    new_field.submit_name();
+                }
+            }
+            Message::PickFieldType => return self.pick_field_type(),
+            Message::CancelNewField => self.new_field = None,
             Message::Confirm => return self.confirm(),
             Message::EditAgain => {
                 self.edit = self.edit.take().map(Edit::reopened);
@@ -649,6 +689,10 @@ impl Browser {
     }
 
     fn move_cursor(&mut self, movement: Movement) {
+        if let Some(new_field) = &mut self.new_field {
+            new_field.move_type(movement);
+            return;
+        }
         let level = &mut self.current;
         match self.focus {
             Pane::Documents => {
@@ -768,10 +812,14 @@ impl Browser {
         Some(self.read(FilterTail::from(editor.line().text())))
     }
 
-    /// The line the keys edit: of the value editor, else of the filter editor.
+    /// The line the keys edit: of the value editor, else of the name of a field being added, else
+    /// of the filter editor.
     fn line_mut(&mut self) -> Option<&mut LineEditor> {
         if let Some(editor) = self.edit.as_mut().and_then(Edit::value_editor_mut) {
             return Some(editor.line_mut());
+        }
+        if let Some(name) = self.new_field.as_mut().and_then(NewField::name_line_mut) {
+            return Some(name);
         }
         self.filter_editor.as_mut().map(FilterEditor::line_mut)
     }
@@ -795,6 +843,7 @@ impl Browser {
         }
         if self.popup.take().is_some()
             || self.edit.take().is_some()
+            || self.new_field.take().is_some()
             || self.filter_editor.take().is_some()
         {
             return None;
@@ -873,6 +922,26 @@ impl Browser {
         })
     }
 
+    /// Opens the prompt for the name of a field to add, where `a` adds one.
+    fn add_field(&mut self) {
+        let Some(parent) = self.new_field_parent() else {
+            return;
+        };
+        if let Some(document) = self.current.selected_document() {
+            self.new_field = Some(NewField::new(document, parent));
+            self.popup = None;
+        }
+    }
+
+    /// Starts the edit of the value of the field being added, once its type is picked: in the
+    /// value editor, in the external editor, which the effect opens, or at the confirmation.
+    fn pick_field_type(&mut self) -> Option<Effect> {
+        let edit = self.new_field.as_ref()?.edit(&self.value_view())?;
+        self.new_field = None;
+        self.edit = Some(edit);
+        self.external_editor()
+    }
+
     fn confirm(&mut self) -> Option<Effect> {
         if self.waits_for_listing() {
             return None;
@@ -896,7 +965,8 @@ impl Browser {
 
     /// Takes the answer to the write `request`, unless the edit stopped waiting for it. A
     /// document written or deleted ends the edit, and the level shows it as Firestore returned
-    /// it, without reading the documents again. A stale write reads the document again.
+    /// it, without reading the documents again, with the cursor on a field the write added. A
+    /// stale write reads the document again.
     fn written(&mut self, request: RequestId, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
         if !self
             .edit
@@ -907,8 +977,12 @@ impl Browser {
         }
         match outcome {
             Ok(WriteOutcome::Written(document)) => {
-                self.edit = None;
+                let added = self.edit.take()?.added_field().map(NodePath::from);
+                let name = document.name.clone();
                 self.current.patch(document);
+                if let Some(path) = added {
+                    self.current.reveal(&name, &path);
+                }
             }
             Ok(WriteOutcome::Deleted) => {
                 let edit = self.edit.take()?;
@@ -1031,20 +1105,27 @@ impl Browser {
         match (
             &self.popup,
             self.edit.as_ref().map(Edit::step),
+            self.new_field.as_ref().map(NewField::step),
             &self.filter_editor,
         ) {
-            (Some(_), _, _) => Mode::Popup,
-            (None, Some(Step::Editing(Draft::Value(_))), _) => Mode::ValueEditor,
-            (None, Some(Step::Editing(Draft::External(_))), _) => Mode::ExternalEditor,
-            (None, Some(Step::Confirming(_)), _) => Mode::Confirmation,
-            (None, None, Some(_)) => Mode::FilterEditor,
-            (None, None, None) => Mode::Panes,
+            (Some(_), _, _, _) => Mode::Popup,
+            (None, Some(Step::Editing(Draft::Value(_))), _, _) => Mode::ValueEditor,
+            (None, Some(Step::Editing(Draft::External(_))), _, _) => Mode::ExternalEditor,
+            (None, Some(Step::Confirming(_)), _, _) => Mode::Confirmation,
+            (None, None, Some(NewFieldStep::Naming { .. }), _) => Mode::FieldName,
+            (None, None, Some(NewFieldStep::Typing { .. }), _) => Mode::FieldType,
+            (None, None, None, Some(_)) => Mode::FilterEditor,
+            (None, None, None, None) => Mode::Panes,
         }
     }
 
     /// The change to a document being edited or confirmed.
     pub fn edit(&self) -> Option<&Edit> {
         self.edit.as_ref()
+    }
+
+    pub fn new_field(&self) -> Option<&NewField> {
+        self.new_field.as_ref()
     }
 
     pub fn popup(&self) -> Option<&Popup> {
@@ -1153,6 +1234,33 @@ impl Browser {
         }
     }
 
+    /// The fields `a` adds a field among: those of the map the value popup shows, of the open map
+    /// under the tree cursor, else those the row under the cursor is one of, which for the group
+    /// of subcollections are the document's own. `None` on an open array and inside one, since an
+    /// array is written whole, and on a subcollection.
+    pub fn new_field_parent(&self) -> Option<FieldParent> {
+        if let Some(popup) = &self.popup {
+            return match popup {
+                Popup::Value { path, value } if is_map(value) => path.mask().map(FieldParent::Map),
+                Popup::Value { .. } | Popup::Error(_) | Popup::Help => None,
+            };
+        }
+        match self.tree_cursor()?.1 {
+            Row::Field {
+                path,
+                value,
+                fold: Fold::Expanded,
+            } if is_map(value) => path.mask().map(FieldParent::Map),
+            Row::Field {
+                fold: Fold::Expanded,
+                ..
+            } => None,
+            Row::Field { path, .. } => Some(path.mask()?.parent()),
+            Row::Subcollections { .. } => Some(FieldParent::Document),
+            Row::Subcollection(_) => None,
+        }
+    }
+
     /// The filter `f` opens the editor with: the documents whose field at the tree cursor holds
     /// the same leaf value.
     pub fn filter_on_cursor(&self) -> Option<FilterTail> {
@@ -1212,15 +1320,23 @@ impl Browser {
     }
 }
 
+/// Whether `value` is a map, which a vector, stored as a map with a type marker, is not.
+fn is_map(value: &Value) -> bool {
+    matches!(value.value_type, Some(ValueType::MapValue(_))) && !FirestoreVector::is_vector(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::browse::fixtures::{browser_of, field_path, opened, stored, READ_AT, WRITTEN_AT};
+    use crate::browse::new_field::FieldType;
     use crate::browse::tree::Row;
     use crate::browse::write::{
         Confirmation, Note, Precondition, Stage, ValueChange, WriteOperation,
     };
-    use crate::errors::{GeoPointProblem, InvalidEditedText, InvalidValueText, ValueTextProblem};
+    use crate::errors::{
+        GeoPointProblem, InvalidEditedText, InvalidFieldName, InvalidValueText, ValueTextProblem,
+    };
     use crate::render::fixtures::{document, draft, dune, string, value, DOCUMENTS_PATH};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue};
@@ -2304,5 +2420,200 @@ mod tests {
             rejected_text(&browser)
         );
         assert_eq!(browser.update(Message::Confirm), None);
+    }
+
+    fn mask(names: &[&str]) -> MaskPath {
+        field_path(names)
+            .mask()
+            .expect("a field outside every array")
+    }
+
+    fn null() -> Value {
+        value(ValueType::NullValue(0))
+    }
+
+    /// Asks to add a field at the cursor, names it `name` and picks `field_type` from the list.
+    fn add_field(browser: &mut Browser, name: &str, field_type: FieldType) -> Option<Effect> {
+        browser.update(Message::AddField);
+        browser.update(Message::Paste(name.to_string()));
+        browser.update(Message::SubmitFieldName);
+        let position = FieldType::ALL
+            .iter()
+            .position(|listed| *listed == field_type)
+            .expect("a listed type");
+        browser.update(Message::Move(Movement::Down(position)));
+        browser.update(Message::PickFieldType)
+    }
+
+    /// Why the name of the field being added was refused when it was last submitted.
+    fn refused_name(browser: &Browser) -> Option<&InvalidFieldName> {
+        match browser.new_field()?.error()? {
+            FsqError::InvalidFieldName(problem) => Some(problem),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_adds_a_field_beside_the_row_under_the_cursor_or_inside_an_open_map_or_a_map_popup() {
+        let mut browser = on_field(&["address"]);
+        let mut added = Vec::new();
+
+        add_field(&mut browser, "country", FieldType::Null);
+        added.push(confirmed_change(&browser).cloned());
+        browser.update(Message::Discard);
+        browser.update(Message::Expand);
+        add_field(&mut browser, "country", FieldType::Null);
+        added.push(confirmed_change(&browser).cloned());
+        browser.update(Message::Discard);
+        point_at(&mut browser, &field_path(&["address", "zip"]));
+        add_field(&mut browser, "country", FieldType::Null);
+        added.push(confirmed_change(&browser).cloned());
+        browser.update(Message::Discard);
+        point_at(&mut browser, &field_path(&["address"]));
+        browser.update(Message::Open);
+        add_field(&mut browser, "country", FieldType::Null);
+        added.push(confirmed_change(&browser).cloned());
+        browser.update(Message::Discard);
+        browser.update(Message::Move(Movement::Last));
+        add_field(&mut browser, "country", FieldType::Null);
+        added.push(confirmed_change(&browser).cloned());
+
+        let null_at = |names: &[&str]| {
+            Some(Change::Field {
+                path: mask(names),
+                value: Some(null()),
+            })
+        };
+        assert_eq!(
+            added,
+            [
+                null_at(&["country"]),
+                null_at(&["address", "country"]),
+                null_at(&["address", "country"]),
+                null_at(&["address", "country"]),
+                null_at(&["country"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_field_without_a_name_or_with_the_name_of_a_field_beside_it_is_refused() {
+        let mut browser = on_field(&["title"]);
+        browser.update(Message::AddField);
+
+        browser.update(Message::SubmitFieldName);
+        let unnamed = browser.mode();
+        let unnamed_problem =
+            refused_name(&browser).map(|problem| matches!(problem, InvalidFieldName::Empty));
+        browser.update(Message::Paste("pages".to_string()));
+        browser.update(Message::SubmitFieldName);
+        let taken = browser.mode();
+        let taken_problem =
+            refused_name(&browser).map(|problem| matches!(problem, InvalidFieldName::Taken { .. }));
+        browser.update(Message::Edit(LineEdit::DeleteToStart));
+        browser.update(Message::Paste("city".to_string()));
+        browser.update(Message::SubmitFieldName);
+
+        assert_eq!([unnamed, taken], [Mode::FieldName, Mode::FieldName]);
+        assert_eq!([unnamed_problem, taken_problem], [Some(true), Some(true)]);
+        assert_eq!(browser.mode(), Mode::FieldType);
+    }
+
+    #[test]
+    fn a_new_integer_field_is_written_as_an_integer_under_the_update_time_it_was_read_with() {
+        let mut browser = on_field(&["title"]);
+
+        add_field(&mut browser, "copies", FieldType::Integer);
+        let opened_with = value_editor_text(&browser).map(str::to_string);
+        browser.update(Message::Paste("12000".to_string()));
+        browser.update(Message::SubmitValue);
+        let shown = browser.edit().and_then(Edit::value_change);
+        let write = write_of(browser.update(Message::Confirm));
+
+        let copies = value(ValueType::IntegerValue(12000));
+        assert_eq!(opened_with.as_deref(), Some(""));
+        assert_eq!(
+            shown,
+            Some(ValueChange {
+                before: None,
+                after: Some(copies.clone()),
+            })
+        );
+        assert_eq!(
+            write.operation,
+            WriteOperation::Update {
+                fields: HashMap::from([("copies".to_string(), copies)]),
+                mask: Some(mask(&["copies"])),
+            }
+        );
+        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+    }
+
+    #[test]
+    fn a_new_map_goes_straight_to_its_confirmation_and_is_written_empty() {
+        let mut browser = on_field(&["title"]);
+
+        add_field(&mut browser, "shelf", FieldType::Map);
+        let mode = browser.mode();
+        let write = write_of(browser.update(Message::Confirm));
+
+        assert_eq!(mode, Mode::Confirmation);
+        assert_eq!(
+            write.operation,
+            WriteOperation::Update {
+                fields: HashMap::from([("shelf".to_string(), map(Vec::new()))]),
+                mask: Some(mask(&["shelf"])),
+            }
+        );
+    }
+
+    #[test]
+    fn a_does_nothing_on_an_open_array_inside_one_or_in_its_popup() {
+        let mut browser = on_field(&["tags"]);
+        browser.update(Message::AddField);
+        let beside_closed_array = browser.mode();
+        browser.update(Message::CancelNewField);
+        browser.update(Message::Expand);
+
+        browser.update(Message::AddField);
+        let on_open_array = browser.mode();
+        browser.update(Message::Open);
+        browser.update(Message::AddField);
+        let in_popup = browser.mode();
+        browser.update(Message::ClosePopup);
+        browser.update(Message::Move(Movement::Down(1)));
+        browser.update(Message::AddField);
+
+        assert_eq!(beside_closed_array, Mode::FieldName);
+        assert_eq!(
+            [on_open_array, in_popup, browser.mode()],
+            [Mode::Panes, Mode::Popup, Mode::Panes]
+        );
+        assert!(browser.new_field().is_none());
+    }
+
+    #[test]
+    fn a_new_field_once_written_has_the_cursor_and_the_maps_on_the_way_to_it_open() {
+        let shelved = document(
+            "shelved",
+            vec![("shelf", map(Vec::new())), ("title", string("Dune"))],
+        );
+        let mut browser = browser_of("books", "", vec![stored(shelved.clone(), READ_AT)]);
+        browser.update(Message::Expand);
+        point_at(&mut browser, &field_path(&["shelf"]));
+        browser.update(Message::Open);
+        add_field(&mut browser, "top", FieldType::Null);
+        let write = write_of(browser.update(Message::Confirm));
+        let mut written = stored(shelved, WRITTEN_AT);
+        written
+            .fields
+            .insert("shelf".to_string(), map(vec![("top", null())]));
+
+        browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Written(written)),
+        });
+
+        assert_eq!(cursor_path(&browser), Some(field_path(&["shelf", "top"])));
     }
 }

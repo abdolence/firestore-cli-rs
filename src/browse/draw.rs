@@ -2,6 +2,7 @@ mod footer;
 mod order;
 mod popup;
 
+use super::new_field::{NewField, NewFieldStep};
 use super::state::{Browser, Copied, Load, Movement, Pane, RequestId, BROWSE_DOCUMENT_LIMIT};
 use super::tree::{Fold, Listing, Row, Tree};
 use crate::render::{
@@ -160,15 +161,23 @@ impl Browser {
             let draft = edit.external_draft()?;
             Some((edit, draft, draft.error()?))
         });
-        match (self.popup(), confirming, rejected) {
-            (Some(popup), _, _) => self.draw_popup(frame, popup, body, viewport),
-            (None, Some((edit, confirmation)), _) => {
+        let typing = match self.new_field().map(NewField::step) {
+            Some(NewFieldStep::Typing { path, selected }) => Some((path, *selected)),
+            Some(NewFieldStep::Naming { .. }) | None => None,
+        };
+        match (self.popup(), confirming, rejected, typing) {
+            (Some(popup), ..) => self.draw_popup(frame, popup, body, viewport),
+            (None, Some((edit, confirmation)), ..) => {
                 self.draw_confirmation(frame, edit, confirmation, body, viewport)
             }
-            (None, None, Some((edit, draft, error))) => {
+            (None, None, Some((edit, draft, error)), _) => {
                 self.draw_rejected_text(frame, edit, draft, error, body, viewport)
             }
-            (None, None, None) => viewport.popup = None,
+            (None, None, None, Some((path, selected))) => {
+                viewport.popup = None;
+                self.draw_type_list(frame, path, selected, body, viewport);
+            }
+            (None, None, None, None) => viewport.popup = None,
         }
     }
 
@@ -434,21 +443,28 @@ impl Browser {
         Block::bordered().title(title).border_style(border)
     }
 
-    /// The selected row of `pane`, besides its marker. In the focused pane it is a bar in the
-    /// terminal's own colours, reversed, without the hue, dim, italic and underline of its cells,
-    /// so that it reads the same across the row.
+    /// The selected row of `pane`, besides its marker: the [`CURSOR_BAR`] in the focused pane.
     fn cursor_style(&self, pane: Pane) -> Style {
         if self.focus() == pane {
-            Style::new()
-                .fg(Color::Reset)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::REVERSED)
-                .remove_modifier(Modifier::DIM | Modifier::ITALIC | Modifier::UNDERLINED)
+            CURSOR_BAR
         } else {
             Style::new()
         }
     }
 }
+
+/// The cursor of the list that has the keys: a bar in the terminal's own colours, reversed,
+/// without the hue, dim, italic and underline of its cells, so that it reads the same across the
+/// row.
+const CURSOR_BAR: Style = Style::new()
+    .fg(Color::Reset)
+    .bg(Color::Reset)
+    .add_modifier(Modifier::REVERSED)
+    .remove_modifier(
+        Modifier::DIM
+            .union(Modifier::ITALIC)
+            .union(Modifier::UNDERLINED),
+    );
 
 /// The first of `len` rows to draw in `height` lines, from `offset` in the frame before. It
 /// keeps [`BROWSE_SCROLL_PADDING`] rows on either side of the cursor where there are rows, and
@@ -1589,5 +1605,27 @@ mod tests {
         line_with(&shown, &format!("error: {error}"));
         let hints = line_with(&shown, "e edit");
         assert!(hints.contains("n discard"), "{hints}");
+    }
+
+    #[test]
+    fn a_new_field_asks_for_its_name_under_the_panes_then_lists_the_types_in_a_box() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "address");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Right);
+
+        let naming = screen.press(&mut browser, KeyCode::Char('a'));
+        let cursor = screen.cursor();
+        browser.update(Message::Paste("country".to_string()));
+        screen.press(&mut browser, KeyCode::Enter);
+        let typing = screen.press(&mut browser, KeyCode::Down);
+
+        let prompt = line_with(&naming, "new field address.name");
+        assert!(prompt.contains("Enter next"), "{prompt}");
+        assert_eq!(cursor.y, row_of(&naming, "new field address."));
+        line_with(&typing, "┌ address.country · type ");
+        assert!(line_with(&typing, "integer").contains("▌integer"));
+        line_with(&typing, " string ");
+        line_with(&typing, " bytes ");
+        line_with(&typing, "Enter pick");
     }
 }
