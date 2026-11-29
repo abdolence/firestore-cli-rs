@@ -42,6 +42,10 @@ const TREE_PANE_MIN_WIDTH_WITH_TYPES: u16 = 50;
 /// How many rows a pane keeps in view on either side of its cursor, where it has them.
 const BROWSE_SCROLL_PADDING: usize = 2;
 
+/// What the title of the tree of a document says after its ID, while the document is new since
+/// the documents were read.
+const NEW_DOCUMENT_TITLE_NOTE: &str = " · new, may not match the filter";
+
 /// Marks the selected row of both panes. It shows the selection of the pane without the focus,
 /// which has no bar, and shows without colour.
 const SELECTION_MARKER: &str = "▌";
@@ -361,8 +365,18 @@ impl Browser {
         let rows = tree.rows(document);
         let cursor = tree.cursor();
         let title_width = usize::from(area.width).saturating_sub(4);
-        let title = format!(" {} ", cut_middle(document_id(document), title_width));
-        let mut block = self.pane_block(Pane::Tree, title.into());
+        let note = if level.is_new(document) {
+            NEW_DOCUMENT_TITLE_NOTE
+        } else {
+            ""
+        };
+        let id_width = title_width.saturating_sub(Span::from(note).width());
+        let title = Line::from(vec![
+            Span::from(format!(" {}", cut_middle(document_id(document), id_width))),
+            Span::from(note).yellow(),
+            Span::from(" "),
+        ]);
+        let mut block = self.pane_block(Pane::Tree, title);
         if let Some(row) = rows.get(cursor) {
             let path = self.row_path(row, document);
             block = block.title_bottom(format!(" {} ", cut_middle(&path, title_width)));
@@ -763,7 +777,7 @@ mod tests {
     use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
-    use crate::browse::write::Edit;
+    use crate::browse::write::{Edit, WriteOutcome};
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -774,6 +788,7 @@ mod tests {
     use ratatui::style::{Color, Modifier};
     use ratatui::Terminal;
     use std::time::Duration;
+    use uuid::{Uuid, Version};
 
     const LONG_FILTER: &str = "WHERE genre = 'Science fiction' AND pages BETWEEN 200 AND 900 \
         AND language = 'English' AND in_print = true ORDER BY rating DESC, published DESC, title";
@@ -1627,5 +1642,74 @@ mod tests {
         line_with(&typing, " string ");
         line_with(&typing, " bytes ");
         line_with(&typing, "Enter pick");
+    }
+
+    fn saved(browser: &mut Browser, text: &str) -> Option<Effect> {
+        browser.update(Message::EditorClosed(Ok(EditorOutcome::Saved(
+            text.to_string(),
+        ))))
+    }
+
+    #[test]
+    fn a_new_document_without_an_id_shows_a_uuid_v7_in_its_confirmation_and_no_value_before() {
+        for text in [
+            r#"{"__name__": "books/", "title": "Dune"}"#,
+            r#"{"title": "Dune"}"#,
+        ] {
+            let mut browser = browser_of("books", "", Vec::new());
+            let mut screen = TestScreen::new(80, 24);
+            screen.press(&mut browser, KeyCode::Char('n'));
+            saved(&mut browser, text);
+
+            let shown = screen.draw(&browser);
+
+            let title = line_with(&shown, "┌ books/");
+            let id = title
+                .split("books/")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .unwrap_or_default();
+            assert!(title.contains(" · new "), "{title}");
+            assert_eq!(
+                Uuid::parse_str(id).ok().and_then(|id| id.get_version()),
+                Some(Version::SortRand),
+                "{title}"
+            );
+            line_with(&shown, r#"+   "title": "Dune""#);
+            assert!(!shown.iter().any(|line| line.contains("│- ")), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_document_once_written_is_marked_in_the_title_of_its_tree_until_read_again() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Char('n'));
+        saved(
+            &mut browser,
+            r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
+        );
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let created = stored(document("dune-2", vec![("title", string("Dune"))]), READ_AT);
+        browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Written(created.clone())),
+        });
+
+        let written = screen.draw(&browser);
+        let Some(Effect::Query(reload)) = browser.update(Message::Reload) else {
+            panic!("no query")
+        };
+        browser.update(Message::DocumentsLoaded {
+            request: reload.request,
+            outcome: Ok(vec![stored(dune(), READ_AT), created]),
+        });
+        let read_again = screen.draw(&browser);
+
+        line_with(&written, "┌ dune-2 · new, may not match the filter ");
+        line_with(&read_again, "┌ dune-2 ");
+        assert!(!read_again.iter().any(|line| line.contains("may not match")));
     }
 }

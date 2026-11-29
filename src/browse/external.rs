@@ -16,6 +16,10 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command;
 use tempfile::TempPath;
+use uuid::Uuid;
+
+/// The key of the tagged JSON document that holds its name.
+const DOCUMENT_NAME_KEY: &str = "__name__";
 
 /// A field or a whole document in the external editor: the text the editor opened with first,
 /// and the text it saved last, which it opens with again.
@@ -41,6 +45,22 @@ enum Subject {
         name: String,
         fields: HashMap<String, Value>,
     },
+    /// A document to create in `collection`, the full resource name of a collection, under the
+    /// ID its `__name__` gives, else under `id`.
+    NewDocument {
+        collection: String,
+        id: String,
+        template: Template,
+    },
+}
+
+/// What the editor of a new document first opens with.
+#[derive(Debug, Clone, Copy)]
+enum Template {
+    /// No fields, so that a save as it opened writes nothing.
+    Empty,
+    /// The fields of another document, which a save as it opened writes under the new ID.
+    Copy,
 }
 
 /// The value of a field as the editor first opened with it, in the form the editor shows it in.
@@ -82,6 +102,32 @@ impl ExternalDraft {
         Self::new(subject, format!("{json:#}\n"), view)
     }
 
+    /// A draft of a new document in `collection`, the full resource name of a collection, as
+    /// the tagged JSON document `fsq export` writes: with the fields of `copied`, else none, and
+    /// a `__name__` of the path of the collection and a `/`, for the ID to follow. Left so, or
+    /// left out, the document gets a new UUID v7.
+    pub fn new_document(
+        collection: String,
+        copied: Option<&FirestoreDocument>,
+        view: &View<'_>,
+    ) -> Self {
+        let template = FirestoreDocument {
+            name: format!("{collection}/"),
+            fields: copied
+                .map(|copied| copied.fields.clone())
+                .unwrap_or_default(),
+            create_time: None,
+            update_time: None,
+        };
+        let json = view.tagged_document(&template);
+        let subject = Subject::NewDocument {
+            collection,
+            id: Uuid::now_v7().to_string(),
+            template: copied.map_or(Template::Empty, |_| Template::Copy),
+        };
+        Self::new(subject, format!("{json:#}\n"), view)
+    }
+
     fn new(subject: Subject, text: String, view: &View<'_>) -> Self {
         Self {
             subject,
@@ -99,7 +145,8 @@ impl ExternalDraft {
                 value: FieldValue::TaggedJson(_),
                 ..
             }
-            | Subject::Document { .. } => "json",
+            | Subject::Document { .. }
+            | Subject::NewDocument { .. } => "json",
             Subject::Field {
                 value: FieldValue::Text(_) | FieldValue::HexDump(_),
                 ..
@@ -115,7 +162,7 @@ impl ExternalDraft {
     pub fn path(&self) -> Option<&MaskPath> {
         match &self.subject {
             Subject::Field { path, .. } => Some(path),
-            Subject::Document { .. } => None,
+            Subject::Document { .. } | Subject::NewDocument { .. } => None,
         }
     }
 
@@ -131,12 +178,12 @@ impl ExternalDraft {
     }
 
     /// Whether the text reads back to the value as the editor first opened with it, so that
-    /// there is nothing to write.
+    /// there is nothing to write. A copy of a document as it opened is a change all the same.
     pub fn changes_nothing(&self) -> bool {
-        self.text == self.opened
-            || self
-                .read()
-                .is_ok_and(|change| change == self.subject.opened())
+        let Some(opened) = self.subject.opened() else {
+            return false;
+        };
+        self.text == self.opened || self.read().is_ok_and(|change| change == opened)
     }
 
     /// The change the text stands for. `None` for a text that does not read as one, and
@@ -180,20 +227,79 @@ impl ExternalDraft {
                 }
                 Ok(Change::Document(Some(document.fields)))
             }
+            Subject::NewDocument { collection, id, .. } => self.read_new_document(collection, id),
         }
+    }
+
+    /// The new document the text stands for, in `collection`, under the ID its `__name__` gives,
+    /// else under `id`. A `__name__` that is not a string is left for the tagged encoding to
+    /// refuse.
+    fn read_new_document(&self, collection: &str, id: &str) -> Result<Change, InvalidEditedText> {
+        let mut json = serde_json::from_str(&self.text).map_err(InvalidEditedText::NotJson)?;
+        if let serde_json::Value::Object(object) = &mut json {
+            let named = match object.get(DOCUMENT_NAME_KEY) {
+                None => Some(id),
+                Some(serde_json::Value::String(name)) => {
+                    Some(self.new_document_id(collection, name)?.unwrap_or(id))
+                }
+                Some(_) => None,
+            };
+            if let Some(named) = named.map(|named| format!("{collection}/{named}")) {
+                object.insert(DOCUMENT_NAME_KEY.to_string(), named.into());
+            }
+        }
+        let document = FirestoreDb::deserialize_doc_from_json(&self.documents_path, json)
+            .map_err(InvalidEditedText::NotTagged)?;
+        Ok(Change::NewDocument {
+            name: document.name,
+            fields: document.fields,
+        })
+    }
+
+    /// The ID that `name`, the `__name__` of a new document in `collection`, gives it, `None`
+    /// for the path of the collection and a `/` alone. A document of another collection, or one
+    /// deeper down, is refused.
+    fn new_document_id<'n>(
+        &self,
+        collection: &str,
+        name: &'n str,
+    ) -> Result<Option<&'n str>, InvalidEditedText> {
+        let collection = FirestoreDb::relative_document_name(&self.documents_path, collection);
+        let id = FirestoreDb::relative_document_name(&self.documents_path, name)
+            .strip_prefix(collection)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|id| !id.contains('/'))
+            .ok_or_else(|| InvalidEditedText::OutsideCollection {
+                collection: collection.to_string(),
+                edited: name.to_string(),
+            })?;
+        Ok(Some(id).filter(|id| !id.is_empty()))
     }
 }
 
 impl Subject {
-    /// The change that writes the value as the editor first opened with it.
-    fn opened(&self) -> Change {
-        match self {
+    /// The change that writes nothing new, the value as the editor first opened with it. `None`
+    /// for a copy of a document, which is new as it opened.
+    fn opened(&self) -> Option<Change> {
+        Some(match self {
             Self::Field { path, value } => Change::Field {
                 path: path.clone(),
                 value: Some(value.value()),
             },
             Self::Document { fields, .. } => Change::Document(Some(fields.clone())),
-        }
+            Self::NewDocument {
+                collection,
+                id,
+                template: Template::Empty,
+            } => Change::NewDocument {
+                name: format!("{collection}/{id}"),
+                fields: HashMap::new(),
+            },
+            Self::NewDocument {
+                template: Template::Copy,
+                ..
+            } => return None,
+        })
     }
 }
 

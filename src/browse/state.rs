@@ -14,6 +14,7 @@ use sqlparser::ast::{self, Expr, LimitClause, OrderByKind, Query, Statement, Val
 use sqlparser::dialect::BigQueryDialect;
 use sqlparser::parser::Parser;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 
 /// How many documents a level shows when its filter has no `LIMIT` of its own.
@@ -196,6 +197,9 @@ pub struct Level {
     selected: usize,
     tree: Tree,
     load: Load,
+    /// The names of the documents created since the documents were read, which may not match
+    /// their filter.
+    created: HashSet<String>,
 }
 
 impl Level {
@@ -212,6 +216,7 @@ impl Level {
             selected: 0,
             tree: Tree::default(),
             load: pending,
+            created: HashSet::new(),
         }
     }
 
@@ -242,6 +247,23 @@ impl Level {
         if position == self.selected {
             self.tree.patch(&before, &documents[position]);
         }
+    }
+
+    /// Puts `document`, just created, under the selected document and selects it, marked new
+    /// until the documents are read again. The tree moves to it as the cursor would.
+    fn insert(&mut self, document: FirestoreDocument) {
+        self.created.insert(document.name.clone());
+        let documents = self.documents.get_or_insert_with(Vec::new);
+        if documents.is_empty() {
+            documents.push(document);
+            self.tree = Tree::default();
+            return;
+        }
+        let position = self.selected + 1;
+        documents.insert(position, document);
+        self.tree
+            .switch_document(&documents[self.selected], &documents[position]);
+        self.selected = position;
     }
 
     /// Opens the maps on the way to the field at `path` of the document `name` and puts the tree
@@ -324,6 +346,12 @@ impl Level {
 
     pub fn load(&self) -> &Load {
         &self.load
+    }
+
+    /// Whether `document` was created since the documents were read, so that it may not match
+    /// their filter.
+    pub fn is_new(&self, document: &FirestoreDocument) -> bool {
+        self.created.contains(&document.name)
     }
 }
 
@@ -486,6 +514,12 @@ pub enum Message {
     PickFieldType,
     /// Drops the field being added before its value, and writes nothing.
     CancelNewField,
+    /// Opens the external editor on a new document of the current collection, from the
+    /// documents pane.
+    NewDocument,
+    /// Opens the external editor on a copy of the selected document under a new ID, from the
+    /// documents pane.
+    DuplicateDocument,
     /// Writes the change being confirmed.
     Confirm,
     /// Goes back from the confirmation to the editor the change came from, with its text, and
@@ -661,6 +695,11 @@ impl Browser {
             }
             Message::PickFieldType => return self.pick_field_type(),
             Message::CancelNewField => self.new_field = None,
+            Message::NewDocument => return self.create_document(None),
+            Message::DuplicateDocument => {
+                let copied = self.current.selected_document().cloned()?;
+                return self.create_document(Some(&copied));
+            }
             Message::Confirm => return self.confirm(),
             Message::EditAgain => {
                 self.edit = self.edit.take().map(Edit::reopened);
@@ -922,6 +961,18 @@ impl Browser {
         })
     }
 
+    /// Opens the external editor on a new document of the current collection, with no fields or
+    /// with those of `copied`, from the documents pane.
+    fn create_document(&mut self, copied: Option<&FirestoreDocument>) -> Option<Effect> {
+        if self.focus != Pane::Documents {
+            return None;
+        }
+        let collection = format!("{}/{}", self.documents_path, self.current.path);
+        let draft = ExternalDraft::new_document(collection.clone(), copied, &self.value_view());
+        self.edit = Some(Edit::creating(collection, draft));
+        self.external_editor()
+    }
+
     /// Opens the prompt for the name of a field to add, where `a` adds one.
     fn add_field(&mut self) {
         let Some(parent) = self.new_field_parent() else {
@@ -965,8 +1016,10 @@ impl Browser {
 
     /// Takes the answer to the write `request`, unless the edit stopped waiting for it. A
     /// document written or deleted ends the edit, and the level shows it as Firestore returned
-    /// it, without reading the documents again, with the cursor on a field the write added. A
-    /// stale write reads the document again.
+    /// it, without reading the documents again, with the cursor on a field the write added, and
+    /// a new document under the cursor. A stale write reads the document again, and so does one
+    /// that needed the document missing and found it, unless it creates a new document: that
+    /// one waits for `e` to give it another name.
     fn written(&mut self, request: RequestId, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
         if !self
             .edit
@@ -977,7 +1030,12 @@ impl Browser {
         }
         match outcome {
             Ok(WriteOutcome::Written(document)) => {
-                let added = self.edit.take()?.added_field().map(NodePath::from);
+                let edit = self.edit.take()?;
+                if edit.creates() {
+                    self.current.insert(document);
+                    return None;
+                }
+                let added = edit.added_field().map(NodePath::from);
                 let name = document.name.clone();
                 self.current.patch(document);
                 if let Some(path) = added {
@@ -988,7 +1046,10 @@ impl Browser {
                 let edit = self.edit.take()?;
                 self.current.remove(edit.document());
             }
-            Ok(WriteOutcome::Stale) => {
+            Ok(WriteOutcome::Exists) if self.edit.as_ref().is_some_and(Edit::creates) => {
+                self.edit.as_mut()?.refuse_existing();
+            }
+            Ok(WriteOutcome::Stale | WriteOutcome::Exists) => {
                 let request = self.next_request();
                 let edit = self.edit.as_mut()?;
                 edit.reread(request);
@@ -1050,6 +1111,7 @@ impl Browser {
                     });
                 self.history.add(&filter);
                 level.documents = Some(documents);
+                level.created.clear();
                 level.filter = filter;
                 match kept {
                     Some(position) => level.selected = position,
@@ -2615,5 +2677,167 @@ mod tests {
         });
 
         assert_eq!(cursor_path(&browser), Some(field_path(&["shelf", "top"])));
+    }
+
+    /// Opens the external editor on a new document with `n` and saves `text` in it.
+    fn create(browser: &mut Browser, text: &str) {
+        editor_file(browser.update(Message::NewDocument));
+        save(browser, text);
+    }
+
+    #[test]
+    fn n_opens_an_empty_document_of_the_collection_on_show_and_an_unchanged_save_writes_nothing() {
+        let mut browser = browser_of("authors/herbert/books", "", Vec::new());
+        browser.update(Message::SwitchPane);
+        let in_tree = browser.update(Message::NewDocument);
+        browser.update(Message::SwitchPane);
+
+        let file = editor_file(browser.update(Message::NewDocument));
+        let closed = save(&mut browser, &file.text);
+
+        assert_eq!(in_tree, None);
+        assert_eq!(
+            file,
+            EditorFile {
+                text: "{\n  \"__name__\": \"authors/herbert/books/\"\n}\n".to_string(),
+                extension: "json",
+            }
+        );
+        assert_eq!(closed, None);
+        assert!(browser.edit().is_none());
+    }
+
+    #[test]
+    fn an_id_after_the_collection_path_is_kept_and_written_only_while_no_document_has_it() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        create(
+            &mut browser,
+            r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
+        );
+
+        let write = write_of(browser.update(Message::Confirm));
+
+        assert_eq!(write.document, format!("{DOCUMENTS_PATH}/books/dune-2"));
+        assert_eq!(write.precondition, Precondition::Missing);
+        assert_eq!(
+            write.operation,
+            WriteOperation::Update {
+                fields: HashMap::from([("title".to_string(), string("Dune"))]),
+                mask: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_document_named_outside_the_collection_or_deeper_down_is_refused() {
+        for name in ["books", "booksellers/dune", "books/dune/editions/first"] {
+            let mut browser = browser_of("books", "", Vec::new());
+
+            create(&mut browser, &format!(r#"{{"__name__": "{name}"}}"#));
+
+            assert_eq!(browser.mode(), Mode::ExternalEditor, "{name}");
+            assert!(
+                matches!(
+                    rejected_text(&browser),
+                    Some(FsqError::InvalidEditedText(
+                        InvalidEditedText::OutsideCollection { .. }
+                    ))
+                ),
+                "{name}: {:?}",
+                rejected_text(&browser)
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_document_whose_id_exists_goes_back_to_the_editor_with_its_text_and_is_not_written() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let text = r#"{"__name__": "books/dune", "title": "Dune Messiah"}"#;
+        create(&mut browser, text);
+        let write = write_of(browser.update(Message::Confirm));
+
+        let refused = browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Exists),
+        });
+        let noted = matches!(
+            browser
+                .edit()
+                .and_then(Edit::confirmation)
+                .map(Confirmation::stage),
+            Some(Stage::Asking(Some(Note::Exists)))
+        );
+        let again = browser.update(Message::Confirm);
+        let reopened = editor_file(browser.update(Message::EditAgain));
+
+        assert_eq!(refused, None);
+        assert!(noted);
+        assert_eq!(again, None);
+        assert_eq!(reopened.text, text);
+        assert_eq!(
+            browser.level().documents(),
+            Some(&[stored(dune(), READ_AT)][..])
+        );
+    }
+
+    #[test]
+    fn shift_d_copies_the_fields_of_the_selected_document_under_a_new_id() {
+        let mut browser = browser_of(
+            "books",
+            "",
+            vec![stored(draft(), READ_AT), stored(dune(), READ_AT)],
+        );
+        browser.update(Message::Move(Movement::Down(1)));
+
+        let file = editor_file(browser.update(Message::DuplicateDocument));
+        save(&mut browser, &file.text);
+
+        assert!(
+            file.text.starts_with("{\n  \"__name__\": \"books/\",\n"),
+            "{}",
+            file.text
+        );
+        let Some(Change::NewDocument { name, fields }) = confirmed_change(&browser) else {
+            panic!("no new document: {:?}", confirmed_change(&browser))
+        };
+        let id = name
+            .strip_prefix(&format!("{DOCUMENTS_PATH}/books/"))
+            .expect("a document of books");
+        assert!(!id.is_empty() && id != "dune", "{id}");
+        assert_eq!(fields, &dune().fields);
+    }
+
+    #[test]
+    fn a_new_document_once_written_goes_under_the_cursor_and_takes_the_selection() {
+        let mut browser = browser_of(
+            "books",
+            "",
+            vec![stored(draft(), READ_AT), stored(dune(), READ_AT)],
+        );
+        create(
+            &mut browser,
+            r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
+        );
+        let write = write_of(browser.update(Message::Confirm));
+        let created = stored(
+            document("dune-2", vec![("title", string("Dune"))]),
+            WRITTEN_AT,
+        );
+
+        browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Written(created.clone())),
+        });
+        let ids: Vec<String> = browser
+            .level()
+            .documents()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|document| document.name.rsplit('/').next())
+            .map(str::to_string)
+            .collect();
+
+        assert_eq!(ids, ["draft", "dune-2", "dune"]);
+        assert_eq!(browser.level().selected_document(), Some(&created));
     }
 }

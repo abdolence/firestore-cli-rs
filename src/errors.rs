@@ -24,6 +24,16 @@ pub fn is_stale_write(error: &FirestoreError) -> bool {
     is_refused_with(error, Code::FailedPrecondition)
 }
 
+/// Whether `error` is Firestore refusing a write that needs the document missing, because it
+/// exists. The firestore crate reports `ALREADY_EXISTS` as a data conflict.
+pub fn is_existing_document(error: &FirestoreError) -> bool {
+    matches!(
+        error,
+        FirestoreError::DataConflictError(conflict)
+            if conflict.public.code == format!("{:?}", Code::AlreadyExists)
+    )
+}
+
 fn is_refused_with(error: &FirestoreError, code: Code) -> bool {
     matches!(
         error,
@@ -353,6 +363,8 @@ pub enum InvalidEditedText {
     NotHexDump(#[from] InvalidHexDump),
     #[error("`__name__` is {edited}, not {read}: an edit keeps the ID, and D copies a document under a new one")]
     Renamed { read: String, edited: String },
+    #[error("`__name__` is {edited}, not {collection}/ and an ID: a new document goes in the collection on show, and {collection}/ alone gives it a new ID")]
+    OutsideCollection { collection: String, edited: String },
 }
 
 /// A name the browser does not give a field it adds.

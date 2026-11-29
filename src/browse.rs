@@ -16,7 +16,9 @@ mod write;
 
 use crate::connection::Connection;
 use crate::describe::CollectionPath;
-use crate::errors::{is_pipeline_refusal, is_stale_write, FsqError, FsqResult};
+use crate::errors::{
+    is_existing_document, is_pipeline_refusal, is_stale_write, FsqError, FsqResult,
+};
 use crate::render::ANIMATION_TICK;
 use crate::walk::Walk;
 use crossterm::clipboard::CopyToClipboard;
@@ -288,6 +290,8 @@ fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Me
         KeyCode::Char('E') => Message::EditExternally,
         KeyCode::Char('d') => Message::Delete,
         KeyCode::Char('a') => Message::AddField,
+        KeyCode::Char('n') => Message::NewDocument,
+        KeyCode::Char('D') => Message::DuplicateDocument,
         KeyCode::Char('y') => Message::Copy(Copied::Value),
         KeyCode::Char('Y') => Message::Copy(Copied::Path),
         KeyCode::Char('r') => Message::Reload,
@@ -603,7 +607,7 @@ impl EditorFile {
 
 impl DocumentWrite {
     /// Sends the write. A precondition that does not hold is the outcome [`WriteOutcome::Stale`],
-    /// not a failure.
+    /// or [`WriteOutcome::Exists`] for one that needs the document missing, not a failure.
     async fn send(self, db: &FirestoreDb) -> FsqResult<WriteOutcome> {
         let name = DocumentName::split(&self.document);
         let precondition = FirestoreWritePrecondition::try_from(self.precondition)?;
@@ -641,6 +645,7 @@ impl DocumentWrite {
         };
         match sent {
             Err(error) if is_stale_write(&error) => Ok(WriteOutcome::Stale),
+            Err(error) if is_existing_document(&error) => Ok(WriteOutcome::Exists),
             sent => Ok(sent?),
         }
     }
@@ -1162,12 +1167,10 @@ mod tests {
         }
     }
 
+    /// The Enterprise edition database `GCP_PROJECT` and `GCP_ENTERPRISE_DATABASE_ID` name, and
+    /// a collection of it no other run uses, named after `test`.
     #[cfg(feature = "ci-live")]
-    #[tokio::test]
-    async fn a_write_over_a_document_changed_since_it_was_read_is_stale_and_writes_nothing() {
-        use crate::browse::fixtures::field_path;
-        use crate::browse::write::{Change, Edit};
-        use crate::render::fixtures::string;
+    async fn live_collection(test: &str) -> (FirestoreDb, String) {
         use firestore::FirestoreDbOptions;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1182,7 +1185,17 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("a time after the epoch")
             .as_nanos();
-        let collection = format!("fsq-live-stale-{stamp}");
+        (db, format!("fsq-live-{test}-{stamp}"))
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_write_over_a_document_changed_since_it_was_read_is_stale_and_writes_nothing() {
+        use crate::browse::fixtures::field_path;
+        use crate::browse::write::{Change, Edit};
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("stale").await;
         let name = format!("{}/{collection}/dune", db.get_documents_path());
         let dune = |title: &str| FirestoreDocument {
             name: name.clone(),
@@ -1236,5 +1249,68 @@ mod tests {
         let unchanged = unchanged.expect("a read").expect("the document");
         assert!(unchanged.fields.contains_key("pages"));
         assert_eq!(unchanged.fields.get("title"), Some(&string("Dune Messiah")));
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_new_document_with_the_id_of_one_that_exists_writes_nothing() {
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("exists").await;
+        let target = BrowseTarget {
+            collection: collection.parse().expect("a collection path"),
+            filter: FilterTail::default(),
+        };
+        let (mut browser, Effect::Query(query)) =
+            Browser::open(target, db.get_documents_path(), FilterHistory::default())
+        else {
+            panic!("no query")
+        };
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let stored = FirestoreDocument {
+            name: name.clone(),
+            fields: [("title".to_string(), string("Dune"))].into(),
+            create_time: None,
+            update_time: None,
+        };
+        db.fluent()
+            .update()
+            .in_col(&collection)
+            .document(stored)
+            .execute()
+            .await
+            .expect("the document is written");
+        let read = query.documents(&db).await;
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: read,
+        });
+        browser.update(Message::NewDocument);
+        let text = format!(r#"{{"__name__": "{collection}/dune", "title": "Dune Messiah"}}"#);
+        browser.update(Message::EditorClosed(Ok(EditorOutcome::Saved(text))));
+        let write = match browser.update(Message::Confirm) {
+            Some(Effect::Write(write)) => Some(write),
+            _ => None,
+        };
+
+        let outcome = match write {
+            Some(write) => Some(write.send(&db).await),
+            None => None,
+        };
+        let unchanged = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("the document is deleted");
+
+        assert!(
+            matches!(outcome, Some(Ok(WriteOutcome::Exists))),
+            "{outcome:?}"
+        );
+        let unchanged = unchanged.expect("a read").expect("the document");
+        assert_eq!(unchanged.fields.get("title"), Some(&string("Dune")));
     }
 }

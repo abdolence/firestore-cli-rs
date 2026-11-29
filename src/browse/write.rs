@@ -26,13 +26,19 @@ pub enum Change {
     /// Gives the document these fields, or deletes it for `None`. A delete leaves the
     /// subcollections under the document.
     Document(Option<HashMap<String, Value>>),
+    /// Creates the document `name`, a full resource name, with these fields. The write fails
+    /// rather than replace a document of that name.
+    NewDocument {
+        name: String,
+        fields: HashMap<String, Value>,
+    },
 }
 
 impl Change {
     /// Whether this change has nothing to be written to once the document no longer exists:
     /// every change but one that gives the document all of its fields.
     fn needs_document(&self) -> bool {
-        !matches!(self, Self::Document(Some(_)))
+        !matches!(self, Self::Document(Some(_)) | Self::NewDocument { .. })
     }
 
     fn operation(&self) -> WriteOperation {
@@ -41,10 +47,12 @@ impl Change {
                 fields: path.fields_with(value.clone()),
                 mask: Some(path.clone()),
             },
-            Self::Document(Some(fields)) => WriteOperation::Update {
-                fields: fields.clone(),
-                mask: None,
-            },
+            Self::Document(Some(fields)) | Self::NewDocument { fields, .. } => {
+                WriteOperation::Update {
+                    fields: fields.clone(),
+                    mask: None,
+                }
+            }
             Self::Document(None) => WriteOperation::Delete,
         }
     }
@@ -56,7 +64,8 @@ impl Change {
 /// shown and the precondition of the next write are both of the latest read.
 #[derive(Debug)]
 pub struct Edit {
-    /// The full resource name of the document.
+    /// The full resource name of the document, and of the collection of a new document, which
+    /// its change names.
     document: String,
     /// The document as last read, `None` once a read found that it no longer exists.
     read: Option<FirestoreDocument>,
@@ -134,6 +143,8 @@ pub enum Note {
     /// Ctrl-C stopped waiting for a write or a read, which may have reached Firestore all the
     /// same.
     Stopped,
+    /// A write found that a document of the name of the new one exists, and wrote nothing.
+    Exists,
 }
 
 /// The value a change replaces and the value it writes: of the field it changes, or of the whole
@@ -160,6 +171,16 @@ impl Edit {
         Self::new(document, Step::Confirming(confirmation))
     }
 
+    /// The creation of a new document in `collection`, the full resource name of a collection,
+    /// from `draft`, whose text names the document.
+    pub fn creating(collection: String, draft: ExternalDraft) -> Self {
+        Self {
+            document: collection,
+            read: None,
+            step: Step::Editing(Draft::External(draft)),
+        }
+    }
+
     fn new(document: &FirestoreDocument, step: Step) -> Self {
         Self {
             document: document.name.clone(),
@@ -168,8 +189,30 @@ impl Edit {
         }
     }
 
+    /// The full resource name of the document. A new document has the name its text gives once
+    /// that reads as a change, and until then this is the name of its collection.
     pub fn document(&self) -> &str {
-        &self.document
+        match self.confirmation().map(Confirmation::change) {
+            Some(Change::NewDocument { name, .. }) => name,
+            _ => &self.document,
+        }
+    }
+
+    /// Whether the change creates a new document.
+    pub fn creates(&self) -> bool {
+        matches!(
+            self.confirmation().map(Confirmation::change),
+            Some(Change::NewDocument { .. })
+        )
+    }
+
+    /// Whether a write found that a document of the new document's name exists already, so
+    /// that `y` writes nothing until `e` gives it another name.
+    pub fn exists_already(&self) -> bool {
+        matches!(
+            self.confirmation().map(Confirmation::stage),
+            Some(Stage::Asking(Some(Note::Exists)))
+        )
     }
 
     pub fn read(&self) -> Option<&FirestoreDocument> {
@@ -302,26 +345,30 @@ impl Edit {
                 before: read.map(|read| map_value(read.fields.clone())),
                 after: fields.clone().map(map_value),
             },
+            Change::NewDocument { fields, .. } => ValueChange {
+                before: None,
+                after: Some(map_value(fields.clone())),
+            },
         })
     }
 
     /// Starts the write of the change over the document as last read, with `request` to name it.
-    /// `None` when no change waits for `y`, or the document no longer exists; a document read
-    /// without its update time fails the change instead, since its write would have no
-    /// precondition.
+    /// `None` when no change waits for `y`, the document no longer exists, or a document of the
+    /// new document's name does; a document read without its update time fails the change
+    /// instead, since its write would have no precondition.
     pub fn write(&mut self, request: RequestId) -> Option<DocumentWrite> {
-        let gone = self.is_gone();
+        let blocked = self.is_gone() || self.exists_already();
+        let document = self.document().to_string();
         let Step::Confirming(confirmation) = &mut self.step else {
             return None;
         };
-        if gone || !matches!(confirmation.stage, Stage::Asking(_) | Stage::Failed(_)) {
+        if blocked || !matches!(confirmation.stage, Stage::Asking(_) | Stage::Failed(_)) {
             return None;
         }
         let precondition = match &self.read {
             Some(read) => match read.update_time {
                 Some(update_time) => Precondition::UpdateTime(update_time),
                 None => {
-                    let document = self.document.clone();
                     confirmation.stage =
                         Stage::Failed(FsqError::NoUpdateTime(NoUpdateTime { document }));
                     return None;
@@ -332,7 +379,7 @@ impl Edit {
         confirmation.stage = Stage::Writing(request);
         Some(DocumentWrite {
             request,
-            document: self.document.clone(),
+            document,
             operation: confirmation.change.operation(),
             precondition,
         })
@@ -352,6 +399,12 @@ impl Edit {
 
     pub fn fail(&mut self, error: FsqError) {
         self.set_stage(Stage::Failed(error));
+    }
+
+    /// Takes the refusal to create the new document over one of its name, and waits for `e` to
+    /// give it another name, or `n`.
+    pub fn refuse_existing(&mut self) {
+        self.set_stage(Stage::Asking(Some(Note::Exists)));
     }
 
     /// Stops waiting for the write or the read. `false` when the edit waited for neither.
@@ -415,4 +468,6 @@ pub enum WriteOutcome {
     Deleted,
     /// The precondition did not hold, so nothing was written.
     Stale,
+    /// The write needed the document missing, and it exists, so nothing was written.
+    Exists,
 }

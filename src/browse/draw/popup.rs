@@ -93,7 +93,7 @@ impl Browser {
             }
             Change::Document(None) => "delete",
             Change::Document(Some(_)) if edit.read().is_some() => "replace",
-            Change::Document(Some(_)) => "new",
+            Change::Document(Some(_)) | Change::NewDocument { .. } => "new",
         };
         details.push(action.to_string());
         let title = PopupTitle {
@@ -127,6 +127,11 @@ impl Browser {
                 "stopped waiting: the write may have reached Firestore, and y tries again",
                 Style::new().yellow(),
             )],
+            Stage::Asking(Some(Note::Exists)) => vec![MarkedLine::note(
+                "nothing was written: a document of this name exists, and e gives the new one \
+                 another",
+                Style::new().red(),
+            )],
             Stage::Writing(_) => vec![MarkedLine::note("writing…", Style::new().yellow())],
             Stage::Reading(_) => vec![MarkedLine::note(
                 "reading the document again…",
@@ -152,7 +157,7 @@ impl Browser {
                 change,
                 Change::Field { value: None, .. } | Change::Document(None)
             );
-            if !self.waits_for_listing() {
+            if !self.waits_for_listing() && !edit.exists_already() {
                 hints.push(Hint::new("y", if deletes { "delete" } else { "write" }, 4));
             }
             if confirmation.has_draft() {
@@ -684,6 +689,14 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 action: "add a field beside the one under the cursor, or inside the open map under it: its name, its type, then its value; not in an array",
             },
             HelpKey {
+                keys: "n",
+                action: "from the documents, create a document in $VISUAL or $EDITOR",
+            },
+            HelpKey {
+                keys: "D",
+                action: "from the documents, copy the document under a new ID",
+            },
+            HelpKey {
                 keys: "r",
                 action: "read the documents again with their filter",
             },
@@ -785,7 +798,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
         keys: &[
             HelpKey {
                 keys: "y",
-                action: "write the change, if the document is still as it was read; else read it again and show the change over it",
+                action: "write the change, if the document is still as it was read; else read it again and show the change over it; a new document, if none has its name",
             },
             HelpKey {
                 keys: "e",

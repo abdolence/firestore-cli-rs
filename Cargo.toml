@@ -49,6 +49,7 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1"
+uuid = { version = "1.29", features = ["v7"] }
 
 [features]
 # Runs tests/live.rs against the Enterprise edition database named by GCP_PROJECT and

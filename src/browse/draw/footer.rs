@@ -2,7 +2,7 @@ use super::Viewport;
 use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
 use crate::browse::new_field::{NewField, NewFieldStep};
 use crate::browse::state::{
-    Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, BROWSE_DOCUMENT_LIMIT,
+    Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, Pane, BROWSE_DOCUMENT_LIMIT,
 };
 use crate::browse::tree::{FieldParent, NodePath, Row};
 use crate::browse::write::Edit;
@@ -131,6 +131,12 @@ impl Browser {
         }
         if self.new_field_parent().is_some() {
             hints.push(Hint::new("a", "add", 2));
+        }
+        if self.focus() == Pane::Documents {
+            hints.push(Hint::new("n", "new", 2));
+            if self.level().selected_document().is_some() {
+                hints.push(Hint::new("D", "copy", 1));
+            }
         }
         if self.has_parent() {
             hints.push(Hint::new("Esc", "back", 7));
