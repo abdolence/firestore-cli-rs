@@ -7,6 +7,10 @@ use std::str::FromStr;
 /// The columns of the offset that starts each line.
 pub const HEX_OFFSET_WIDTH: usize = 8;
 
+/// What the dump writes between the offset of a line and its bytes. Only the dump writes it there,
+/// so it tells an offset from eight digits of bytes when the dump is read back.
+const HEX_OFFSET_SEPARATOR: &str = "  ";
+
 /// The most bytes a line holds, when there is room for them.
 pub const HEX_BYTES_PER_LINE: usize = 16;
 
@@ -18,7 +22,7 @@ pub fn hex_lines(bytes: &[u8], per_line: usize) -> Vec<String> {
         .map(|(line, chunk)| {
             let hex: Vec<String> = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
-                "{:0width$x}  {}",
+                "{:0width$x}{HEX_OFFSET_SEPARATOR}{}",
                 line * per_line,
                 hex.join(" "),
                 width = HEX_OFFSET_WIDTH
@@ -44,24 +48,24 @@ impl FromStr for HexDump {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut bytes = Vec::new();
         for (index, line) in text.lines().enumerate() {
-            let failed = |problem| InvalidHexDump {
-                line: index + 1,
-                problem,
-            };
-            let mut words = line.split_whitespace().peekable();
-            // The dump writes a byte as two digits, so a first word of the width of an offset is
-            // the offset.
-            let _offset = words.next_if(|word| is_offset(word));
             let mut digits = Vec::new();
-            for character in words.flat_map(str::chars) {
-                let digit = character
-                    .to_digit(16)
-                    .and_then(|digit| u8::try_from(digit).ok())
-                    .ok_or_else(|| failed(HexDumpProblem::NotHexDigit(character)))?;
-                digits.push(digit);
+            for character in without_offset(line).chars() {
+                if character.is_whitespace() {
+                    continue;
+                }
+                let Some(digit) = character.to_digit(16) else {
+                    return Err(InvalidHexDump {
+                        line: index + 1,
+                        problem: HexDumpProblem::NotHexDigit(character),
+                    });
+                };
+                digits.push(u8::try_from(digit).expect("a hexadecimal digit is below 16"));
             }
             if digits.len() % 2 != 0 {
-                return Err(failed(HexDumpProblem::OddDigits));
+                return Err(InvalidHexDump {
+                    line: index + 1,
+                    problem: HexDumpProblem::OddDigits,
+                });
             }
             bytes.extend(digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]));
         }
@@ -69,8 +73,17 @@ impl FromStr for HexDump {
     }
 }
 
-fn is_offset(word: &str) -> bool {
-    word.len() == HEX_OFFSET_WIDTH && word.chars().all(|character| character.is_ascii_hexdigit())
+fn without_offset(line: &str) -> &str {
+    let line = line.trim_start();
+    match line.split_at_checked(HEX_OFFSET_WIDTH) {
+        Some((offset, bytes))
+            if offset.chars().all(|digit| digit.is_ascii_hexdigit())
+                && bytes.starts_with(HEX_OFFSET_SEPARATOR) =>
+        {
+            bytes
+        }
+        _ => line,
+    }
 }
 
 #[cfg(test)]
@@ -100,5 +113,14 @@ mod tests {
                 problem: HexDumpProblem::NotHexDigit('x')
             })
         ));
+    }
+
+    #[test]
+    fn eight_digits_not_followed_by_the_two_spaces_of_an_offset_are_bytes() {
+        let packed = "deadbeef\n".parse::<HexDump>().map(HexDump::into_value);
+        let grouped = "01020304 05\n".parse::<HexDump>().map(HexDump::into_value);
+
+        assert_eq!(packed.ok(), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(grouped.ok(), Some(vec![1, 2, 3, 4, 5]));
     }
 }
