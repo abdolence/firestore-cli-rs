@@ -4,8 +4,10 @@ use crate::field_path::FieldPath;
 use crate::render::sorted_keys;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
-use firestore::{FirestoreCollectionId, FirestoreDocument, FirestoreVector};
-use std::collections::BTreeSet;
+use firestore::{
+    FirestoreCollectionId, FirestoreDocument, FirestoreFieldPathSegment, FirestoreVector,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
 
 /// Where a value sits inside a document: the field names and array positions on the way to it.
@@ -43,6 +45,20 @@ impl NodePath {
         self.0.len().saturating_sub(1)
     }
 
+    /// The path an update mask names this field by, `None` for the document itself and for a
+    /// value inside an array.
+    pub fn mask(&self) -> Option<MaskPath> {
+        let names = self
+            .0
+            .iter()
+            .map(|segment| match segment {
+                Segment::Field(name) => Some(name.clone()),
+                Segment::Index(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!names.is_empty()).then_some(MaskPath(names))
+    }
+
     /// The value this path names in `document`, `None` where the document has none there.
     pub fn value_in<'a>(&self, document: &'a FirestoreDocument) -> Option<&'a Value> {
         let (Segment::Field(name), inside) = self.0.split_first()? else {
@@ -70,6 +86,53 @@ impl From<&NodePath> for FieldPath {
                 Segment::Field(name) => field_path.field(name),
                 Segment::Index(index) => field_path.element(*index),
             })
+    }
+}
+
+/// The path of a field by the names of the maps on the way to it, which is how an update mask
+/// names a field. A mask cannot name an element of an array, so an array is written whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskPath(Vec<String>);
+
+impl MaskPath {
+    /// Fields that hold `value` at this path, inside a map for each name on the way, and nothing
+    /// else; no fields for `None`. Written with this path as the update mask, they set the field
+    /// to `value`, or delete it for `None`, and leave every other field as it is.
+    pub fn fields_with(&self, value: Option<Value>) -> HashMap<String, Value> {
+        let Some(value) = value else {
+            return HashMap::new();
+        };
+        let mut names = self.0.iter().rev();
+        let Some(name) = names.next() else {
+            return HashMap::new();
+        };
+        let field = HashMap::from([(name.clone(), value)]);
+        names.fold(field, |inner, name| {
+            let map = Value {
+                value_type: Some(ValueType::MapValue(MapValue { fields: inner })),
+            };
+            HashMap::from([(name.clone(), map)])
+        })
+    }
+}
+
+impl From<&MaskPath> for NodePath {
+    fn from(path: &MaskPath) -> Self {
+        Self(path.0.iter().cloned().map(Segment::Field).collect())
+    }
+}
+
+impl Display for MaskPath {
+    /// The path as an update mask writes it: each name bare when it is a simple name, else in
+    /// backticks, and a dot between them.
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for (position, name) in self.0.iter().enumerate() {
+            if position > 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{}", FirestoreFieldPathSegment::from(name.as_str()))?;
+        }
+        Ok(())
     }
 }
 
@@ -276,6 +339,19 @@ impl Tree {
         self.cursor = cursor.unwrap_or_default();
     }
 
+    /// Moves this tree from `from` to `to`, the same document as written or read again: the maps
+    /// and arrays open stay open, the subcollections stay as listed, and the cursor stays on the
+    /// row of the same path, else on the same row, which after a deleted field is the one that
+    /// took its place.
+    pub fn patch(&mut self, from: &FirestoreDocument, to: &FirestoreDocument) {
+        let at_cursor = self.at_cursor(from);
+        let rows = self.rows(to);
+        let same = at_cursor.and_then(|at_cursor| rows.iter().position(|row| at_cursor.is(row)));
+        self.cursor = same
+            .unwrap_or(self.cursor)
+            .min(rows.len().saturating_sub(1));
+    }
+
     pub fn cursor_row<'a>(&'a self, document: &'a FirestoreDocument) -> Option<Row<'a>> {
         self.rows(document).into_iter().nth(self.cursor)
     }
@@ -390,6 +466,18 @@ enum AtCursor {
     Field(NodePath, Fold),
     Subcollections(Fold),
     Subcollection(FirestoreCollectionId),
+}
+
+impl AtCursor {
+    /// Whether `row` is the row this was taken from, whatever its fold.
+    fn is(&self, row: &Row<'_>) -> bool {
+        match (self, row) {
+            (Self::Field(at, _), Row::Field { path, .. }) => at == path,
+            (Self::Subcollections(_), Row::Subcollections { .. }) => true,
+            (Self::Subcollection(at), Row::Subcollection(collection_id)) => at == *collection_id,
+            _ => false,
+        }
+    }
 }
 
 /// The values inside a map or an array that has some.

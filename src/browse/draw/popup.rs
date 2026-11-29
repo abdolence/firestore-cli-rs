@@ -1,17 +1,25 @@
 use super::footer::{Hint, Hints};
 use super::{PopupScroll, Viewport};
 use crate::browse::state::{Browser, Popup};
+use crate::browse::tree::{Listing, NodePath};
+use crate::browse::write::{Change, Confirmation, Edit, Note, Stage, ValueChange};
 use crate::field_path::FieldPath;
 use crate::render::{counted, cut_middle, type_name, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
-use firestore::FirestoreVector;
+use firestore::{FirestoreDb, FirestoreVector};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
+use similar::{ChangeTag, TextDiff};
 use std::borrow::Cow;
+use std::time::Duration;
+
+/// How long the diff of a confirmation may take, past which it settles for one with more lines
+/// removed and added than needed. The diff is drawn again every frame.
+const CONFIRMATION_DIFF_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// The columns a popup leaves free of the panes on either side of it.
 const POPUP_MARGIN: usize = 2;
@@ -26,9 +34,7 @@ const HEX_BYTES_PER_LINE: usize = 16;
 const POPUP_TAB: &str = "    ";
 
 impl Browser {
-    /// Draws `popup` over `body`, the area of the panes: a box as wide as its text and its
-    /// title, inside the panes, with its text wrapped to the box and scrolled to where
-    /// `viewport` keeps it.
+    /// Draws `popup` over `body`, the area of the panes.
     pub(super) fn draw_popup(
         &self,
         frame: &mut Frame,
@@ -55,39 +61,222 @@ impl Browser {
             }
             Popup::Help => (PopupTitle::named("keys"), PopupText::Help),
         };
-
-        let most = usize::from(body.width).saturating_sub(2 * POPUP_MARGIN + 2);
-        let inner_width = text.natural_width().max(title.width()).min(most);
-        let lines = text.lines(inner_width);
-        let rows = lines.len().min(usize::from(body.height).saturating_sub(2));
-        let area = body.centered(
-            Constraint::Length(u16::try_from(inner_width + 2).unwrap_or(u16::MAX)),
-            Constraint::Length(u16::try_from(rows + 2).unwrap_or(u16::MAX)),
-        );
-        let last_top = lines.len() - rows;
-        let scroll = viewport.popup.get_or_insert_with(PopupScroll::default);
-        scroll.top = scroll.top.min(last_top);
-        scroll.last_top = last_top;
-        let top = scroll.top;
-        viewport.page_rows = rows;
-
         let mut hints = vec![Hint::new("Esc", "close", 3)];
         if let Popup::Value { .. } = popup {
             hints.insert(0, Hint::new("y", "copy", 2));
         }
-        if last_top > 0 {
-            hints.insert(0, Hint::new("↑↓", "scroll", 1));
+        draw_box(frame, body, viewport, title, text, hints);
+    }
+
+    /// Draws the change `edit` waits to confirm over `body`: the path of the document in the
+    /// title, after it the field and what the change does to it, then the value before and after
+    /// as a line diff, the subcollections a deleted document leaves, and where the write stands.
+    pub(super) fn draw_confirmation(
+        &self,
+        frame: &mut Frame,
+        edit: &Edit,
+        confirmation: &Confirmation,
+        body: Rect,
+        viewport: &mut Viewport,
+    ) {
+        let change = confirmation.change();
+        let mut details = Vec::new();
+        let action = match change {
+            Change::Field { path, value } => {
+                details.push(FieldPath::from(&NodePath::from(path)).to_string());
+                value.as_ref().map_or("delete", type_name)
+            }
+            Change::Document(None) => "delete",
+            Change::Document(Some(_)) if edit.read().is_some() => "replace",
+            Change::Document(Some(_)) => "new",
+        };
+        details.push(action.to_string());
+        let title = PopupTitle {
+            name: FirestoreDb::relative_document_name(self.documents_path(), edit.document())
+                .to_string(),
+            details,
+        };
+
+        let view = self.value_view();
+        let mut lines = edit
+            .value_change()
+            .map(|values| diff_lines(values, &view))
+            .unwrap_or_default();
+        let deletes_document = matches!(change, Change::Document(None));
+        let listing = self.level().tree().listing();
+        if deletes_document {
+            lines.push(MarkedLine::blank());
+            lines.push(subcollections_line(listing));
         }
-        let mut hints = Hints(hints).fitted(inner_width.saturating_sub(2)).line();
-        hints.spans.insert(0, Span::from(" "));
-        hints.spans.push(Span::from(" "));
-        let block = Block::bordered()
-            .title(title.line(inner_width))
-            .title_bottom(hints)
-            .border_style(Style::new().cyan());
-        let shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(shown).block(block), area);
+        let stage_lines = match confirmation.stage() {
+            _ if edit.is_gone() => vec![MarkedLine::note(
+                "the document no longer exists",
+                Style::new().red(),
+            )],
+            Stage::Asking(None) => Vec::new(),
+            Stage::Asking(Some(Note::Changed)) => vec![MarkedLine::note(
+                "nothing was written: the document changed since it was read, and the diff is \
+                 against what it holds now",
+                Style::new().yellow(),
+            )],
+            Stage::Asking(Some(Note::Stopped)) => vec![MarkedLine::note(
+                "stopped waiting: the write may have reached Firestore, and y tries again",
+                Style::new().yellow(),
+            )],
+            Stage::Writing(_) => vec![MarkedLine::note("writing…", Style::new().yellow())],
+            Stage::Reading(_) => vec![MarkedLine::note(
+                "reading the document again…",
+                Style::new().yellow(),
+            )],
+            Stage::Failed(error) => vec![
+                MarkedLine::note(&format!("error: {error}"), Style::new().red()),
+                MarkedLine::note("y tries again", Style::new().dim()),
+            ],
+        };
+        if !stage_lines.is_empty() {
+            lines.push(MarkedLine::blank());
+            lines.extend(stage_lines);
+        }
+
+        let mut hints = Vec::new();
+        if edit.is_waiting() {
+            hints.push(Hint::new("Ctrl-C", "stop", 4));
+        } else if edit.is_gone() {
+            hints.push(Hint::new("n", "close", 4));
+        } else {
+            let deletes = matches!(
+                change,
+                Change::Field { value: None, .. } | Change::Document(None)
+            );
+            if !self.waits_for_listing() {
+                hints.push(Hint::new("y", if deletes { "delete" } else { "write" }, 4));
+            }
+            if confirmation.has_draft() {
+                hints.push(Hint::new("e", "edit", 2));
+            }
+            hints.push(Hint::new("n", "discard", 3));
+        }
+        draw_box(
+            frame,
+            body,
+            viewport,
+            title,
+            PopupText::Marked(lines),
+            hints,
+        );
+    }
+}
+
+/// Draws a box over `body`, the area of the panes, as wide as its text, its title and its
+/// `hints`, inside the panes, with its text wrapped to the box and scrolled to where `viewport`
+/// keeps it, and the hints on its bottom border.
+fn draw_box(
+    frame: &mut Frame,
+    body: Rect,
+    viewport: &mut Viewport,
+    title: PopupTitle,
+    text: PopupText,
+    mut hints: Vec<Hint>,
+) {
+    let most = usize::from(body.width).saturating_sub(2 * POPUP_MARGIN + 2);
+    let hints_width = usize::from(Hints(hints.clone()).columns()) + 2;
+    let inner_width = text
+        .natural_width()
+        .max(title.width())
+        .max(hints_width)
+        .min(most);
+    let lines = text.lines(inner_width);
+    let rows = lines.len().min(usize::from(body.height).saturating_sub(2));
+    let area = body.centered(
+        Constraint::Length(u16::try_from(inner_width + 2).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(rows + 2).unwrap_or(u16::MAX)),
+    );
+    let last_top = lines.len() - rows;
+    let scroll = viewport.popup.get_or_insert_with(PopupScroll::default);
+    scroll.top = scroll.top.min(last_top);
+    scroll.last_top = last_top;
+    let top = scroll.top;
+    viewport.page_rows = rows;
+
+    if last_top > 0 {
+        hints.insert(0, Hint::new("↑↓", "scroll", 1));
+    }
+    let mut hints = Hints(hints).fitted(inner_width.saturating_sub(2)).line();
+    hints.spans.insert(0, Span::from(" "));
+    hints.spans.push(Span::from(" "));
+    let block = Block::bordered()
+        .title(title.line(inner_width))
+        .title_bottom(hints)
+        .border_style(Style::new().cyan());
+    let shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+/// The value before and after a change as a line diff: the lines both share dim, the others
+/// after a `-` or a `+`.
+fn diff_lines(values: ValueChange, view: &View<'_>) -> Vec<MarkedLine> {
+    if values.before == values.after {
+        return vec![MarkedLine::note("no change", Style::new().dim())];
+    }
+    let text = |value: Option<Value>| {
+        value
+            .map(|value| diff_text(&value, view))
+            .unwrap_or_default()
+    };
+    let before = text(values.before);
+    let after = text(values.after);
+    TextDiff::configure()
+        .timeout(CONFIRMATION_DIFF_TIMEOUT)
+        .diff_lines(&before, &after)
+        .iter_all_changes()
+        .map(|line| {
+            let (marker, style) = match line.tag() {
+                ChangeTag::Equal => ("  ", Style::new().dim()),
+                ChangeTag::Delete => ("- ", Style::new().red()),
+                ChangeTag::Insert => ("+ ", Style::new().green()),
+            };
+            MarkedLine {
+                marker,
+                text: line.value().trim_end_matches(['\r', '\n']).to_string(),
+                style,
+            }
+        })
+        .collect()
+}
+
+/// `value` as the value popup shows it, with bytes as lines of [`HEX_BYTES_PER_LINE`], so that a
+/// diff compares the text that was seen. An empty string shows as `""`, which would otherwise
+/// have no line.
+fn diff_text(value: &Value, view: &View<'_>) -> String {
+    match &value.value_type {
+        Some(ValueType::BytesValue(bytes)) => hex_lines(bytes, HEX_BYTES_PER_LINE).join("\n"),
+        Some(ValueType::StringValue(text)) if text.is_empty() => "\"\"".to_string(),
+        _ => view.pretty_value(value),
+    }
+}
+
+/// What deleting a document leaves under it, as its listing found it.
+fn subcollections_line(listing: &Listing) -> MarkedLine {
+    match listing {
+        Listing::Listed(collection_ids) if collection_ids.is_empty() => {
+            MarkedLine::note("no subcollections", Style::new().dim())
+        }
+        Listing::Listed(collection_ids) => {
+            let names: Vec<String> = collection_ids.iter().map(ToString::to_string).collect();
+            MarkedLine::note(
+                &format!("the subcollections stay: {}", names.join(", ")),
+                Style::new().yellow(),
+            )
+        }
+        Listing::Pending(_) => MarkedLine::note("listing the subcollections…", Style::new().dim()),
+        Listing::Failed(error) => MarkedLine::note(
+            &format!("the subcollections could not be listed: {error}"),
+            Style::new().red(),
+        ),
+        Listing::NotListed => {
+            MarkedLine::note("the subcollections were not listed", Style::new().dim())
+        }
     }
 }
 
@@ -148,6 +337,29 @@ enum PopupText<'a> {
     Hex(&'a [u8]),
     /// Every key of the browser, by where it works.
     Help,
+    Marked(Vec<MarkedLine>),
+}
+
+/// A line of a popup after a marker of its own, such as the `-` and `+` of a diff, in a style of
+/// its own. It wraps at words, and its wrapped lines start under its text.
+struct MarkedLine {
+    marker: &'static str,
+    text: String,
+    style: Style,
+}
+
+impl MarkedLine {
+    fn note(text: &str, style: Style) -> Self {
+        Self {
+            marker: "",
+            text: text.to_string(),
+            style,
+        }
+    }
+
+    fn blank() -> Self {
+        Self::note("", Style::new())
+    }
 }
 
 impl<'a> PopupText<'a> {
@@ -176,6 +388,15 @@ impl<'a> PopupText<'a> {
                     .unwrap_or_default()
                     .min(HELP_MAX_WIDTH)
             }
+            Self::Marked(lines) => lines
+                .iter()
+                .flat_map(|line| {
+                    let marker = Span::from(line.marker).width();
+                    text_lines(&line.text)
+                        .map(move |text| marker + Span::from(text.as_ref()).width())
+                })
+                .max()
+                .unwrap_or_default(),
         }
     }
 
@@ -196,21 +417,35 @@ impl<'a> PopupText<'a> {
                     .into_iter()
                     .find(|&count| hex_line_width(count) <= width)
                     .unwrap_or(4);
-                bytes
-                    .chunks(per_line)
-                    .enumerate()
-                    .map(|(line, chunk)| {
-                        let hex: Vec<String> =
-                            chunk.iter().map(|byte| format!("{byte:02x}")).collect();
-                        Line::from(format!(
-                            "{:0width$x}  {}",
-                            line * per_line,
-                            hex.join(" "),
-                            width = HEX_OFFSET_WIDTH
-                        ))
-                    })
+                hex_lines(bytes, per_line)
+                    .into_iter()
+                    .map(Line::from)
                     .collect()
             }
+            Self::Marked(lines) => lines
+                .iter()
+                .flat_map(|line| {
+                    let indent = " ".repeat(Span::from(line.marker).width());
+                    let room = width.saturating_sub(indent.len()).max(1);
+                    let mut wrapped: Vec<Line<'static>> = text_lines(&line.text)
+                        .flat_map(|text| {
+                            textwrap::wrap(&text, room)
+                                .into_iter()
+                                .map(Cow::into_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .enumerate()
+                        .map(|(position, text)| {
+                            let lead = if position == 0 { line.marker } else { &indent };
+                            Line::from(format!("{lead}{text}")).style(line.style)
+                        })
+                        .collect();
+                    if wrapped.is_empty() {
+                        wrapped.push(Line::from(line.marker).style(line.style));
+                    }
+                    wrapped
+                })
+                .collect(),
             Self::Help => {
                 let action_column = help_action_column();
                 let indent = " ".repeat(action_column);
@@ -253,6 +488,23 @@ fn text_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
             Cow::Borrowed(line)
         }
     })
+}
+
+/// `bytes` in hexadecimal, `per_line` to a line, each line after the offset of its first byte.
+fn hex_lines(bytes: &[u8], per_line: usize) -> Vec<String> {
+    bytes
+        .chunks(per_line)
+        .enumerate()
+        .map(|(line, chunk)| {
+            let hex: Vec<String> = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                "{:0width$x}  {}",
+                line * per_line,
+                hex.join(" "),
+                width = HEX_OFFSET_WIDTH
+            )
+        })
+        .collect()
 }
 
 /// The columns of a line of `count` bytes in hexadecimal, after its offset.
@@ -330,6 +582,14 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 action: "copy the value under the cursor, or its path, to the clipboard",
             },
             HelpKey {
+                keys: "e",
+                action: "edit the string under the cursor on one line, then confirm the change",
+            },
+            HelpKey {
+                keys: "d",
+                action: "delete the field under the cursor, or from the documents, the document, once confirmed; an element of an array is not deleted alone",
+            },
+            HelpKey {
                 keys: "r",
                 action: "read the documents again with their filter",
             },
@@ -347,7 +607,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpKey {
                 keys: "Ctrl-C",
-                action: "stop waiting for Firestore, else close the popup or the editor, else quit",
+                action: "stop waiting for Firestore, else close the popup, the change or the editor, else quit",
             },
             HelpKey {
                 keys: "q",
@@ -385,6 +645,44 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpKey {
                 keys: "Ctrl-G",
                 action: "show the whole error of the filter",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Value editor",
+        keys: &[
+            HelpKey {
+                keys: "Enter",
+                action: "show the change, to confirm it",
+            },
+            HelpKey {
+                keys: "Esc",
+                action: "close the editor and change nothing",
+            },
+            HelpKey {
+                keys: "other keys",
+                action: "edit the line as in the filter editor",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Confirmation",
+        keys: &[
+            HelpKey {
+                keys: "y",
+                action: "write the change, if the document is still as it was read; else read it again and show the change over it",
+            },
+            HelpKey {
+                keys: "e",
+                action: "go back to the editor with the text as it was left",
+            },
+            HelpKey {
+                keys: "n Esc",
+                action: "discard the change",
+            },
+            HelpKey {
+                keys: "Ctrl-C",
+                action: "stop waiting for the write, else discard the change",
             },
         ],
     },

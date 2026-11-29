@@ -13,10 +13,20 @@ pub type FsqResult<T> = Result<T, FsqError>;
 /// Whether `error` is Firestore refusing to run a pipeline on this database, as a Standard edition
 /// database does with `FAILED_PRECONDITION`.
 pub fn is_pipeline_refusal(error: &FirestoreError) -> bool {
+    is_refused_with(error, Code::FailedPrecondition)
+}
+
+/// Whether `error` is Firestore refusing a write whose update time precondition does not hold:
+/// the document changed since it was read, or no longer exists. Firestore refuses both with
+/// `FAILED_PRECONDITION`.
+pub fn is_stale_write(error: &FirestoreError) -> bool {
+    is_refused_with(error, Code::FailedPrecondition)
+}
+
+fn is_refused_with(error: &FirestoreError, code: Code) -> bool {
     matches!(
         error,
-        FirestoreError::DatabaseError(refused)
-            if refused.public.code == format!("{:?}", Code::FailedPrecondition)
+        FirestoreError::DatabaseError(refused) if refused.public.code == format!("{code:?}")
     )
 }
 
@@ -76,6 +86,8 @@ pub enum FsqError {
     BrowseNeedsTerminal,
     #[error("a call to Firestore failed: {0}")]
     CallPanicked(#[source] tokio::task::JoinError),
+    #[error(transparent)]
+    NoUpdateTime(NoUpdateTime),
     #[error(transparent)]
     InputsFailed(InputsFailed),
     #[error(transparent)]
@@ -273,6 +285,13 @@ pub struct PagerFailed {
     pub command: String,
     #[source]
     pub source: std::io::Error,
+}
+
+/// A document read without its update time, which the precondition of a write to it needs.
+#[derive(Debug, Error)]
+#[error("{document} was read without its update time, so a write cannot check that it is unchanged; r reads the documents again")]
+pub struct NoUpdateTime {
+    pub document: String,
 }
 
 #[derive(Debug, Error)]

@@ -118,8 +118,9 @@ impl Wait {
 
 impl Browser {
     /// Draws the header with the collection and its filter, the documents and the tree of the
-    /// selected one side by side, the footer with the keys or the filter editor, under it the
-    /// error of a failed filter or listing, and over the panes the popup, if one is open.
+    /// selected one side by side, the footer with the keys or an editor, under it the error of a
+    /// failed filter or listing, and over the panes the popup or the confirmation of a change,
+    /// if one is open.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let level = self.level();
         let pending_query = match level.load() {
@@ -152,9 +153,15 @@ impl Browser {
         self.draw_tree(frame, tree, viewport, listing_waited);
         self.draw_footer(frame, footer, viewport);
         frame.render_widget(Paragraph::new(error), error_area);
-        match self.popup() {
-            Some(popup) => self.draw_popup(frame, popup, body, viewport),
-            None => viewport.popup = None,
+        let confirming = self
+            .edit()
+            .and_then(|edit| Some((edit, edit.confirmation()?)));
+        match (self.popup(), confirming) {
+            (Some(popup), _) => self.draw_popup(frame, popup, body, viewport),
+            (None, Some((edit, confirmation))) => {
+                self.draw_confirmation(frame, edit, confirmation, body, viewport)
+            }
+            (None, None) => viewport.popup = None,
         }
     }
 
@@ -728,8 +735,8 @@ fn value_style(value: &Value) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::editor::Edit;
-    use crate::browse::fixtures::{books, browser_of, opened};
+    use crate::browse::editor::LineEdit;
+    use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
     use crate::errors::FsqError;
@@ -848,7 +855,7 @@ mod tests {
 
     fn edit_filter(browser: &mut Browser, text: &str) {
         browser.update(Message::EditFilter);
-        browser.update(Message::Edit(Edit::DeleteToStart));
+        browser.update(Message::Edit(LineEdit::DeleteToStart));
         browser.update(Message::Paste(text.to_string()));
     }
 
@@ -1103,7 +1110,7 @@ mod tests {
             let before_cursor: String = editor.chars().take(usize::from(cursor.x)).collect();
             assert!(before_cursor.ends_with("published DESC, title"), "{editor}");
 
-            browser.update(Message::Edit(Edit::Start));
+            browser.update(Message::Edit(LineEdit::Start));
             let at_start = screen.draw(&browser);
             assert!(
                 at_start[19].starts_with("/ WHERE genre"),
@@ -1281,7 +1288,7 @@ mod tests {
         line_with(&in_editor, "run it again");
         screen.press(&mut browser, KeyCode::Esc);
         assert_eq!(
-            browser.filter_editor().map(|editor| editor.text()),
+            browser.filter_editor().map(|editor| editor.line().text()),
             Some("WHERE pagez > 100")
         );
 
@@ -1477,5 +1484,52 @@ mod tests {
             wide[2]
         );
         assert_eq!(in_documents_pane(&narrow[2]), "▌Zk3QmX9aB7cD2eF4gH57");
+    }
+
+    #[test]
+    fn a_confirmation_shows_the_paths_and_the_value_before_and_after_as_a_line_diff() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "title");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Char('e'));
+        browser.update(Message::Edit(LineEdit::DeleteToStart));
+        browser.update(Message::Paste("Dune Messiah".to_string()));
+
+        let shown = screen.press(&mut browser, KeyCode::Enter);
+
+        line_with(&shown, "┌ books/dune · title · string ");
+        assert!(line_with(&shown, "- Dune").contains("│"));
+        line_with(&shown, "+ Dune Messiah");
+        let hints = line_with(&shown, "y write");
+        assert!(
+            hints.contains("e edit") && hints.contains("n discard"),
+            "{hints}"
+        );
+    }
+
+    #[test]
+    fn the_confirmation_of_a_document_delete_names_the_subcollections_that_stay() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let mut screen = TestScreen::new(80, 60);
+        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Delete)
+        else {
+            panic!("no listing")
+        };
+
+        let listing = screen.draw(&browser);
+        browser.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(vec![
+                "orders".parse().expect("a collection ID"),
+                "reviews".parse().expect("a collection ID"),
+            ]),
+        });
+        let listed = screen.draw(&browser);
+
+        line_with(&listing, "listing the subcollections");
+        assert!(!line_with(&listing, "n discard").contains("y delete"));
+        line_with(&listed, "┌ books/dune · delete ");
+        line_with(&listed, r#"-   "title": "Dune""#);
+        line_with(&listed, "the subcollections stay: orders, reviews");
+        line_with(&listed, "y delete");
     }
 }

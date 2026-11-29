@@ -5,7 +5,26 @@ use super::state::{Browser, DocumentsQuery, Effect, Message};
 use super::tree::NodePath;
 use super::{BrowseTarget, FilterTail};
 use crate::render::fixtures::{document, string, DOCUMENTS_PATH};
+use firestore::gcloud_sdk::prost_types::Timestamp;
 use firestore::FirestoreDocument;
+
+/// The update time the documents of a test were read with.
+pub const READ_AT: Timestamp = Timestamp {
+    seconds: 1_700_000_100,
+    nanos: 0,
+};
+
+/// The update time of a write after [`READ_AT`].
+pub const WRITTEN_AT: Timestamp = Timestamp {
+    seconds: 1_700_000_200,
+    nanos: 0,
+};
+
+/// `document` as stored with the update time `update_time`.
+pub fn stored(mut document: FirestoreDocument, update_time: Timestamp) -> FirestoreDocument {
+    document.update_time = Some(update_time);
+    document
+}
 
 /// A browser of `collection` read with `filter`, before its first documents, and the query that
 /// reads them.

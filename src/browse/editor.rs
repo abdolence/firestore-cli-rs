@@ -1,12 +1,16 @@
 use super::state::FilterTail;
+use super::tree::{MaskPath, NodePath};
+use super::write::Change;
+use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
+use firestore::gcloud_sdk::google::firestore::v1::Value;
 use ratatui::buffer::CellWidth;
 use reedline::LineBuffer;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// A change to the filter being edited. The cursor moves and deletes by grapheme, and by word as
+/// A change to a line being edited. The cursor moves and deletes by grapheme, and by word as
 /// Unicode splits words, the way fsq's prompt edits a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Edit {
+pub enum LineEdit {
     Insert(char),
     DeleteBefore,
     DeleteAfter,
@@ -16,6 +20,73 @@ pub enum Edit {
     Right,
     Start,
     End,
+}
+
+/// A line of text being edited and the cursor in it.
+#[derive(Debug)]
+pub struct LineEditor(LineBuffer);
+
+impl LineEditor {
+    pub fn apply(&mut self, edit: LineEdit) {
+        let line = &mut self.0;
+        match edit {
+            LineEdit::Insert(typed) => line.insert_char(typed),
+            LineEdit::DeleteBefore => line.delete_left_grapheme(),
+            LineEdit::DeleteAfter => line.delete_right_grapheme(),
+            LineEdit::DeleteWordBefore => line.delete_word_left(),
+            LineEdit::DeleteToStart => line.clear_to_insertion_point(),
+            LineEdit::Left => line.move_left(),
+            LineEdit::Right => line.move_right(),
+            LineEdit::Start => line.move_to_start(),
+            LineEdit::End => line.move_to_end(),
+        }
+    }
+
+    /// Inserts `pasted` at the cursor as one line: a line break, a tab or another control
+    /// character becomes a space.
+    pub fn paste(&mut self, pasted: &str) {
+        let line = pasted.replace("\r\n", " ").replace(char::is_control, " ");
+        self.0.insert_str(&line);
+    }
+
+    pub fn text(&self) -> &str {
+        self.0.get_buffer()
+    }
+
+    /// The byte position of the cursor in [`Self::text`], at the start of a grapheme.
+    pub fn cursor(&self) -> usize {
+        self.0.insertion_point()
+    }
+
+    /// The part of the text that shows in `width` columns. It starts from `from`, the start of
+    /// the window in the frame before, scrolls only as far as keeps the cursor in view, and
+    /// scrolls back while the end of the text shows with room to spare.
+    pub fn window(&self, width: usize, from: usize) -> Window {
+        let stops = Stops::of(self.text());
+        let cursor = stops.at_or_after(self.cursor());
+        let mut start = stops.at_or_before(from).min(cursor);
+        while start < cursor && !stops.shows(start, cursor, width) {
+            start += 1;
+        }
+        while start > 0
+            && stops.end(start, width) == stops.last()
+            && stops.need(start - 1, stops.last()) <= width
+        {
+            start -= 1;
+        }
+        Window {
+            start: stops.byte(start),
+            end: stops.byte(stops.end(start, width)),
+            cursor_column: usize::from(start > 0) + stops.column(cursor) - stops.column(start),
+        }
+    }
+}
+
+impl From<&str> for LineEditor {
+    /// An editor of `text`, with the cursor at its end.
+    fn from(text: &str) -> Self {
+        Self(LineBuffer::from(text))
+    }
 }
 
 /// The most filters a [`FilterHistory`] keeps.
@@ -48,10 +119,10 @@ pub enum Recall {
     Newer,
 }
 
-/// The text of a filter being edited and the cursor in it.
+/// A filter being edited.
 #[derive(Debug)]
 pub struct FilterEditor {
-    line: LineBuffer,
+    line: LineEditor,
     /// `None` until a filter is recalled from the history.
     recalled: Option<Recalled>,
 }
@@ -79,7 +150,7 @@ impl FilterEditor {
         };
         let draft = match self.recalled.take() {
             Some(recalled) => recalled.draft,
-            None => self.text().to_string(),
+            None => self.line.text().to_string(),
         };
         let text = match back {
             Some(back) => {
@@ -89,60 +160,15 @@ impl FilterEditor {
             }
             None => draft,
         };
-        self.line = LineBuffer::from(text.as_str());
+        self.line = LineEditor::from(text.as_str());
     }
 
-    pub fn apply(&mut self, edit: Edit) {
-        match edit {
-            Edit::Insert(typed) => self.line.insert_char(typed),
-            Edit::DeleteBefore => self.line.delete_left_grapheme(),
-            Edit::DeleteAfter => self.line.delete_right_grapheme(),
-            Edit::DeleteWordBefore => self.line.delete_word_left(),
-            Edit::DeleteToStart => self.line.clear_to_insertion_point(),
-            Edit::Left => self.line.move_left(),
-            Edit::Right => self.line.move_right(),
-            Edit::Start => self.line.move_to_start(),
-            Edit::End => self.line.move_to_end(),
-        }
+    pub fn line(&self) -> &LineEditor {
+        &self.line
     }
 
-    /// Inserts `pasted` at the cursor as one line: a line break, a tab or another control
-    /// character becomes a space.
-    pub fn paste(&mut self, pasted: &str) {
-        let line = pasted.replace("\r\n", " ").replace(char::is_control, " ");
-        self.line.insert_str(&line);
-    }
-
-    pub fn text(&self) -> &str {
-        self.line.get_buffer()
-    }
-
-    /// The byte position of the cursor in [`Self::text`], at the start of a grapheme.
-    pub fn cursor(&self) -> usize {
-        self.line.insertion_point()
-    }
-
-    /// The part of the text that shows in `width` columns. It starts from `from`, the start of
-    /// the window in the frame before, scrolls only as far as keeps the cursor in view, and
-    /// scrolls back while the end of the text shows with room to spare.
-    pub fn window(&self, width: usize, from: usize) -> Window {
-        let stops = Stops::of(self.text());
-        let cursor = stops.at_or_after(self.cursor());
-        let mut start = stops.at_or_before(from).min(cursor);
-        while start < cursor && !stops.shows(start, cursor, width) {
-            start += 1;
-        }
-        while start > 0
-            && stops.end(start, width) == stops.last()
-            && stops.need(start - 1, stops.last()) <= width
-        {
-            start -= 1;
-        }
-        Window {
-            start: stops.byte(start),
-            end: stops.byte(stops.end(start, width)),
-            cursor_column: usize::from(start > 0) + stops.column(cursor) - stops.column(start),
-        }
+    pub fn line_mut(&mut self) -> &mut LineEditor {
+        &mut self.line
     }
 }
 
@@ -231,8 +257,81 @@ impl From<&FilterTail> for FilterEditor {
     /// An editor of `filter`, with the cursor at its end.
     fn from(filter: &FilterTail) -> Self {
         Self {
-            line: LineBuffer::from(filter.to_string().as_str()),
+            line: LineEditor::from(filter.to_string().as_str()),
             recalled: None,
+        }
+    }
+}
+
+/// The one-line editor of the value of a field. It keeps the type of the value: its text is what
+/// the tree shows of the value, and it reads back to a value of the same type.
+#[derive(Debug)]
+pub struct ValueEditor {
+    path: MaskPath,
+    kind: ScalarKind,
+    line: LineEditor,
+}
+
+impl ValueEditor {
+    /// An editor of `value` at `path`, with the cursor at the end of its text. `None` for a value
+    /// inside an array, which is written whole, and for a value that does not fit on one line.
+    pub fn new(path: &NodePath, value: &Value) -> Option<Self> {
+        let path = path.mask()?;
+        let (kind, text) = ScalarKind::of(value)?;
+        Some(Self {
+            path,
+            kind,
+            line: LineEditor::from(text.as_str()),
+        })
+    }
+
+    pub fn path(&self) -> &MaskPath {
+        &self.path
+    }
+
+    pub fn line(&self) -> &LineEditor {
+        &self.line
+    }
+
+    pub fn line_mut(&mut self) -> &mut LineEditor {
+        &mut self.line
+    }
+
+    /// The change the text stands for: the field set to the value the text reads as.
+    pub fn change(&self) -> Change {
+        Change::Field {
+            path: self.path.clone(),
+            value: Some(self.kind.value(self.line.text())),
+        }
+    }
+}
+
+/// The types of value the one-line editor edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    /// A string without control characters, which the tree shows as it is.
+    String,
+}
+
+impl ScalarKind {
+    /// The kind of `value` and the text an editor of it starts with, `None` for a value the
+    /// one-line editor does not edit.
+    fn of(value: &Value) -> Option<(Self, String)> {
+        match &value.value_type {
+            Some(ValueType::StringValue(text)) if !text.contains(char::is_control) => {
+                Some((Self::String, text.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The value of this kind that `text` reads as.
+    fn value(self, text: &str) -> Value {
+        let value_type = match self {
+            Self::String => ValueType::StringValue(text.to_string()),
+        };
+        Value {
+            value_type: Some(value_type),
         }
     }
 }
@@ -257,11 +356,11 @@ mod tests {
     const LONG_FILTER: &str =
         "WHERE genre = 'Science fiction' AND pages BETWEEN 200 AND 900 ORDER BY rating DESC";
 
-    fn editor(text: &str) -> FilterEditor {
-        FilterEditor::from(&FilterTail::from(text))
+    fn editor(text: &str) -> LineEditor {
+        LineEditor::from(text)
     }
 
-    fn edited(text: &str, edits: &[Edit]) -> FilterEditor {
+    fn edited(text: &str, edits: &[LineEdit]) -> LineEditor {
         let mut editor = editor(text);
         for edit in edits {
             editor.apply(*edit);
@@ -269,7 +368,7 @@ mod tests {
         editor
     }
 
-    fn shown(editor: &FilterEditor, window: Window) -> &str {
+    fn shown(editor: &LineEditor, window: Window) -> &str {
         &editor.text()[window.start..window.end]
     }
 
@@ -299,9 +398,9 @@ mod tests {
 
     #[test]
     fn a_paste_goes_in_at_the_cursor_as_one_line() {
-        let mut editor = edited("WHERE  ORDER BY title", &[Edit::Start]);
+        let mut editor = edited("WHERE  ORDER BY title", &[LineEdit::Start]);
         for _ in 0.."WHERE ".len() {
-            editor.apply(Edit::Right);
+            editor.apply(LineEdit::Right);
         }
 
         editor.paste("genre = 'sf'\r\nAND\tpages > 100\n");
@@ -339,19 +438,19 @@ mod tests {
         let mut editor = editor(LONG_FILTER);
         let at_end = editor.window(40, 0);
 
-        editor.apply(Edit::Left);
+        editor.apply(LineEdit::Left);
         let one_left = editor.window(40, at_end.start);
         assert_eq!(one_left.start, at_end.start);
         assert_eq!(one_left.cursor_column, at_end.cursor_column - 1);
 
-        editor.apply(Edit::Start);
+        editor.apply(LineEdit::Start);
         let at_start = editor.window(40, one_left.start);
         assert_eq!(at_start.start, 0);
         assert_eq!(at_start.cursor_column, 0);
         assert!(at_start.end < LONG_FILTER.len());
 
         for _ in 0..60 {
-            editor.apply(Edit::Right);
+            editor.apply(LineEdit::Right);
         }
         let moved = editor.window(40, at_start.start);
         assert!(moved.start > 0);
@@ -365,7 +464,7 @@ mod tests {
         let at_end = editor.window(40, 0);
 
         for _ in 0..50 {
-            editor.apply(Edit::DeleteBefore);
+            editor.apply(LineEdit::DeleteBefore);
         }
         let window = editor.window(40, at_end.start);
 
