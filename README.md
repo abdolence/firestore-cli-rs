@@ -8,7 +8,7 @@ collection browser, and a scripting mode with JSON output. It is built on the
 query format of the Enterprise edition. The SQL dialect is documented in the
 [firestore book](https://firestore-rust.abdolence.dev).
 
-![fsq REPL: SELECT, UPDATE, describing a collection, listing subcollections, browsing and generating Rust code](media/fsq-demo.webp)
+![fsq REPL: SELECT, UPDATE, describing a collection, listing subcollections, browsing, editing a value and generating Rust code](media/fsq-demo.webp)
 
 * **SQL REPL:** highlighting, completion of collections and fields, statements across several lines and a history,
   see [The REPL](#the-repl);
