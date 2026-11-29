@@ -48,14 +48,22 @@ impl NodePath {
     /// The path an update mask names this field by, `None` for the document itself and for a
     /// value inside an array.
     pub fn mask(&self) -> Option<MaskPath> {
-        let names = self
+        self.written_field()
+            .filter(|field| field.0.len() == self.0.len())
+    }
+
+    /// The field a write of this value writes: the value's own field, or for a value inside an
+    /// array, the field that holds the array, which is written whole. `None` for the document
+    /// itself.
+    pub fn written_field(&self) -> Option<MaskPath> {
+        let names: Vec<String> = self
             .0
             .iter()
-            .map(|segment| match segment {
+            .map_while(|segment| match segment {
                 Segment::Field(name) => Some(name.clone()),
                 Segment::Index(_) => None,
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect();
         (!names.is_empty()).then_some(MaskPath(names))
     }
 

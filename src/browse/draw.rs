@@ -119,8 +119,8 @@ impl Wait {
 impl Browser {
     /// Draws the header with the collection and its filter, the documents and the tree of the
     /// selected one side by side, the footer with the keys or an editor, under it the error of a
-    /// failed filter or listing, and over the panes the popup or the confirmation of a change,
-    /// if one is open.
+    /// failed filter or listing, and over the panes the popup, the confirmation of a change, or
+    /// the error of a text the external editor saved, if one is open.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let level = self.level();
         let pending_query = match level.load() {
@@ -156,12 +156,19 @@ impl Browser {
         let confirming = self
             .edit()
             .and_then(|edit| Some((edit, edit.confirmation()?)));
-        match (self.popup(), confirming) {
-            (Some(popup), _) => self.draw_popup(frame, popup, body, viewport),
-            (None, Some((edit, confirmation))) => {
+        let rejected = self.edit().and_then(|edit| {
+            let draft = edit.external_draft()?;
+            Some((edit, draft, draft.error()?))
+        });
+        match (self.popup(), confirming, rejected) {
+            (Some(popup), _, _) => self.draw_popup(frame, popup, body, viewport),
+            (None, Some((edit, confirmation)), _) => {
                 self.draw_confirmation(frame, edit, confirmation, body, viewport)
             }
-            (None, None) => viewport.popup = None,
+            (None, None, Some((edit, draft, error))) => {
+                self.draw_rejected_text(frame, edit, draft, error, body, viewport)
+            }
+            (None, None, None) => viewport.popup = None,
         }
     }
 
@@ -736,6 +743,7 @@ fn value_style(value: &Value) -> Style {
 mod tests {
     use super::*;
     use crate::browse::editor::{LineEdit, ValueEditor};
+    use crate::browse::external::{EditorOutcome, ExternalDraft};
     use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
@@ -1172,7 +1180,7 @@ mod tests {
     #[test]
     fn question_mark_lists_the_keys_of_the_panes_and_of_the_editor() {
         let mut browser = browser_of("books", "", vec![dune()]);
-        let mut screen = TestScreen::new(120, 40);
+        let mut screen = TestScreen::new(120, 50);
 
         let help = screen.press(&mut browser, KeyCode::Char('?'));
 
@@ -1560,5 +1568,26 @@ mod tests {
         line_with(&listed, r#"-   "title": "Dune""#);
         line_with(&listed, "the subcollections stay: orders, reviews");
         line_with(&listed, "y delete");
+    }
+
+    #[test]
+    fn a_text_the_external_editor_saved_that_does_not_read_shows_its_error_and_e_and_n() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "address");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Char('E'));
+        let saved = EditorOutcome::Saved("{\"city\": }".to_string());
+        browser.update(Message::EditorClosed(Ok(saved)));
+
+        let shown = screen.draw(&browser);
+
+        let error = browser
+            .edit()
+            .and_then(Edit::external_draft)
+            .and_then(ExternalDraft::error)
+            .expect("the error of the text");
+        line_with(&shown, "┌ books/dune · address ");
+        line_with(&shown, &format!("error: {error}"));
+        let hints = line_with(&shown, "e edit");
+        assert!(hints.contains("n discard"), "{hints}");
     }
 }

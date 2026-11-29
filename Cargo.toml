@@ -40,6 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 shlex = "2"
 similar = "3.2"
+tempfile = "3"
 # Breaking at spaces is enough for the browser's error lines; the default line breaking pulls in
 # the ICU segmenter.
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }

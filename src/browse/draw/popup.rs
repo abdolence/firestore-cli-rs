@@ -1,8 +1,11 @@
 use super::footer::{Hint, Hints};
 use super::{PopupScroll, Viewport};
-use crate::browse::state::{Browser, Popup};
+use crate::browse::external::ExternalDraft;
+use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
+use crate::browse::state::{Browser, EditorChoice, Popup};
 use crate::browse::tree::{Listing, NodePath};
 use crate::browse::write::{Change, Confirmation, Edit, Note, Stage, ValueChange};
+use crate::errors::FsqError;
 use crate::field_path::FieldPath;
 use crate::render::{counted, cut_middle, type_name, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
@@ -23,12 +26,6 @@ const CONFIRMATION_DIFF_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// The columns a popup leaves free of the panes on either side of it.
 const POPUP_MARGIN: usize = 2;
-
-/// The columns of the offset that starts each line of bytes in hexadecimal.
-const HEX_OFFSET_WIDTH: usize = 8;
-
-/// The most bytes a line of hexadecimal holds, when the popup has room for them.
-const HEX_BYTES_PER_LINE: usize = 16;
 
 /// The columns a tab in a value takes in a popup.
 const POPUP_TAB: &str = "    ";
@@ -65,7 +62,7 @@ impl Browser {
         if let Popup::Value { .. } = popup {
             hints.push(Hint::new("y", "copy", 2));
         }
-        if self.value_editor_at_cursor().is_some() {
+        if self.edits_at_cursor(EditorChoice::Fitting) {
             hints.push(Hint::new("e", "edit", 1));
         }
         hints.push(Hint::new("Esc", "close", 3));
@@ -96,8 +93,7 @@ impl Browser {
         };
         details.push(action.to_string());
         let title = PopupTitle {
-            name: FirestoreDb::relative_document_name(self.documents_path(), edit.document())
-                .to_string(),
+            name: self.edited_document_path(edit),
             details,
         };
 
@@ -168,6 +164,47 @@ impl Browser {
             PopupText::Marked(lines),
             hints,
         );
+    }
+
+    /// Draws `error`, of the text the external editor saved for `edit`, over `body`: the path of
+    /// the document in the title, after it the field the edit changes, and the keys that open
+    /// the editor again on the text or discard it.
+    pub(super) fn draw_rejected_text(
+        &self,
+        frame: &mut Frame,
+        edit: &Edit,
+        draft: &ExternalDraft,
+        error: &FsqError,
+        body: Rect,
+        viewport: &mut Viewport,
+    ) {
+        let title = PopupTitle {
+            name: self.edited_document_path(edit),
+            details: draft
+                .path()
+                .map(|path| FieldPath::from(&NodePath::from(path)).to_string())
+                .into_iter()
+                .collect(),
+        };
+        let lines = vec![
+            MarkedLine::note(&format!("error: {error}"), Style::new().red()),
+            MarkedLine::blank(),
+            MarkedLine::note("nothing was written", Style::new().dim()),
+        ];
+        let hints = vec![Hint::new("e", "edit", 2), Hint::new("n", "discard", 3)];
+        draw_box(
+            frame,
+            body,
+            viewport,
+            title,
+            PopupText::Marked(lines),
+            hints,
+        );
+    }
+
+    /// The path of the document `edit` changes, from the root of the database.
+    fn edited_document_path(&self, edit: &Edit) -> String {
+        FirestoreDb::relative_document_name(self.documents_path(), edit.document()).to_string()
     }
 }
 
@@ -494,23 +531,6 @@ fn text_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     })
 }
 
-/// `bytes` in hexadecimal, `per_line` to a line, each line after the offset of its first byte.
-fn hex_lines(bytes: &[u8], per_line: usize) -> Vec<String> {
-    bytes
-        .chunks(per_line)
-        .enumerate()
-        .map(|(line, chunk)| {
-            let hex: Vec<String> = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!(
-                "{:0width$x}  {}",
-                line * per_line,
-                hex.join(" "),
-                width = HEX_OFFSET_WIDTH
-            )
-        })
-        .collect()
-}
-
 /// The columns of a line of `count` bytes in hexadecimal, after its offset.
 fn hex_line_width(count: usize) -> usize {
     HEX_OFFSET_WIDTH + 2 + (3 * count).saturating_sub(1)
@@ -587,7 +607,11 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpKey {
                 keys: "e",
-                action: "edit the value under the cursor on one line, then confirm the change",
+                action: "edit the value under the cursor on one line, or in $VISUAL or $EDITOR when it does not fit, then confirm the change; from the documents, the document",
+            },
+            HelpKey {
+                keys: "E",
+                action: "edit the value in $VISUAL or $EDITOR as tagged JSON",
             },
             HelpKey {
                 keys: "d",
@@ -691,6 +715,19 @@ const HELP_SECTIONS: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "Text from $VISUAL or $EDITOR that does not read",
+        keys: &[
+            HelpKey {
+                keys: "e",
+                action: "open the editor again on the text as it was saved",
+            },
+            HelpKey {
+                keys: "n Esc",
+                action: "discard the change",
+            },
+        ],
+    },
+    HelpSection {
         title: "Popup",
         keys: &[
             HelpKey {
@@ -714,8 +751,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 action: "copy the value, or its path, to the clipboard",
             },
             HelpKey {
-                keys: "e",
-                action: "edit the value on one line, as e does in the tree",
+                keys: "e E",
+                action: "edit the value, as e and E do in the tree",
             },
             HelpKey {
                 keys: "Esc",

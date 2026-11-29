@@ -4,8 +4,10 @@
 
 mod draw;
 mod editor;
+mod external;
 #[cfg(test)]
 mod fixtures;
+mod hex;
 mod matching;
 mod state;
 mod tree;
@@ -26,6 +28,7 @@ use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use draw::Viewport;
 pub use editor::FilterHistory;
 use editor::{LineEdit, Recall};
+use external::{EditorCommand, EditorFile, EditorOutcome};
 use firestore::timestamp_utils::from_timestamp;
 use firestore::{
     FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreSqlOptions,
@@ -98,6 +101,16 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
             Some(Effect::ReadDocument { request, document }) => {
                 calls.read_document(db, request, document)
             }
+            Some(Effect::OpenEditor(file)) => {
+                // The editor takes the terminal as a shell hands it over: off the alternate
+                // screen, out of raw mode, and with no reader of crossterm's left to take its
+                // keys.
+                drop(screen);
+                let outcome = file.edit();
+                screen = Screen::enter()?;
+                effect = browser.update(Message::EditorClosed(outcome));
+                continue;
+            }
             Some(Effect::Copy { text, .. }) => screen.copy(&text)?,
             Some(Effect::Cancel) => calls.cancel(),
             Some(Effect::Quit) => return Ok(()),
@@ -123,13 +136,14 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
     }
 }
 
-/// Takes `key`: while a popup is open, a move scrolls its text, and any other key goes to the
-/// browser as the message it stands for. The note of a copy shows until the next key.
+/// Takes `key`: while a box is open over the panes, a move scrolls its text, and any other key
+/// goes to the browser as the message it stands for. The note of a copy shows until the next key.
 fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
     viewport.copied = None;
     let mode = browser.mode();
     let page_rows = viewport.page_rows();
-    if let (Mode::Popup | Mode::Confirmation, Some(movement)) = (mode, movement_for(key, page_rows))
+    if let (Mode::Popup | Mode::Confirmation | Mode::ExternalEditor, Some(movement)) =
+        (mode, movement_for(key, page_rows))
     {
         viewport.scroll_popup(movement);
         return None;
@@ -142,19 +156,22 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
 }
 
 /// What `key` asks of the browser in `mode`: while the filter or a value is being edited, a typed
-/// character goes into it, a popup takes no key but Esc, Ctrl-C, `y` and `Y`, which copy, and `e`,
-/// which edits the value it shows, and a confirmation no key but `y`, `e`, `n`, Esc and Ctrl-C. A
-/// letter with Ctrl is a key of its own, which does nothing unless it is bound, as Ctrl-C is. Raw
-/// mode delivers Ctrl-C as a key rather than a signal.
+/// character goes into it, a popup takes no key but Esc, Ctrl-C, `y` and `Y`, which copy, and `e`
+/// and `E`, which edit the value it shows, a confirmation no key but `y`, `e`, `n`, Esc and
+/// Ctrl-C, and the error of a text the external editor saved no key but `e`, `n`, Esc and Ctrl-C.
+/// A letter with Ctrl is a key of its own, which does nothing unless it is bound, as Ctrl-C is.
+/// Raw mode delivers Ctrl-C as a key rather than a signal.
 fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let boxed = matches!(
+        mode,
+        Mode::Popup | Mode::Confirmation | Mode::ExternalEditor
+    );
     match key.code {
         KeyCode::Char('c') if control => return Some(Message::Interrupt),
         // Ctrl-G rather than a letter, which the filter editor would take as text. less and vim
-        // show what they know about the file on Ctrl-G. A confirmation shows its own error.
-        KeyCode::Char('g') if control && !matches!(mode, Mode::Popup | Mode::Confirmation) => {
-            return Some(Message::ShowError)
-        }
+        // show what they know about the file on Ctrl-G. A box shows its own error.
+        KeyCode::Char('g') if control && !boxed => return Some(Message::ShowError),
         _ => {}
     }
     match mode {
@@ -163,9 +180,11 @@ fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
             KeyCode::Char('y') if !control => Some(Message::Copy(Copied::Value)),
             KeyCode::Char('Y') if !control => Some(Message::Copy(Copied::Path)),
             KeyCode::Char('e') if !control => Some(Message::EditValue),
+            KeyCode::Char('E') if !control => Some(Message::EditExternally),
             _ => None,
         },
         Mode::Confirmation => confirmation_message_for(key, control),
+        Mode::ExternalEditor => rejected_text_message_for(key, control),
         Mode::FilterEditor => filter_message_for(key, control),
         Mode::ValueEditor => value_message_for(key, control),
         Mode::Panes => pane_message_for(key, control, page_rows),
@@ -219,6 +238,18 @@ fn confirmation_message_for(key: KeyEvent, control: bool) -> Option<Message> {
     }
 }
 
+/// What `key` asks of a text the external editor saved that did not read: `e` opens the editor
+/// on it again, and `n` or Esc discards it.
+fn rejected_text_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Esc => Some(Message::Discard),
+        KeyCode::Char(_) if control => None,
+        KeyCode::Char('e') => Some(Message::EditAgain),
+        KeyCode::Char('n') => Some(Message::Discard),
+        _ => None,
+    }
+}
+
 fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Message> {
     if let Some(movement) = movement_for(key, page_rows) {
         return Some(Message::Move(movement));
@@ -233,6 +264,7 @@ fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Me
         KeyCode::Char('/') => Message::EditFilter,
         KeyCode::Char('f') => Message::FilterOnValue,
         KeyCode::Char('e') => Message::EditValue,
+        KeyCode::Char('E') => Message::EditExternally,
         KeyCode::Char('d') => Message::Delete,
         KeyCode::Char('y') => Message::Copy(Copied::Value),
         KeyCode::Char('Y') => Message::Copy(Copied::Path),
@@ -527,6 +559,23 @@ impl DocumentsQuery {
             }
             outcome => Ok(outcome?),
         }
+    }
+}
+
+impl EditorFile {
+    /// Runs the editor the environment names on this file, which has the terminal until it
+    /// exits.
+    fn edit(&self) -> FsqResult<EditorOutcome> {
+        let command = EditorCommand::from_environment(|name| std::env::var(name).ok())?;
+        // A listener of SIGINT takes the place of its default action, ending the process, for
+        // the rest of the process, so that a Ctrl-C an editor leaves to the terminal does not end
+        // fsq.
+        #[cfg(unix)]
+        let _interrupts =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        #[cfg(windows)]
+        let _interrupts = tokio::signal::windows::ctrl_c()?;
+        tokio::task::block_in_place(|| command.edit(self))
     }
 }
 
@@ -1017,6 +1066,46 @@ mod tests {
                 .map(|editor| editor.line().text()),
             Some("412")
         );
+    }
+
+    fn opens_the_editor(effect: Option<Effect>) -> bool {
+        matches!(effect, Some(Effect::OpenEditor(_)))
+    }
+
+    fn editor_saved(browser: &mut Browser, text: &str) {
+        let saved = EditorOutcome::Saved(text.to_string());
+        browser.update(Message::EditorClosed(Ok(saved)));
+    }
+
+    #[test]
+    fn shift_e_opens_the_external_editor_from_the_tree_and_the_popup_and_e_and_n_answer_its_error()
+    {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+
+        assert!(opens_the_editor(press(
+            &mut browser,
+            &mut viewport,
+            KeyCode::Char('E')
+        )));
+        editor_saved(&mut browser, "{");
+        assert_eq!(browser.mode(), Mode::ExternalEditor);
+        assert!(opens_the_editor(press(
+            &mut browser,
+            &mut viewport,
+            KeyCode::Char('e')
+        )));
+        editor_saved(&mut browser, "{");
+        press(&mut browser, &mut viewport, KeyCode::Char('n'));
+        assert_eq!(browser.mode(), Mode::Panes);
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        assert_eq!(browser.mode(), Mode::Popup);
+
+        let from_popup = press(&mut browser, &mut viewport, KeyCode::Char('E'));
+
+        assert!(opens_the_editor(from_popup));
+        assert!(browser.popup().is_none());
     }
 
     #[cfg(feature = "ci-live")]

@@ -1,7 +1,7 @@
 use super::Viewport;
 use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
 use crate::browse::state::{
-    Browser, Copied, Failure, FilterTail, Load, Mode, BROWSE_DOCUMENT_LIMIT,
+    Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, BROWSE_DOCUMENT_LIMIT,
 };
 use crate::browse::tree::{NodePath, Row};
 use crate::browse::write::Edit;
@@ -28,7 +28,10 @@ impl Browser {
     /// note of a copy. A popup or a confirmation over the panes keeps its own keys, and only the
     /// stop of a load shows here, beside an editor without its cursor.
     pub(super) fn draw_footer(&self, frame: &mut Frame, area: Rect, viewport: &mut Viewport) {
-        let boxed = matches!(self.mode(), Mode::Popup | Mode::Confirmation);
+        let boxed = matches!(
+            self.mode(),
+            Mode::Popup | Mode::Confirmation | Mode::ExternalEditor
+        );
         if let Some(editor) = self.edit().and_then(Edit::value_editor) {
             let hints = Hints(vec![
                 Hint::new("Enter", "confirm", 2),
@@ -84,7 +87,7 @@ impl Browser {
         if matches!(self.tree_cursor(), Some((_, Row::Field { .. }))) {
             hints.push(Hint::new("y", "copy", 2));
         }
-        if self.value_editor_at_cursor().is_some() {
+        if self.edits_at_cursor(EditorChoice::Fitting) {
             hints.push(Hint::new("e", "edit", 3));
         }
         if self.deletion_at_cursor().is_some() {

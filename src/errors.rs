@@ -92,6 +92,10 @@ pub enum FsqError {
     #[error(transparent)]
     InvalidValueText(InvalidValueText),
     #[error(transparent)]
+    InvalidEditedText(InvalidEditedText),
+    #[error(transparent)]
+    EditorFailed(EditorFailed),
+    #[error(transparent)]
     InputsFailed(InputsFailed),
     #[error(transparent)]
     ScriptInputFailed(ScriptInputFailed),
@@ -334,6 +338,44 @@ pub enum GeoPointProblem {
     Latitude(f64),
     #[error("the longitude {0} is outside -180 to 180")]
     Longitude(f64),
+}
+
+/// A text the external editor saved that the browser does not write.
+#[derive(Debug, Error)]
+pub enum InvalidEditedText {
+    #[error("not JSON: {0}")]
+    NotJson(#[source] serde_json::Error),
+    #[error("not a value in the tagged encoding: {0}")]
+    NotTagged(#[source] FirestoreError),
+    #[error(transparent)]
+    NotHexDump(#[from] InvalidHexDump),
+    #[error("`__name__` is {edited}, not {read}: an edit keeps the ID, and D copies a document under a new one")]
+    Renamed { read: String, edited: String },
+}
+
+/// A line of a hex dump that does not read as bytes.
+#[derive(Debug, Error)]
+#[error("line {line}: {problem}")]
+pub struct InvalidHexDump {
+    pub line: usize,
+    #[source]
+    pub problem: HexDumpProblem,
+}
+
+#[derive(Debug, Error)]
+pub enum HexDumpProblem {
+    #[error("`{0}` is not a hexadecimal digit")]
+    NotHexDigit(char),
+    #[error("the line has an odd number of hexadecimal digits, and a byte is two")]
+    OddDigits,
+}
+
+#[derive(Debug, Error)]
+#[error("the editor `{program}` did not run: {source}")]
+pub struct EditorFailed {
+    pub program: String,
+    #[source]
+    pub source: std::io::Error,
 }
 
 #[derive(Debug, Error)]

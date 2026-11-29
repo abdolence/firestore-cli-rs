@@ -1,5 +1,6 @@
 use super::editor::{FilterEditor, FilterHistory, LineEdit, LineEditor, Recall, ValueEditor};
-use super::tree::{Expansion, Fold, Listing, NodePath, Row, Tree};
+use super::external::{EditorFile, EditorOutcome, ExternalDraft};
+use super::tree::{Expansion, Fold, Listing, MaskPath, NodePath, Row, Tree};
 use super::write::{Change, Confirmation, DocumentWrite, Draft, Edit, Step, WriteOutcome};
 use super::BrowseTarget;
 use crate::describe::CollectionPath;
@@ -7,7 +8,7 @@ use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
-use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreJsonEncoding};
+use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument};
 use sqlparser::ast::{self, Expr, LimitClause, OrderByKind, Query, Statement, ValueWithSpan};
 use sqlparser::dialect::BigQueryDialect;
 use sqlparser::parser::Parser;
@@ -350,6 +351,9 @@ pub enum Mode {
     ValueEditor,
     /// A change shown before it is written, waiting for `y`, `e` or `n`.
     Confirmation,
+    /// The external editor, open on a value, or with a text it saved that did not read as one,
+    /// waiting for `e` to open it again or `n`.
+    ExternalEditor,
     /// A popup, over the panes and over an editor when one is open too.
     Popup,
 }
@@ -370,6 +374,26 @@ pub enum Popup {
 pub enum Failure {
     Query,
     Listing,
+}
+
+/// Which editor `e` and `E` open on a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorChoice {
+    /// `e`: the one-line editor where it takes the value, else the external editor.
+    Fitting,
+    /// `E`: the external editor, on the value as tagged JSON.
+    External,
+}
+
+/// What `e` or `E` edits.
+enum EditTarget<'a> {
+    Line(ValueEditor),
+    /// The field at `path`, in the external editor.
+    Field {
+        path: MaskPath,
+        value: &'a Value,
+    },
+    Document(&'a FirestoreDocument),
 }
 
 /// What `y` and `Y` put on the clipboard.
@@ -417,10 +441,17 @@ pub enum Message {
     FilterOnValue,
     /// Shows an earlier filter that ran, or a later one, in the filter editor.
     Recall(Recall),
-    /// Opens the one-line editor of the value under the tree cursor, from the tree or from the
-    /// popup that shows the value whole, when that is a string on one line, a number, a boolean,
-    /// a timestamp, a reference or a geopoint, outside an array.
+    /// Opens an editor on the value under the tree cursor, from the tree or from the popup that
+    /// shows the value whole: the one-line editor on a string on one line, a number, a boolean, a
+    /// timestamp, a reference or a geopoint, and the external editor on any other value but a
+    /// null, and on the whole array a value is inside. In the documents pane it opens the
+    /// external editor on the selected document.
     EditValue,
+    /// Opens the external editor on the value under the tree cursor as tagged JSON, which can
+    /// change its type, also from its popup, or in the documents pane on the selected document.
+    EditExternally,
+    /// How the external editor ended, or why it did not run.
+    EditorClosed(FsqResult<EditorOutcome>),
     /// Shows the change the value editor gives, to be confirmed. A text that does not read as a
     /// value of the type of its field stays in the editor, with its error.
     SubmitValue,
@@ -431,7 +462,8 @@ pub enum Message {
     Delete,
     /// Writes the change being confirmed.
     Confirm,
-    /// Goes back from the confirmation to the editor the change came from, with its text.
+    /// Goes back from the confirmation to the editor the change came from, with its text, and
+    /// opens the external editor again on a text it saved that did not read.
     EditAgain,
     /// Drops the change being confirmed, unless it is being written.
     Discard,
@@ -463,6 +495,8 @@ pub enum Message {
 pub enum Effect {
     Query(DocumentsQuery),
     Write(DocumentWrite),
+    /// Hands the terminal to the external editor on `file`, until it exits.
+    OpenEditor(EditorFile),
     /// Reads `document`, a full resource name, again.
     ReadDocument {
         request: RequestId,
@@ -559,8 +593,8 @@ impl Browser {
                 }
             }
             Message::Paste(pasted) => {
-                let behind_popup = self.popup.is_some();
-                if let (false, Some(line)) = (behind_popup, self.line_mut()) {
+                let typing = matches!(self.mode(), Mode::FilterEditor | Mode::ValueEditor);
+                if let (true, Some(line)) = (typing, self.line_mut()) {
                     line.paste(&pasted);
                 }
             }
@@ -581,12 +615,17 @@ impl Browser {
                     editor.recall(recall, &self.history);
                 }
             }
-            Message::EditValue => self.edit_value(),
+            Message::EditValue => return self.edit_value(EditorChoice::Fitting),
+            Message::EditExternally => return self.edit_value(EditorChoice::External),
+            Message::EditorClosed(outcome) => self.editor_closed(outcome),
             Message::SubmitValue => self.edit = self.edit.take().map(Edit::submitted),
             Message::CancelValue => self.edit = None,
             Message::Delete => return self.delete(),
             Message::Confirm => return self.confirm(),
-            Message::EditAgain => self.edit = self.edit.take().map(Edit::reopened),
+            Message::EditAgain => {
+                self.edit = self.edit.take().map(Edit::reopened);
+                return self.external_editor();
+            }
             Message::Discard => {
                 if !self.edit.as_ref().is_some_and(Edit::is_waiting) {
                     self.edit = None;
@@ -763,15 +802,50 @@ impl Browser {
         Some(Effect::Quit)
     }
 
-    fn edit_value(&mut self) {
-        let Some(editor) = self.value_editor_at_cursor() else {
-            return;
+    /// Opens the editor `choice` asks for at the cursor: the one-line editor, or the external
+    /// editor, which the effect runs.
+    fn edit_value(&mut self, choice: EditorChoice) -> Option<Effect> {
+        let view = self.value_view();
+        let draft = match self.edit_target(choice)? {
+            EditTarget::Line(editor) => Draft::Value(editor),
+            EditTarget::Field { path, value } => {
+                Draft::External(ExternalDraft::field(path, value, choice, &view))
+            }
+            EditTarget::Document(document) => {
+                Draft::External(ExternalDraft::document(document, &view))
+            }
         };
-        let Some(document) = self.current.selected_document() else {
-            return;
-        };
-        self.edit = Some(Edit::editing(document, Draft::Value(editor)));
+        let document = self.current.selected_document()?;
+        self.edit = Some(Edit::editing(document, draft));
         self.popup = None;
+        self.external_editor()
+    }
+
+    /// The effect that opens the external editor, while the edit is in it.
+    fn external_editor(&self) -> Option<Effect> {
+        let draft = self.edit.as_ref()?.external_draft()?;
+        Some(Effect::OpenEditor(draft.file()))
+    }
+
+    /// Takes how the external editor ended. A text that changes the value goes to its
+    /// confirmation, and one that does not read stays with its error. A text that reads as the
+    /// value it opened with, and an editor that failed, end the edit with nothing written.
+    fn editor_closed(&mut self, outcome: FsqResult<EditorOutcome>) {
+        let Some(draft) = self.edit.as_mut().and_then(Edit::external_draft_mut) else {
+            return;
+        };
+        match outcome {
+            Ok(EditorOutcome::Saved(text)) => {
+                draft.keep(text);
+                self.edit = if draft.changes_nothing() {
+                    None
+                } else {
+                    self.edit.take().map(Edit::submitted)
+                };
+            }
+            Ok(EditorOutcome::Failed) => self.edit = None,
+            Err(error) => draft.fail(error),
+        }
     }
 
     /// Asks to confirm the delete `d` stands for. The delete of a document lists its
@@ -961,6 +1035,7 @@ impl Browser {
         ) {
             (Some(_), _, _) => Mode::Popup,
             (None, Some(Step::Editing(Draft::Value(_))), _) => Mode::ValueEditor,
+            (None, Some(Step::Editing(Draft::External(_))), _) => Mode::ExternalEditor,
             (None, Some(Step::Confirming(_)), _) => Mode::Confirmation,
             (None, None, Some(_)) => Mode::FilterEditor,
             (None, None, None) => Mode::Panes,
@@ -1018,16 +1093,44 @@ impl Browser {
         Some((document, level.tree.cursor_row(document)?))
     }
 
-    /// The editor `e` opens on the value under the tree cursor, also from the popup that shows
-    /// that value whole. `None` where `e` does nothing.
-    pub fn value_editor_at_cursor(&self) -> Option<ValueEditor> {
-        let (_, Row::Field { path, value, .. }) = self.tree_cursor()? else {
+    /// Whether `e`, or `E` for [`EditorChoice::External`], edits something at the cursor.
+    pub fn edits_at_cursor(&self, choice: EditorChoice) -> bool {
+        self.edit_target(choice).is_some()
+    }
+
+    /// What `e`, or `E` for [`EditorChoice::External`], edits at the cursor, also from the popup
+    /// that shows the value whole: the field under the tree cursor, or the array it is inside,
+    /// since arrays are written whole, and in the documents pane the selected document. `None`
+    /// where the key does nothing, as `e` does on a null.
+    fn edit_target(&self, choice: EditorChoice) -> Option<EditTarget<'_>> {
+        if let Some(Popup::Error(_) | Popup::Help) = &self.popup {
+            return None;
+        }
+        if self.focus == Pane::Documents {
+            return self.current.selected_document().map(EditTarget::Document);
+        }
+        let (document, Row::Field { path, value, .. }) = self.tree_cursor()? else {
             return None;
         };
-        match &self.popup {
-            Some(Popup::Value { path: shown, .. }) if *shown != path => None,
-            Some(Popup::Error(_) | Popup::Help) => None,
-            Some(Popup::Value { .. }) | None => ValueEditor::new(&path, value, &self.value_view()),
+        if matches!(&self.popup, Some(Popup::Value { path: shown, .. }) if *shown != path) {
+            return None;
+        }
+        let field = path.written_field()?;
+        let written = NodePath::from(&field);
+        if written != path {
+            let array = written.value_in(document)?;
+            return Some(EditTarget::Field {
+                path: field,
+                value: array,
+            });
+        }
+        match choice {
+            EditorChoice::External => Some(EditTarget::Field { path: field, value }),
+            EditorChoice::Fitting => match ValueEditor::new(&path, value, &self.value_view()) {
+                Some(editor) => Some(EditTarget::Line(editor)),
+                None if matches!(value.value_type, None | Some(ValueType::NullValue(_))) => None,
+                None => Some(EditTarget::Field { path: field, value }),
+            },
         }
     }
 
@@ -1091,13 +1194,7 @@ impl Browser {
         if let Some(ValueType::StringValue(text)) = &value.value_type {
             return text.clone();
         }
-        FirestoreDb::serialize_value_to_json(
-            &self.documents_path,
-            value,
-            FirestoreJsonEncoding::Tagged,
-        )
-        .expect("Firestore returns no expression value, the one kind the tagged encoding refuses")
-        .to_string()
+        self.value_view().tagged_json(value).to_string()
     }
 
     /// Where `row` of the tree of `document` points: a field path as SQL reads it, a collection
@@ -1123,7 +1220,7 @@ mod tests {
     use crate::browse::write::{
         Confirmation, Note, Precondition, Stage, ValueChange, WriteOperation,
     };
-    use crate::errors::{GeoPointProblem, InvalidValueText, ValueTextProblem};
+    use crate::errors::{GeoPointProblem, InvalidEditedText, InvalidValueText, ValueTextProblem};
     use crate::render::fixtures::{document, draft, dune, string, value, DOCUMENTS_PATH};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue};
@@ -1874,7 +1971,7 @@ mod tests {
     }
 
     #[test]
-    fn an_element_of_an_array_is_neither_deleted_nor_edited_alone() {
+    fn an_element_of_an_array_is_not_deleted_alone() {
         let mut browser = on_field(&["tags"]);
         browser.update(Message::Delete);
         assert_eq!(browser.mode(), Mode::Confirmation);
@@ -1883,7 +1980,6 @@ mod tests {
         browser.update(Message::Move(Movement::Down(1)));
 
         assert_eq!(browser.update(Message::Delete), None);
-        browser.update(Message::EditValue);
 
         assert!(browser.edit().is_none());
         assert_eq!(browser.mode(), Mode::Panes);
@@ -2021,5 +2117,192 @@ mod tests {
         assert_eq!(selected_id(&browser), Some("draft"));
         assert_eq!(browser.focus(), Pane::Documents);
         assert_eq!(browser.mode(), Mode::Panes);
+    }
+
+    fn editor_file(effect: Option<Effect>) -> EditorFile {
+        match effect {
+            Some(Effect::OpenEditor(file)) => file,
+            other => panic!("no editor: {other:?}"),
+        }
+    }
+
+    /// Closes the external editor as if it saved `text`.
+    fn save(browser: &mut Browser, text: &str) -> Option<Effect> {
+        let saved = EditorOutcome::Saved(text.to_string());
+        browser.update(Message::EditorClosed(Ok(saved)))
+    }
+
+    /// Why the text the external editor saved last was not written.
+    fn rejected_text(browser: &Browser) -> Option<&FsqError> {
+        browser.edit()?.external_draft()?.error()
+    }
+
+    fn array(values: Vec<Value>) -> Value {
+        value(ValueType::ArrayValue(ArrayValue { values }))
+    }
+
+    #[test]
+    fn e_on_an_element_of_an_array_edits_the_whole_array_in_the_external_editor() {
+        let mut browser = on_field(&["tags"]);
+        browser.update(Message::Expand);
+        browser.update(Message::Move(Movement::Down(1)));
+
+        let file = editor_file(browser.update(Message::EditValue));
+        save(&mut browser, r#"["sf", "classic", "space opera"]"#);
+
+        assert_eq!(file.text, "[\n  \"sf\",\n  \"classic\"\n]\n");
+        assert_eq!(
+            confirmed_change(&browser),
+            Some(&Change::Field {
+                path: field_path(&["tags"]).mask().expect("a top-level field"),
+                value: Some(array(vec![
+                    string("sf"),
+                    string("classic"),
+                    string("space opera")
+                ])),
+            })
+        );
+    }
+
+    #[test]
+    fn shift_e_on_a_null_writes_the_type_its_tagged_json_names() {
+        let mut browser = on_field(&["subtitle"]);
+        assert_eq!(browser.update(Message::EditValue), None);
+
+        let file = editor_file(browser.update(Message::EditExternally));
+        save(&mut browser, r#""The desert planet""#);
+
+        assert_eq!(file.text, "null\n");
+        assert_eq!(
+            confirmed_change(&browser),
+            Some(&Change::Field {
+                path: field_path(&["subtitle"]).mask().expect("a top-level field"),
+                value: Some(string("The desert planet")),
+            })
+        );
+    }
+
+    #[test]
+    fn e_opens_a_string_as_its_text_and_bytes_as_a_hex_dump_and_shift_e_both_as_tagged_json() {
+        let opened = [
+            ("blurb", Message::EditValue),
+            ("blurb", Message::EditExternally),
+            ("cover", Message::EditValue),
+            ("cover", Message::EditExternally),
+        ]
+        .map(|(name, key)| editor_file(on_field(&[name]).update(key)));
+
+        assert_eq!(
+            opened,
+            [
+                (
+                    "A desert planet, a spice that extends life,\nand a duke's son\n",
+                    "txt"
+                ),
+                (
+                    "\"A desert planet, a spice that extends life,\\nand a duke's son\"\n",
+                    "json"
+                ),
+                ("00000000  01 02 03 ff\n", "txt"),
+                ("{\n  \"$bytes\": \"AQID/w==\"\n}\n", "json"),
+            ]
+            .map(|(text, extension)| EditorFile {
+                text: text.to_string(),
+                extension,
+            })
+        );
+    }
+
+    #[test]
+    fn e_in_the_documents_replaces_the_whole_document_under_the_update_time_it_was_read_with() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+
+        let file = editor_file(browser.update(Message::EditValue));
+        let without_tags = file
+            .text
+            .replace("\"tags\": [\n    \"sf\",\n    \"classic\"\n  ],\n  ", "");
+        save(
+            &mut browser,
+            &without_tags.replace("\"Dune\"", "\"Dune Messiah\""),
+        );
+        let change = confirmed_change(&browser).cloned();
+        let write = write_of(browser.update(Message::Confirm));
+
+        assert!(file
+            .text
+            .starts_with("{\n  \"__name__\": \"books/dune\",\n"));
+        let mut fields = dune().fields;
+        fields.remove("tags");
+        fields.insert("title".to_string(), string("Dune Messiah"));
+        assert_eq!(change, Some(Change::Document(Some(fields.clone()))));
+        assert_eq!(
+            write.operation,
+            WriteOperation::Update { fields, mask: None }
+        );
+        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+    }
+
+    #[test]
+    fn a_save_that_reads_as_the_value_it_opened_with_or_a_failed_editor_writes_nothing() {
+        let replies: [fn(EditorFile) -> EditorOutcome; 3] = [
+            |opened| EditorOutcome::Saved(opened.text),
+            |_| EditorOutcome::Saved(r#"{"zip": "N1 9GU", "city": "London"}"#.to_string()),
+            |_| EditorOutcome::Failed,
+        ];
+        for reply in replies {
+            let mut browser = on_field(&["address"]);
+            let file = editor_file(browser.update(Message::EditValue));
+
+            let closed = browser.update(Message::EditorClosed(Ok(reply(file))));
+
+            assert_eq!(closed, None);
+            assert!(browser.edit().is_none());
+            assert_eq!(browser.mode(), Mode::Panes);
+        }
+    }
+
+    #[test]
+    fn a_text_that_does_not_read_shows_its_error_and_e_opens_the_editor_on_it_again() {
+        let mut browser = on_field(&["address"]);
+        editor_file(browser.update(Message::EditValue));
+        let broken = "{\n  \"city\": \"Paris\",\n}\n";
+
+        save(&mut browser, broken);
+        let reopened = editor_file(browser.update(Message::EditAgain));
+
+        assert_eq!(browser.mode(), Mode::ExternalEditor);
+        assert!(
+            matches!(
+                rejected_text(&browser),
+                Some(FsqError::InvalidEditedText(InvalidEditedText::NotJson(error))) if error.line() == 3
+            ),
+            "{:?}",
+            rejected_text(&browser)
+        );
+        assert_eq!(reopened.text, broken);
+    }
+
+    #[test]
+    fn a_document_edit_that_changes_its_name_is_refused() {
+        let mut browser = browser_of("books", "", vec![stored(draft(), READ_AT)]);
+        let file = editor_file(browser.update(Message::EditValue));
+
+        save(
+            &mut browser,
+            &file.text.replace("books/draft", "books/draft-2"),
+        );
+
+        assert_eq!(browser.mode(), Mode::ExternalEditor);
+        assert!(
+            matches!(
+                rejected_text(&browser),
+                Some(FsqError::InvalidEditedText(
+                    InvalidEditedText::Renamed { .. }
+                ))
+            ),
+            "{:?}",
+            rejected_text(&browser)
+        );
+        assert_eq!(browser.update(Message::Confirm), None);
     }
 }

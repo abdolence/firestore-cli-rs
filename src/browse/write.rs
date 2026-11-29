@@ -3,6 +3,7 @@
 //! made since the document was read.
 
 use super::editor::ValueEditor;
+use super::external::ExternalDraft;
 use super::state::RequestId;
 use super::tree::{MaskPath, NodePath};
 use crate::errors::{FsqError, NoUpdateTime};
@@ -76,6 +77,7 @@ pub enum Step {
 #[derive(Debug)]
 pub enum Draft {
     Value(ValueEditor),
+    External(ExternalDraft),
 }
 
 impl Draft {
@@ -84,6 +86,7 @@ impl Draft {
     fn submit(&mut self) -> Option<Change> {
         match self {
             Self::Value(editor) => editor.submit(),
+            Self::External(draft) => draft.submit(),
         }
     }
 }
@@ -187,14 +190,30 @@ impl Edit {
     pub fn value_editor(&self) -> Option<&ValueEditor> {
         match &self.step {
             Step::Editing(Draft::Value(editor)) => Some(editor),
-            Step::Confirming(_) => None,
+            Step::Editing(Draft::External(_)) | Step::Confirming(_) => None,
         }
     }
 
     pub fn value_editor_mut(&mut self) -> Option<&mut ValueEditor> {
         match &mut self.step {
             Step::Editing(Draft::Value(editor)) => Some(editor),
-            Step::Confirming(_) => None,
+            Step::Editing(Draft::External(_)) | Step::Confirming(_) => None,
+        }
+    }
+
+    /// The draft of the external editor, while the editor is open on it or its text did not
+    /// read as a change.
+    pub fn external_draft(&self) -> Option<&ExternalDraft> {
+        match &self.step {
+            Step::Editing(Draft::External(draft)) => Some(draft),
+            Step::Editing(Draft::Value(_)) | Step::Confirming(_) => None,
+        }
+    }
+
+    pub fn external_draft_mut(&mut self) -> Option<&mut ExternalDraft> {
+        match &mut self.step {
+            Step::Editing(Draft::External(draft)) => Some(draft),
+            Step::Editing(Draft::Value(_)) | Step::Confirming(_) => None,
         }
     }
 
