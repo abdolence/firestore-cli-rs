@@ -277,7 +277,8 @@ The main keys are below, and `?` in the browser lists them all:
   temporary file that holds the value, and the browser comes back as it was left once the editor exits. A string is
   its text, bytes are the hex dump the popup shows, and any other value is the tagged JSON `y` copies. When a hex dump
   is read back, whitespace is left out, and so is the offset that starts a line, eight hex digits and two spaces as the
-  dump writes it. Eight digits typed without the two spaces are four bytes;
+  dump writes it. Eight digits typed without the two spaces are four bytes, and so is an offset left alone on its line
+  once an editor strips the spaces after it: delete the line whole with its bytes;
 * `e` on an element of an array edits the whole array. `e` does nothing on a null;
 * `E` edits any value as tagged JSON, which names the type, so `{"$int": "5"}` in place of a string writes an
   integer and `null` writes a null;
