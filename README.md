@@ -228,6 +228,8 @@ The main keys are below, and `?` in the browser lists them all:
 | `E` | edits the value under the cursor, or in the popup of a value, in `$VISUAL` or `$EDITOR` as tagged JSON |
 | `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed |
 | `a` | adds a field next to the one under the cursor, or inside the open map under it or the map of a popup: its name, its type, then its value, once the change is confirmed |
+| `n` | in the documents, creates a document in `$VISUAL` or `$EDITOR`, once the change is confirmed |
+| `D` | in the documents, copies the selected document under a new ID, once the change is confirmed |
 | `r` | reads the documents again |
 | `q` | quits, and in the REPL returns to the prompt; Ctrl-C does the same when nothing is loading and nothing is open |
 | `?` | lists every key in a popup |
@@ -276,10 +278,22 @@ The main keys are below, and `?` in the browser lists them all:
 * `E` edits any value as tagged JSON, which names the type, so `{"$int": "5"}` in place of a string writes an
   integer and `null` writes a null;
 * `e` in the documents edits the selected document as the tagged JSON document `fsq export` writes, `__name__`
-  included, and the write replaces the whole document. A changed `__name__` is refused, since an edit keeps the ID;
+  included, and the write replaces the whole document. A changed `__name__` is refused, since an edit keeps the ID, and
+  `D` copies a document under a new one;
 * a file that does not read shows its error. `e` opens the editor again on the text as it was saved, and `n` discards
   it. A file saved with the value as it was, or an editor that exits with an error, such as `:cq` in Vim, writes
   nothing;
+* `n` in the documents opens `$VISUAL` or `$EDITOR` on a new document of the collection on show, a subcollection
+  included: `{"__name__": "books/"}`, with no fields. The ID goes after the `/`. A `__name__` left as the collection
+  path and a `/`, or left out, gives the document a new UUID v7, which the confirmation shows in the path before the
+  write. A `__name__` in another collection, or deeper down, is refused;
+* `D` in the documents opens the same editor on the fields of the selected document, with `__name__` left for a new
+  ID. A file saved as it opened writes the copy, while the `n` template saved as it opened writes nothing;
+* a new document is written only while no document has its name, so it never replaces one. When the ID is taken,
+  nothing is written, and `e` goes back to the editor with the text as it was left. The confirmation shows no value
+  before the change;
+* after the write the new document shows under the cursor and takes the selection, and its tree is marked "new, may
+  not match the filter" until `r` reads the documents again;
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
   deleted alone, since arrays are written whole. A deleted document leaves its subcollections, and the confirmation
   names them;
