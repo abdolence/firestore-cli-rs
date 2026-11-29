@@ -227,6 +227,7 @@ The main keys are below, and `?` in the browser lists them all:
 | `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
 | `E` | edits the value under the cursor, or in the popup of a value, in `$VISUAL` or `$EDITOR` as tagged JSON |
 | `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed |
+| `a` | adds a field next to the one under the cursor, or inside the open map under it or the map of a popup: its name, its type, then its value, once the change is confirmed |
 | `r` | reads the documents again |
 | `q` | quits, and in the REPL returns to the prompt; Ctrl-C does the same when nothing is loading and nothing is open |
 | `?` | lists every key in a popup |
@@ -282,6 +283,17 @@ The main keys are below, and `?` in the browser lists them all:
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
   deleted alone, since arrays are written whole. A deleted document leaves its subcollections, and the confirmation
   names them;
+* `a` adds a field next to the one under the cursor, or inside the open map under the cursor or the map of a popup. On
+  the `subcollections` row it adds a top-level field, so a document without fields gets its first one there. In an
+  array `a` does nothing, since arrays are written whole;
+* a new field asks for its name, then for its type from a list of string, integer, double, boolean, timestamp, null,
+  map, array, reference, geopoint and bytes, then for its value. An empty name is refused, and so is the name of a
+  field beside it. A name such as `first name` needs no quotes;
+* a string, a number, a boolean, a timestamp, a reference or a geopoint opens the value editor with no text, and bytes
+  open `$VISUAL` or `$EDITOR` on an empty file, which saved empty writes nothing. A null, a map and an array go
+  straight to the confirmation, the map and the array empty;
+* Esc at the name, the type or the value drops the new field and writes nothing. The confirmation shows no value before
+  the change, and after the write the cursor is on the new field, with the maps on the way to it open;
 * a change to a field writes that field alone, and every write carries the update time the document was read with.
   When the document changed since, Firestore refuses the write, and the browser reads the document again and shows the
   same change over what it holds now;
