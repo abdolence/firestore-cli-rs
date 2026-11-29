@@ -146,9 +146,11 @@ pub enum Note {
     /// A write found that the document changed since it was read, wrote nothing, and the document
     /// was read again.
     Changed,
-    /// Ctrl-C stopped waiting for a write or a read, which may have reached Firestore all the
-    /// same.
-    Stopped,
+    /// Ctrl-C stopped waiting for a write, which may have reached Firestore all the same.
+    WriteStopped,
+    /// Ctrl-C stopped waiting for the document to be read again, so the change shows over the
+    /// document as read before.
+    ReadStopped,
     /// A write found that a document of the name of the new one exists, and wrote nothing.
     Exists,
 }
@@ -227,8 +229,18 @@ impl Edit {
         )
     }
 
-    pub fn read(&self) -> Option<&FirestoreDocument> {
+    pub fn last_read(&self) -> Option<&FirestoreDocument> {
         self.read.as_ref()
+    }
+
+    /// Whether `stored`, the document found under the name of the new one, holds the fields its
+    /// create writes, as it does once the create reached Firestore on an attempt whose answer
+    /// did not arrive.
+    pub fn created(&self, stored: &FirestoreDocument) -> bool {
+        matches!(
+            self.confirmation().map(Confirmation::change),
+            Some(Change::NewDocument { fields, .. }) if *fields == stored.fields
+        )
     }
 
     pub fn step(&self) -> &Step {
@@ -410,13 +422,14 @@ impl Edit {
         })
     }
 
-    /// The precondition of the write of the change, while [`Edit::can_write`]: the update time of
-    /// the document as last read, or that no document has the name of one that does not exist.
+    /// The precondition of the write of the change, while [`Edit::can_write`]: that no document
+    /// has the name of a new one or of one that does not exist, else the update time of the
+    /// document as last read.
     fn precondition(&mut self) -> Option<FirestoreWritePrecondition> {
         if !self.can_write() {
             return None;
         }
-        if self.read.is_none() {
+        if self.read.is_none() || self.creates() {
             return Some(FirestoreWritePrecondition::Exists(false));
         }
         match from_timestamp(self.update_time()?) {
@@ -490,8 +503,27 @@ impl Edit {
         }
         match self.stage_mut() {
             Some(Stage::DeletingRecursively(progress)) => progress.stopping = true,
-            _ => self.set_stage(Stage::Asking(Some(Note::Stopped))),
+            Some(Stage::Reading(_)) => self.set_stage(Stage::Asking(Some(Note::ReadStopped))),
+            _ => self.set_stage(Stage::Asking(Some(Note::WriteStopped))),
         }
+        true
+    }
+
+    /// Stops waiting for the recursive delete that Ctrl-C already asked to stop, with its
+    /// request in flight, and ends it with the documents counted so far. `false` when no
+    /// recursive delete was stopping.
+    pub fn abandon(&mut self) -> bool {
+        let Some(Stage::DeletingRecursively(progress)) = self.stage_mut() else {
+            return false;
+        };
+        if !progress.stopping {
+            return false;
+        }
+        let deleted = progress.deleted;
+        self.set_stage(Stage::DeletedPartly(PartialDelete {
+            deleted,
+            halt: Halt::Abandoned,
+        }));
         true
     }
 
@@ -576,7 +608,8 @@ pub enum RecursiveOutcome {
     Partial(PartialDelete),
 }
 
-/// A recursive delete that ended before the document went: the document stays, and so does every
+/// A recursive delete that ended before the document went, or that was abandoned before it
+/// answered: the document stays, unless an abandoned request deletes it, and so does every
 /// document under it that the delete did not reach.
 #[derive(Debug)]
 pub struct PartialDelete {
@@ -594,6 +627,9 @@ pub enum Halt {
     /// or by the time its own delete went.
     Stale,
     Failed(FsqError),
+    /// A second Ctrl-C stopped waiting for the request in flight, whose deletes, the document's
+    /// own among them, may still reach Firestore.
+    Abandoned,
 }
 
 impl From<FsqError> for Halt {

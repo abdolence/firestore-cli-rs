@@ -374,10 +374,10 @@ impl EditorCommand {
             .args(&self.arguments)
             .arg(&path)
             .status()
-            .map_err(|error| {
+            .map_err(|source| {
                 FsqError::EditorFailed(EditorFailed {
                     program: self.program.clone(),
-                    error,
+                    source,
                 })
             })?;
         if !status.success() {

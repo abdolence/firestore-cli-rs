@@ -103,12 +103,13 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
             }
             Some(Effect::OpenEditor(file)) => {
                 let outcome;
-                (screen, outcome) = hand_over(screen, &file)?;
+                (screen, outcome) = screen.hand_over(&file)?;
                 effect = browser.update(Message::EditorClosed(outcome));
                 continue;
             }
             Some(Effect::Copy { text, .. }) => screen.copy(&text)?,
             Some(Effect::Cancel) => calls.cancel(),
+            Some(Effect::AbandonRecursiveDelete) => calls.recursive = None,
             Some(Effect::Quit) => return Ok(()),
             None => {}
         }
@@ -413,6 +414,30 @@ impl Screen {
         )
     }
 
+    /// Runs the editor the environment names on `file`, which has the terminal until it exits,
+    /// then takes the terminal back. A variable that does not split into words is the outcome,
+    /// before the terminal is handed over.
+    fn hand_over(self, file: &EditorFile) -> FsqResult<(Self, FsqResult<EditorOutcome>)> {
+        let command = match EditorCommand::from_environment(|name| std::env::var(name).ok()) {
+            Ok(command) => command,
+            Err(error) => return Ok((self, Err(error))),
+        };
+        // A listener of SIGINT takes the place of its default action, ending the process, for the
+        // rest of the process, so that a Ctrl-C an editor leaves to the terminal does not end
+        // fsq. It has to listen before the screen leaves raw mode, where Ctrl-C becomes the
+        // signal.
+        #[cfg(unix)]
+        let _interrupts =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        #[cfg(windows)]
+        let _interrupts = tokio::signal::windows::ctrl_c()?;
+        // The editor takes the terminal as a shell hands it over: off the alternate screen, out
+        // of raw mode, and with no reader of crossterm's left to take its keys.
+        drop(self);
+        let outcome = tokio::task::block_in_place(|| command.edit(file));
+        Ok((Self::enter()?, outcome))
+    }
+
     fn restore() {
         // ratatui's restore leaves bracketed paste on. A terminal that cannot take this fails
         // that restore too, which reports the error.
@@ -621,28 +646,6 @@ impl DocumentsQuery {
             outcome => Ok(outcome?),
         }
     }
-}
-
-/// Runs the editor the environment names on `file`, which has the terminal until it exits, then
-/// takes the terminal back. A variable that does not split into words is the outcome, before
-/// the terminal is handed over.
-fn hand_over(screen: Screen, file: &EditorFile) -> FsqResult<(Screen, FsqResult<EditorOutcome>)> {
-    let command = match EditorCommand::from_environment(|name| std::env::var(name).ok()) {
-        Ok(command) => command,
-        Err(error) => return Ok((screen, Err(error))),
-    };
-    // A listener of SIGINT takes the place of its default action, ending the process, for the
-    // rest of the process, so that a Ctrl-C an editor leaves to the terminal does not end fsq.
-    // It has to listen before the screen leaves raw mode, where Ctrl-C becomes the signal.
-    #[cfg(unix)]
-    let _interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    #[cfg(windows)]
-    let _interrupts = tokio::signal::windows::ctrl_c()?;
-    // The editor takes the terminal as a shell hands it over: off the alternate screen, out of
-    // raw mode, and with no reader of crossterm's left to take its keys.
-    drop(screen);
-    let outcome = tokio::task::block_in_place(|| command.edit(file));
-    Ok((Screen::enter()?, outcome))
 }
 
 impl DocumentWrite {
@@ -1517,5 +1520,91 @@ mod tests {
             [("title".to_string(), string("Dune Messiah"))].into()
         );
         assert_eq!(browser.level().selected_document(), Some(&stored));
+    }
+
+    /// Sends the write `y` asks for at the confirmation on show, and gives the browser its answer.
+    #[cfg(feature = "ci-live")]
+    async fn confirm_live(browser: &mut Browser, db: &FirestoreDb) {
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let request = write.request;
+        let outcome = write.send(db).await;
+        browser.update(Message::Written { request, outcome });
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_create_a_replace_and_a_delete_write_what_their_confirmations_show() {
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("written").await;
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let target = BrowseTarget {
+            collection: collection.parse().expect("a collection path"),
+            filter: FilterTail::default(),
+        };
+        let (mut browser, Effect::Query(query)) =
+            Browser::open(target, db.get_documents_path(), FilterHistory::default())
+        else {
+            panic!("no query")
+        };
+        let read = query.documents(&db).await;
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: read,
+        });
+
+        browser.update(Message::NewDocument);
+        let text =
+            format!(r#"{{"__name__": "{collection}/dune", "title": "Dune", "author": "Herbert"}}"#);
+        save(&mut browser, &text);
+        confirm_live(&mut browser, &db).await;
+        let created = read_document(&db, &name).await;
+        let created_on_show = browser.level().selected_document().cloned();
+        browser.update(Message::EditValue);
+        save(
+            &mut browser,
+            &format!(r#"{{"__name__": "{collection}/dune", "title": "Dune Messiah"}}"#),
+        );
+        confirm_live(&mut browser, &db).await;
+        let replaced = read_document(&db, &name).await;
+        let replaced_on_show = browser.level().selected_document().cloned();
+        let Some(Effect::ListSubcollections { request, document }) =
+            browser.update(Message::Delete)
+        else {
+            panic!("no listing")
+        };
+        let outcome = Walk::new(&db).collection_ids(Some(&document)).await;
+        browser.update(Message::SubcollectionsListed { request, outcome });
+        confirm_live(&mut browser, &db).await;
+        let deleted = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("nothing is left");
+
+        let created = created.expect("a read").expect("the document created");
+        assert_eq!(
+            created.fields,
+            [
+                ("title".to_string(), string("Dune")),
+                ("author".to_string(), string("Herbert"))
+            ]
+            .into()
+        );
+        assert_eq!(created_on_show, Some(created));
+        let replaced = replaced.expect("a read").expect("the document replaced");
+        assert_eq!(
+            replaced.fields,
+            [("title".to_string(), string("Dune Messiah"))].into()
+        );
+        assert_eq!(replaced_on_show, Some(replaced));
+        assert!(matches!(deleted, Ok(None)), "{deleted:?}");
+        assert_eq!(browser.level().documents().map(<[_]>::len), Some(0));
+        assert!(browser.edit().is_none());
     }
 }

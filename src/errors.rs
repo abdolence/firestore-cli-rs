@@ -315,14 +315,12 @@ pub struct DeleteRefused {
     pub message: String,
 }
 
-// The errors below print the error they wrap in their own message, which is how fsq reports an
-// error, so they do not also give it as their source: a reader of the chain would print it twice.
-
 /// A text in the browser's value editor that does not read as a value of the type of its field.
 #[derive(Debug, Error)]
 #[error("`{text}` is not {problem}")]
 pub struct InvalidValueText {
     pub text: String,
+    #[source]
     pub problem: ValueTextProblem,
 }
 
@@ -330,26 +328,15 @@ pub struct InvalidValueText {
 #[derive(Debug, Error)]
 pub enum ValueTextProblem {
     #[error("an integer: {0}")]
-    Integer(ParseIntError),
+    Integer(#[source] ParseIntError),
     #[error("a double: {0}")]
-    Double(ParseFloatError),
+    Double(#[source] ParseFloatError),
     #[error("a boolean: {0}")]
-    Boolean(ParseBoolError),
+    Boolean(#[source] ParseBoolError),
     #[error("an RFC 3339 timestamp: {0}")]
-    Timestamp(<FirestoreInstant as FromStr>::Err),
-    #[error("a document path: {0}")]
-    Reference(ReferenceProblem),
+    Timestamp(#[source] <FirestoreInstant as FromStr>::Err),
     #[error("a geopoint: {0}")]
-    GeoPoint(GeoPointProblem),
-}
-
-/// Why a text is not the path of a document.
-#[derive(Debug, Error)]
-pub enum ReferenceProblem {
-    #[error("a segment is empty")]
-    EmptySegment,
-    #[error("it names a collection; a document path has an even number of segments")]
-    Collection,
+    GeoPoint(#[source] GeoPointProblem),
 }
 
 /// Why a text is not a geopoint.
@@ -358,16 +345,16 @@ pub enum GeoPointProblem {
     #[error("write it as (latitude, longitude)")]
     NotAPair,
     #[error("a coordinate is not a number: {0}")]
-    Coordinate(ParseFloatError),
+    Coordinate(#[source] ParseFloatError),
 }
 
 /// A text the external editor saved that the browser does not write.
 #[derive(Debug, Error)]
 pub enum InvalidEditedText {
     #[error("not JSON: {0}")]
-    NotJson(serde_json::Error),
+    NotJson(#[source] serde_json::Error),
     #[error("not a value in the tagged encoding: {0}")]
-    NotTagged(FirestoreError),
+    NotTagged(#[source] FirestoreError),
     #[error(transparent)]
     NotHexDump(#[from] InvalidHexDump),
     #[error("`__name__` is {edited}, not {read}: an edit keeps the ID, and D copies a document under a new one")]
@@ -390,6 +377,7 @@ pub enum InvalidFieldName {
 #[error("line {line}: {problem}")]
 pub struct InvalidHexDump {
     pub line: usize,
+    #[source]
     pub problem: HexDumpProblem,
 }
 
@@ -402,10 +390,11 @@ pub enum HexDumpProblem {
 }
 
 #[derive(Debug, Error)]
-#[error("the editor `{program}` did not run: {error}")]
+#[error("the editor `{program}` did not run: {source}")]
 pub struct EditorFailed {
     pub program: String,
-    pub error: std::io::Error,
+    #[source]
+    pub source: std::io::Error,
 }
 
 #[derive(Debug, Error)]

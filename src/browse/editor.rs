@@ -1,9 +1,7 @@
 use super::state::FilterTail;
 use super::tree::{MaskPath, NodePath};
 use super::write::Change;
-use crate::errors::{
-    FsqError, FsqResult, GeoPointProblem, InvalidValueText, ReferenceProblem, ValueTextProblem,
-};
+use crate::errors::{FsqError, FsqResult, GeoPointProblem, InvalidValueText, ValueTextProblem};
 use crate::render::View;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
@@ -417,10 +415,9 @@ impl ScalarKind {
                 let instant = trimmed.parse().map_err(ValueTextProblem::Timestamp)?;
                 ValueType::TimestampValue(to_timestamp(instant))
             }
-            Self::Reference { documents_path } => ValueType::ReferenceValue(
-                Self::reference_name(documents_path, trimmed)
-                    .map_err(ValueTextProblem::Reference)?,
-            ),
+            Self::Reference { documents_path } => {
+                ValueType::ReferenceValue(Self::reference_name(documents_path, trimmed))
+            }
             Self::GeoPoint => {
                 ValueType::GeoPointValue(geo_point(trimmed).map_err(ValueTextProblem::GeoPoint)?)
             }
@@ -430,22 +427,13 @@ impl ScalarKind {
 
     /// The full name of the document `text` names, read as the tree shows a reference: a path
     /// from the documents root at `documents_path`, or the full name of a document in another
-    /// database, which `FirestoreDb::relative_document_name` leaves whole.
-    fn reference_name(documents_path: &str, text: &str) -> Result<String, ReferenceProblem> {
-        let reference = FirestoreReference::new(text.to_string());
-        let (name, from_root) = match reference.parse() {
-            Ok(parsed) if parsed.path().split('/').count().is_multiple_of(2) => {
-                (text.to_string(), parsed.path())
-            }
-            _ => (format!("{documents_path}/{text}"), text),
-        };
-        if from_root.split('/').any(str::is_empty) {
-            return Err(ReferenceProblem::EmptySegment);
+    /// database, which `FirestoreDb::relative_document_name` leaves whole. Firestore refuses a
+    /// name that is not a document's itself.
+    fn reference_name(documents_path: &str, text: &str) -> String {
+        match FirestoreReference::new(text.to_string()).parse() {
+            Ok(parsed) if parsed.path().split('/').count().is_multiple_of(2) => text.to_string(),
+            _ => format!("{documents_path}/{text}"),
         }
-        if !from_root.split('/').count().is_multiple_of(2) {
-            return Err(ReferenceProblem::Collection);
-        }
-        Ok(name)
     }
 }
 

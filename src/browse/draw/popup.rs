@@ -98,7 +98,7 @@ impl Browser {
                 value.as_ref().map_or("delete", type_name)
             }
             Change::Document(None) => "delete",
-            Change::Document(Some(_)) if edit.read().is_some() => "replace",
+            Change::Document(Some(_)) if edit.last_read().is_some() => "replace",
             Change::Document(Some(_)) | Change::NewDocument { .. } => "new",
         };
         details.push(action.to_string());
@@ -133,8 +133,12 @@ impl Browser {
                  against what it holds now",
                 Style::new().yellow(),
             )],
-            Stage::Asking(Some(Note::Stopped)) => vec![MarkedLine::note(
+            Stage::Asking(Some(Note::WriteStopped)) => vec![MarkedLine::note(
                 "stopped waiting: the write may have reached Firestore, and y tries again",
+                Style::new().yellow(),
+            )],
+            Stage::Asking(Some(Note::ReadStopped)) => vec![MarkedLine::note(
+                "stopped reading the document again, and y tries the write again",
                 Style::new().yellow(),
             )],
             Stage::Asking(Some(Note::Exists)) => vec![MarkedLine::note(
@@ -486,6 +490,13 @@ impl PartialDelete {
                     Style::new().dim(),
                 ),
             ],
+            Halt::Abandoned => vec![MarkedLine::note(
+                &format!(
+                    "stopped waiting after deleting {deleted} under it; the request in flight may \
+                     still delete more, the document among them, and r shows what stays"
+                ),
+                Style::new().yellow(),
+            )],
         }
     }
 }

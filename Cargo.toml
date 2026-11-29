@@ -52,8 +52,9 @@ unicode-segmentation = "1"
 uuid = { version = "1.29", features = ["v7"] }
 
 [features]
-# Runs tests/live.rs against the Enterprise edition database named by GCP_PROJECT and
-# GCP_ENTERPRISE_DATABASE_ID, with the application default credentials.
+# Runs the live tests, tests/live.rs and those beside the browser's code, against the Enterprise
+# edition database named by GCP_PROJECT and GCP_ENTERPRISE_DATABASE_ID, with the application
+# default credentials.
 ci-live = []
 
 [lints.clippy]
