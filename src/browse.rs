@@ -10,6 +10,7 @@ mod fixtures;
 mod hex;
 mod matching;
 mod new_field;
+mod recursive;
 mod state;
 mod tree;
 mod write;
@@ -37,9 +38,11 @@ use firestore::{
     FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreSqlOptions,
     FirestoreWritePrecondition,
 };
+use futures::channel::mpsc::{self, UnboundedReceiver};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
+use recursive::FirestoreTree;
 pub use state::FilterTail;
 use state::{
     Browser, Copied, DocumentsQuery, Effect, Message, Mode, Movement, RequestId,
@@ -48,10 +51,12 @@ use state::{
 use std::future::Future;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
-use write::{DocumentWrite, Precondition, WriteOperation, WriteOutcome};
+use write::{
+    DocumentWrite, Precondition, RecursiveDelete, RecursiveOutcome, WriteOperation, WriteOutcome,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct BrowseTarget {
@@ -101,6 +106,7 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
                 calls.list_subcollections(db, request, document)
             }
             Some(Effect::Write(write)) => calls.write(db, write),
+            Some(Effect::DeleteRecursively(delete)) => calls.delete_recursively(db, delete),
             Some(Effect::ReadDocument { request, document }) => {
                 calls.read_document(db, request, document)
             }
@@ -162,9 +168,10 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
 /// is being edited, a typed character goes into it, a popup takes no key but Esc, Ctrl-C, `y` and
 /// `Y`, which copy, `e` and `E`, which edit the value it shows, and `a`, which adds a field to it,
 /// the list of types of a new field no key but the moves, Enter, Esc and Ctrl-C, a confirmation
-/// no key but `y`, `e`, `n`, Esc and Ctrl-C, and the error of a text the external editor saved no
-/// key but `e`, `n`, Esc and Ctrl-C. A letter with Ctrl is a key of its own, which does nothing
-/// unless it is bound, as Ctrl-C is. Raw mode delivers Ctrl-C as a key rather than a signal.
+/// no key but `y`, `R`, `e`, `n`, Esc and Ctrl-C, and the error of a text the external editor
+/// saved no key but `e`, `n`, Esc and Ctrl-C. A letter with Ctrl is a key of its own, which does
+/// nothing unless it is bound, as Ctrl-C is. Raw mode delivers Ctrl-C as a key rather than a
+/// signal.
 fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let boxed = matches!(
@@ -249,12 +256,14 @@ fn line_edit_for(key: KeyEvent, control: bool) -> Option<LineEdit> {
     Some(edit)
 }
 
-/// What `key` asks of a confirmation: `y` writes, `e` edits again, and `n` or Esc discards.
+/// What `key` asks of a confirmation: `y` writes, `R` deletes a document with everything under
+/// it, `e` edits again, and `n` or Esc discards.
 fn confirmation_message_for(key: KeyEvent, control: bool) -> Option<Message> {
     match key.code {
         KeyCode::Esc => Some(Message::Discard),
         KeyCode::Char(_) if control => None,
         KeyCode::Char('y') => Some(Message::Confirm),
+        KeyCode::Char('R') => Some(Message::ConfirmRecursive),
         KeyCode::Char('e') => Some(Message::EditAgain),
         KeyCode::Char('n') => Some(Message::Discard),
         _ => None,
@@ -467,6 +476,7 @@ struct Calls {
     query: Option<Call<Vec<FirestoreDocument>>>,
     listing: Option<Call<Vec<FirestoreCollectionId>>>,
     write: Option<Call<WriteOutcome>>,
+    recursive: Option<RecursiveCall>,
     read: Option<Call<Option<FirestoreDocument>>>,
 }
 
@@ -493,6 +503,26 @@ impl Calls {
         ));
     }
 
+    fn delete_recursively(&mut self, db: &FirestoreDb, delete: RecursiveDelete) {
+        let db = db.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (counts, progress) = mpsc::unbounded();
+        let stopped = Arc::clone(&stop);
+        let call = Call::spawn(delete.request, async move {
+            let tree = FirestoreTree::new(&db).await?;
+            let count = |deleted| {
+                // Fails only once the browser dropped the receiver, and with it the call.
+                let _ = counts.unbounded_send(deleted);
+            };
+            Ok(delete.run(&tree, &stopped, count).await)
+        });
+        self.recursive = Some(RecursiveCall {
+            call,
+            progress,
+            stop,
+        });
+    }
+
     fn read_document(&mut self, db: &FirestoreDb, request: RequestId, document: String) {
         let db = db.clone();
         self.read = Some(Call::spawn(request, async move {
@@ -505,6 +535,9 @@ impl Calls {
         self.listing = None;
         self.write = None;
         self.read = None;
+        if let Some(recursive) = &self.recursive {
+            recursive.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The answer of the first pending call to end, which never comes while none is pending.
@@ -519,6 +552,7 @@ impl Calls {
             (request, outcome) = Call::ended(&mut self.write) => {
                 Message::Written { request, outcome }
             }
+            message = RecursiveCall::answer(&mut self.recursive) => message,
             (request, outcome) = Call::ended(&mut self.read) => {
                 Message::DocumentRead { request, outcome }
             }
@@ -545,19 +579,50 @@ impl<T: Send + 'static> Call<T> {
 }
 
 impl<T> Call<T> {
-    /// Waits for the call in `slot` to end and empties the slot. A call that panicked fails with
-    /// [`FsqError::CallPanicked`]. Never ends while the slot is empty.
+    /// Waits for the call in `slot` to end and empties the slot. Never ends while the slot is
+    /// empty.
     async fn ended(slot: &mut Option<Self>) -> (RequestId, FsqResult<T>) {
         let Some(call) = slot else {
             return std::future::pending().await;
         };
-        let joined = (&mut call.task).await;
+        let outcome = call.outcome().await;
         let request = call.request;
         *slot = None;
-        (
-            request,
-            joined.unwrap_or_else(|error| Err(FsqError::CallPanicked(error))),
-        )
+        (request, outcome)
+    }
+
+    /// Waits for the call to end. A call that panicked fails with [`FsqError::CallPanicked`].
+    async fn outcome(&mut self) -> FsqResult<T> {
+        (&mut self.task)
+            .await
+            .unwrap_or_else(|error| Err(FsqError::CallPanicked(error)))
+    }
+}
+
+/// A recursive delete the browser waits for, with the counts of documents it reports as it goes
+/// and the flag that stops it between two requests. Dropping it aborts the delete at once, even
+/// with a request in flight, whose deletes may still reach Firestore.
+struct RecursiveCall {
+    call: Call<RecursiveOutcome>,
+    progress: UnboundedReceiver<usize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RecursiveCall {
+    /// The next count the delete in `slot` reports, and once they are all taken, how it ended,
+    /// which empties the slot. Never ends while the slot is empty.
+    async fn answer(slot: &mut Option<Self>) -> Message {
+        let Some(recursive) = slot else {
+            return std::future::pending().await;
+        };
+        let request = recursive.call.request;
+        // The delete holds the sender until it ends, so the counts run out only then.
+        if let Some(deleted) = recursive.progress.next().await {
+            return Message::RecursiveProgress { request, deleted };
+        }
+        let outcome = recursive.call.outcome().await;
+        *slot = None;
+        Message::RecursivelyDeleted { request, outcome }
     }
 }
 
@@ -1167,6 +1232,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shift_r_at_the_delete_of_a_document_deletes_it_recursively_only_with_subcollections() {
+        for (collection_ids, recursive) in [(Vec::new(), false), (vec!["orders"], true)] {
+            let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+            let Some(Effect::ListSubcollections { request, .. }) =
+                press(&mut browser, &mut viewport, KeyCode::Char('d'))
+            else {
+                panic!("no listing")
+            };
+            browser.update(Message::SubcollectionsListed {
+                request,
+                outcome: Ok(collection_ids
+                    .iter()
+                    .map(|id| id.parse().expect("a collection ID"))
+                    .collect()),
+            });
+
+            let effect = press_with(
+                &mut browser,
+                &mut viewport,
+                KeyCode::Char('R'),
+                KeyModifiers::SHIFT,
+            );
+
+            assert_eq!(
+                matches!(effect, Some(Effect::DeleteRecursively(_))),
+                recursive,
+                "{collection_ids:?}: {effect:?}"
+            );
+            assert_eq!(browser.mode(), Mode::Confirmation);
+        }
+    }
+
     /// The Enterprise edition database `GCP_PROJECT` and `GCP_ENTERPRISE_DATABASE_ID` name, and
     /// a collection of it no other run uses, named after `test`.
     #[cfg(feature = "ci-live")]
@@ -1312,5 +1410,127 @@ mod tests {
         );
         let unchanged = unchanged.expect("a read").expect("the document");
         assert_eq!(unchanged.fields.get("title"), Some(&string("Dune")));
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_recursive_delete_leaves_nothing_under_the_document_and_nothing_beside_it_goes() {
+        use crate::browse::recursive::FirestoreTree;
+        use crate::browse::write::{RecursiveDelete, RecursiveOutcome};
+        use crate::connection::{Connection, DatabaseId, ProjectId};
+        use crate::export::ExportArgs;
+        use crate::import::WRITES_PER_BATCH;
+        use crate::render::fixtures::string;
+        use firestore::gcloud_sdk::google::firestore::v1::write::Operation;
+        use firestore::gcloud_sdk::google::firestore::v1::Write;
+        use std::sync::atomic::AtomicBool;
+
+        let (db, root) = live_collection("recursive-delete").await;
+        let documents_path = db.get_documents_path();
+        let top = format!("{root}/top");
+        let beside = [
+            format!("{root}/beside"),
+            format!("{root}/beside/orders/kept"),
+        ];
+        let mut paths = vec![top.clone(), format!("{top}/drafts/unwritten/notes/n1")];
+        for order in 0..25 {
+            paths.push(format!("{top}/orders/o{order:02}"));
+            for line in 0..24 {
+                paths.push(format!("{top}/orders/o{order:02}/lines/l{line:02}"));
+            }
+        }
+        paths.extend(beside.iter().cloned());
+        let writer = db
+            .create_simple_batch_writer()
+            .await
+            .expect("a batch writer");
+        let send = |operations: Vec<Operation>| {
+            let mut batch = writer.new_batch();
+            batch.writes = operations
+                .into_iter()
+                .map(|operation| Write {
+                    operation: Some(operation),
+                    ..Write::default()
+                })
+                .collect();
+            batch.write()
+        };
+        for chunk in paths.chunks(WRITES_PER_BATCH) {
+            let documents = chunk.iter().map(|path| {
+                Operation::Update(FirestoreDocument {
+                    name: format!("{documents_path}/{path}"),
+                    fields: [("path".to_string(), string(path))].into(),
+                    create_time: None,
+                    update_time: None,
+                })
+            });
+            send(documents.collect())
+                .await
+                .expect("the documents are written");
+        }
+        let read = read_document(&db, &format!("{documents_path}/{top}"))
+            .await
+            .expect("a read")
+            .expect("the document");
+        let delete = RecursiveDelete {
+            request: RequestId::default(),
+            document: read.name.clone(),
+            precondition: Precondition::UpdateTime(read.update_time.expect("an update time")),
+        };
+
+        let tree = FirestoreTree::new(&db).await.expect("Firestore");
+        let mut counts = Vec::new();
+        let outcome = delete
+            .run(&tree, &AtomicBool::new(false), |deleted| {
+                counts.push(deleted)
+            })
+            .await;
+        let exported = tempfile::NamedTempFile::new().expect("a file to export to");
+        let connection = Connection::open(
+            Some(ProjectId::from(
+                std::env::var("GCP_PROJECT").expect("GCP_PROJECT").as_str(),
+            )),
+            DatabaseId::from(
+                std::env::var("GCP_ENTERPRISE_DATABASE_ID")
+                    .expect("GCP_ENTERPRISE_DATABASE_ID")
+                    .as_str(),
+            ),
+        )
+        .await
+        .expect("a connection");
+        let export = ExportArgs {
+            collection: Some(root.parse().expect("a collection path")),
+            group: false,
+            recursive: true,
+            sql: None,
+            with_metadata: false,
+            plain: false,
+            output: Some(exported.path().to_path_buf()),
+        };
+        let exported = crate::export::run(&connection, &export)
+            .await
+            .map(|()| std::fs::read_to_string(exported.path()));
+        for chunk in paths.chunks(WRITES_PER_BATCH) {
+            let names = chunk
+                .iter()
+                .map(|path| Operation::Delete(format!("{documents_path}/{path}")));
+            send(names.collect())
+                .await
+                .expect("the documents are deleted");
+        }
+
+        assert!(matches!(outcome, RecursiveOutcome::Deleted), "{outcome:?}");
+        assert_eq!(counts, [500, 626, 627]);
+        let mut names: Vec<String> = exported
+            .expect("the export")
+            .expect("the exported file")
+            .lines()
+            .map(|line| {
+                let document: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+                document["__name__"].as_str().expect("a name").to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, beside);
     }
 }

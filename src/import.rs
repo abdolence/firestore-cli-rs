@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 /// How many writes one request carries: the most a BatchWrite takes.
-const WRITES_PER_BATCH: usize = 500;
+pub const WRITES_PER_BATCH: usize = 500;
 
 /// The encoded size at which a request is sent, below the 10 MiB that BatchWrite refuses.
 const BYTES_PER_BATCH: usize = 9 * 1024 * 1024;

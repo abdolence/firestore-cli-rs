@@ -505,9 +505,15 @@ impl Tree {
         if !self.is_listing() {
             return false;
         }
+        self.forget_listing();
+        true
+    }
+
+    /// Drops the subcollections as listed and closes their group, so that opening it lists them
+    /// again.
+    pub fn forget_listing(&mut self) {
         self.listing = Listing::NotListed;
         self.subcollections_open = false;
-        true
     }
 }
 

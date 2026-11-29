@@ -100,6 +100,8 @@ pub enum FsqError {
     #[error(transparent)]
     NoUpdateTime(NoUpdateTime),
     #[error(transparent)]
+    DeleteRefused(DeleteRefused),
+    #[error(transparent)]
     InvalidValueText(InvalidValueText),
     #[error(transparent)]
     InvalidEditedText(InvalidEditedText),
@@ -311,6 +313,15 @@ pub struct PagerFailed {
 #[error("{document} was read without its update time, so a write cannot check that it is unchanged; r reads the documents again")]
 pub struct NoUpdateTime {
     pub document: String,
+}
+
+/// A document of a recursive delete that Firestore refused to delete.
+#[derive(Debug, Error)]
+#[error("deleting {document} failed with {code:?}: {message}")]
+pub struct DeleteRefused {
+    pub document: String,
+    pub code: Code,
+    pub message: String,
 }
 
 /// A text in the browser's value editor that does not read as a value of the type of its field.

@@ -5,7 +5,9 @@ use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
 use crate::browse::new_field::FieldType;
 use crate::browse::state::{Browser, EditorChoice, Popup};
 use crate::browse::tree::{Listing, MaskPath, NodePath};
-use crate::browse::write::{Change, Confirmation, Edit, Note, Stage, ValueChange};
+use crate::browse::write::{
+    Change, Confirmation, Edit, Halt, Note, PartialDelete, Stage, ValueChange,
+};
 use crate::errors::FsqError;
 use crate::field_path::FieldPath;
 use crate::render::{counted, cut_middle, type_name, View};
@@ -75,7 +77,8 @@ impl Browser {
 
     /// Draws the change `edit` waits to confirm over `body`: the path of the document in the
     /// title, after it the field and what the change does to it, then the value before and after
-    /// as a line diff, the subcollections a deleted document leaves, and where the write stands.
+    /// as a line diff, the subcollections a deleted document leaves or `R` deletes too, and
+    /// where the write stands.
     pub(super) fn draw_confirmation(
         &self,
         frame: &mut Frame,
@@ -107,10 +110,14 @@ impl Browser {
             .map(|values| diff_lines(values, &view))
             .unwrap_or_default();
         let deletes_document = matches!(change, Change::Document(None));
-        let listing = self.level().tree().listing();
-        if deletes_document {
+        let recursive_delete_started = matches!(
+            confirmation.stage(),
+            Stage::DeletingRecursively(_) | Stage::DeletedPartly(_)
+        );
+        if deletes_document && !recursive_delete_started {
+            let listing = self.level().tree().listing();
             lines.push(MarkedLine::blank());
-            lines.push(subcollections_line(listing));
+            lines.extend(listing.confirmation_lines(self.offers_recursive_delete()));
         }
         let stage_lines = match confirmation.stage() {
             _ if edit.is_gone() => vec![MarkedLine::note(
@@ -133,6 +140,16 @@ impl Browser {
                 Style::new().red(),
             )],
             Stage::Writing(_) => vec![MarkedLine::note("writing…", Style::new().yellow())],
+            Stage::DeletingRecursively(progress) => {
+                let deleted = counted(progress.deleted, "document", "documents");
+                let text = if progress.stopping {
+                    format!("stopping after the request in flight… {deleted} deleted so far")
+                } else {
+                    format!("deleting… {deleted} deleted so far")
+                };
+                vec![MarkedLine::note(&text, Style::new().yellow())]
+            }
+            Stage::DeletedPartly(partial) => partial.lines(),
             Stage::Reading(_) => vec![MarkedLine::note(
                 "reading the document again…",
                 Style::new().yellow(),
@@ -150,7 +167,7 @@ impl Browser {
         let mut hints = Vec::new();
         if edit.is_waiting() {
             hints.push(Hint::new("Ctrl-C", "stop", 4));
-        } else if edit.is_gone() {
+        } else if edit.is_gone() || recursive_delete_started {
             hints.push(Hint::new("n", "close", 4));
         } else {
             let deletes = matches!(
@@ -159,6 +176,9 @@ impl Browser {
             );
             if !self.waits_for_listing() && !edit.exists_already() {
                 hints.push(Hint::new("y", if deletes { "delete" } else { "write" }, 4));
+            }
+            if self.offers_recursive_delete() {
+                hints.push(Hint::new("R", "delete all", 3));
             }
             if confirmation.has_draft() {
                 hints.push(Hint::new("e", "edit", 2));
@@ -364,26 +384,71 @@ fn diff_text(value: &Value, view: &View<'_>) -> String {
     }
 }
 
-/// What deleting a document leaves under it, as its listing found it.
-fn subcollections_line(listing: &Listing) -> MarkedLine {
-    match listing {
-        Listing::Listed(collection_ids) if collection_ids.is_empty() => {
-            MarkedLine::note("no subcollections", Style::new().dim())
+impl Listing {
+    /// What deleting a document leaves under it, as this listing of its subcollections found
+    /// it, and with `offers_recursive`, what `R` deletes besides.
+    fn confirmation_lines(&self, offers_recursive: bool) -> Vec<MarkedLine> {
+        match self {
+            Self::Listed(collection_ids) if collection_ids.is_empty() => {
+                vec![MarkedLine::note("no subcollections", Style::new().dim())]
+            }
+            Self::Listed(collection_ids) => {
+                let names: Vec<String> = collection_ids.iter().map(ToString::to_string).collect();
+                let names = names.join(", ");
+                if offers_recursive {
+                    vec![
+                        MarkedLine::note(
+                            &format!("y leaves the subcollections: {names}"),
+                            Style::new().yellow(),
+                        ),
+                        MarkedLine::note(
+                            "R deletes them too, with every document under them",
+                            Style::new().yellow(),
+                        ),
+                    ]
+                } else {
+                    vec![MarkedLine::note(
+                        &format!("the subcollections stay: {names}"),
+                        Style::new().yellow(),
+                    )]
+                }
+            }
+            Self::Pending(_) => vec![MarkedLine::note(
+                "listing the subcollections…",
+                Style::new().dim(),
+            )],
+            Self::Failed(error) => vec![MarkedLine::note(
+                &format!("the subcollections could not be listed: {error}"),
+                Style::new().red(),
+            )],
+            Self::NotListed => vec![MarkedLine::note(
+                "the subcollections were not listed",
+                Style::new().dim(),
+            )],
         }
-        Listing::Listed(collection_ids) => {
-            let names: Vec<String> = collection_ids.iter().map(ToString::to_string).collect();
-            MarkedLine::note(
-                &format!("the subcollections stay: {}", names.join(", ")),
+    }
+}
+
+impl PartialDelete {
+    /// How far the recursive delete got, and why it ended before the document went.
+    fn lines(&self) -> Vec<MarkedLine> {
+        let deleted = counted(self.deleted, "document", "documents");
+        let stopped = format!(
+            "stopped after deleting {deleted} under it; the document stays, with the rest under it"
+        );
+        match &self.halt {
+            Halt::Stopped => vec![MarkedLine::note(&stopped, Style::new().yellow())],
+            Halt::Stale => vec![MarkedLine::note(
+                &format!(
+                    "deleted {deleted} under it; the document stays, since it changed after it \
+                     was read"
+                ),
                 Style::new().yellow(),
-            )
-        }
-        Listing::Pending(_) => MarkedLine::note("listing the subcollections…", Style::new().dim()),
-        Listing::Failed(error) => MarkedLine::note(
-            &format!("the subcollections could not be listed: {error}"),
-            Style::new().red(),
-        ),
-        Listing::NotListed => {
-            MarkedLine::note("the subcollections were not listed", Style::new().dim())
+            )],
+            Halt::Failed(error) => vec![
+                MarkedLine::note(&format!("error: {error}"), Style::new().red()),
+                MarkedLine::note(&stopped, Style::new().dim()),
+            ],
         }
     }
 }
@@ -682,7 +747,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpKey {
                 keys: "d",
-                action: "delete the field under the cursor, or from the documents, the document, once confirmed; an element of an array is not deleted alone",
+                action: "delete the field under the cursor, or from the documents, the document, once confirmed, and with R every document under it too; an element of an array is not deleted alone",
             },
             HelpKey {
                 keys: "a",
@@ -801,6 +866,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 action: "write the change, if the document is still as it was read; else read it again and show the change over it; a new document, if none has its name",
             },
             HelpKey {
+                keys: "R",
+                action: "delete the document and every document under it, at any depth: in batches of 500, each after the documents under it, and the document last; only for a document with subcollections",
+            },
+            HelpKey {
                 keys: "e",
                 action: "go back to the editor with the text as it was left",
             },
@@ -810,7 +879,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpKey {
                 keys: "Ctrl-C",
-                action: "stop waiting for the write, else discard the change",
+                action: "stop waiting for the write, or stop a delete with R once its batch in flight is answered, else discard the change",
             },
         ],
     },

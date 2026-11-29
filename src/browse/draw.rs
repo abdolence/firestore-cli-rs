@@ -777,7 +777,7 @@ mod tests {
     use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
-    use crate::browse::write::{Edit, WriteOutcome};
+    use crate::browse::write::{Edit, Halt, PartialDelete, RecursiveOutcome, WriteOutcome};
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1574,31 +1574,82 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_confirmation_of_a_document_delete_names_the_subcollections_that_stay() {
+    /// A browser of `dune` at the confirmation of its delete, once its listing found
+    /// `collection_ids`.
+    fn deleting_dune(collection_ids: &[&str]) -> Browser {
         let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
-        let mut screen = TestScreen::new(80, 60);
         let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Delete)
         else {
             panic!("no listing")
         };
-
-        let listing = screen.draw(&browser);
         browser.update(Message::SubcollectionsListed {
             request,
-            outcome: Ok(vec![
-                "orders".parse().expect("a collection ID"),
-                "reviews".parse().expect("a collection ID"),
-            ]),
+            outcome: Ok(collection_ids
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
         });
-        let listed = screen.draw(&browser);
+        browser
+    }
+
+    #[test]
+    fn the_confirmation_of_a_document_delete_names_its_subcollections_and_offers_r_for_them() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let mut screen = TestScreen::new(80, 60);
+        browser.update(Message::Delete);
+        let listing = screen.draw(&browser);
+
+        let listed = screen.draw(&deleting_dune(&["orders", "reviews"]));
+        let without = screen.draw(&deleting_dune(&[]));
 
         line_with(&listing, "listing the subcollections");
         assert!(!line_with(&listing, "n discard").contains("y delete"));
         line_with(&listed, "┌ books/dune · delete ");
         line_with(&listed, r#"-   "title": "Dune""#);
-        line_with(&listed, "the subcollections stay: orders, reviews");
-        line_with(&listed, "y delete");
+        line_with(&listed, "y leaves the subcollections: orders, reviews");
+        line_with(
+            &listed,
+            "R deletes them too, with every document under them",
+        );
+        assert!(line_with(&listed, "y delete").contains("R delete all"));
+        line_with(&without, "no subcollections");
+        assert!(!line_with(&without, "y delete").contains("R delete all"));
+    }
+
+    #[test]
+    fn a_recursive_delete_shows_how_many_documents_it_has_deleted_and_how_it_stopped() {
+        let mut browser = deleting_dune(&["orders"]);
+        let mut screen = TestScreen::new(80, 30);
+        let Some(Effect::DeleteRecursively(delete)) = browser.update(Message::ConfirmRecursive)
+        else {
+            panic!("no recursive delete")
+        };
+        browser.update(Message::RecursiveProgress {
+            request: delete.request,
+            deleted: 500,
+        });
+
+        let deleting = screen.draw(&browser);
+        browser.update(Message::Interrupt);
+        let stopping = screen.draw(&browser);
+        browser.update(Message::RecursiveProgress {
+            request: delete.request,
+            deleted: 1000,
+        });
+        browser.update(Message::RecursivelyDeleted {
+            request: delete.request,
+            outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
+                deleted: 1000,
+                halt: Halt::Stopped,
+            })),
+        });
+        let stopped = screen.draw(&browser);
+
+        line_with(&deleting, "500 documents deleted so far");
+        line_with(&deleting, "Ctrl-C stop");
+        line_with(&stopping, "stopping after the request in flight");
+        line_with(&stopped, "stopped after deleting 1000 documents under it");
+        line_with(&stopped, "n close");
     }
 
     #[test]

@@ -6,6 +6,10 @@ use futures::{StreamExt, TryStreamExt};
 
 pub type DocumentStream<'b> = BoxStream<'b, FirestoreResult<FirestoreDocument>>;
 
+/// How many ListCollectionIds calls run at once where the collections under many documents are
+/// listed; each is a round trip, and a walk can list them under hundreds of documents.
+pub const COLLECTION_ID_CALLS_IN_FLIGHT: usize = 8;
+
 /// The listings that walking down a tree of collections is made of: the documents of a
 /// collection, and the collections under a document.
 pub struct Walk<'a> {

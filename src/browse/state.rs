@@ -2,7 +2,9 @@ use super::editor::{FilterEditor, FilterHistory, LineEdit, LineEditor, Recall, V
 use super::external::{EditorFile, EditorOutcome, ExternalDraft};
 use super::new_field::{NewField, NewFieldStep};
 use super::tree::{Expansion, FieldParent, Fold, Listing, MaskPath, NodePath, Row, Tree};
-use super::write::{Change, Confirmation, DocumentWrite, Draft, Edit, Step, WriteOutcome};
+use super::write::{
+    Change, DocumentWrite, Draft, Edit, RecursiveDelete, RecursiveOutcome, Step, WriteOutcome,
+};
 use super::BrowseTarget;
 use crate::describe::CollectionPath;
 use crate::errors::{FsqError, FsqResult};
@@ -522,6 +524,9 @@ pub enum Message {
     DuplicateDocument,
     /// Writes the change being confirmed.
     Confirm,
+    /// Deletes the document being confirmed and every document under it, while
+    /// [`Browser::offers_recursive_delete`].
+    ConfirmRecursive,
     /// Goes back from the confirmation to the editor the change came from, with its text, and
     /// opens the external editor again on a text it saved that did not read.
     EditAgain,
@@ -543,6 +548,17 @@ pub enum Message {
         request: RequestId,
         outcome: FsqResult<WriteOutcome>,
     },
+    /// The count of documents the recursive delete `request` has deleted so far.
+    RecursiveProgress {
+        request: RequestId,
+        deleted: usize,
+    },
+    /// How the recursive delete `request` ended. A failure is of the call, which ended without
+    /// an answer.
+    RecursivelyDeleted {
+        request: RequestId,
+        outcome: FsqResult<RecursiveOutcome>,
+    },
     /// The document read again, `None` when it no longer exists.
     DocumentRead {
         request: RequestId,
@@ -555,6 +571,7 @@ pub enum Message {
 pub enum Effect {
     Query(DocumentsQuery),
     Write(DocumentWrite),
+    DeleteRecursively(RecursiveDelete),
     /// Hands the terminal to the external editor on `file`, until it exits.
     OpenEditor(EditorFile),
     /// Reads `document`, a full resource name, again.
@@ -572,7 +589,8 @@ pub enum Effect {
         copied: Copied,
         text: String,
     },
-    /// Stops every call still pending.
+    /// Stops every call still pending. A recursive delete stops once its request in flight
+    /// answers, and still answers how it ended.
     Cancel,
     Quit,
 }
@@ -701,6 +719,7 @@ impl Browser {
                 return self.create_document(Some(&copied));
             }
             Message::Confirm => return self.confirm(),
+            Message::ConfirmRecursive => return self.confirm_recursive(),
             Message::EditAgain => {
                 self.edit = self.edit.take().map(Edit::reopened);
                 return self.external_editor();
@@ -711,6 +730,12 @@ impl Browser {
                 }
             }
             Message::Written { request, outcome } => return self.written(request, outcome),
+            Message::RecursiveProgress { request, deleted } => {
+                self.recursive_progress(request, deleted)
+            }
+            Message::RecursivelyDeleted { request, outcome } => {
+                return self.recursively_deleted(request, outcome)
+            }
             Message::DocumentRead { request, outcome } => self.document_read(request, outcome),
             Message::Interrupt => return self.interrupt(),
             Message::Quit => return Some(Effect::Quit),
@@ -1001,17 +1026,73 @@ impl Browser {
         self.edit.as_mut()?.write(request).map(Effect::Write)
     }
 
+    fn confirm_recursive(&mut self) -> Option<Effect> {
+        if !self.offers_recursive_delete() {
+            return None;
+        }
+        let request = self.next_request();
+        self.edit
+            .as_mut()?
+            .delete_recursively(request)
+            .map(Effect::DeleteRecursively)
+    }
+
+    /// Whether `R` deletes the document being confirmed with every document under it: the change
+    /// is the delete of the document, `y` would write it now, and its listing found
+    /// subcollections.
+    pub fn offers_recursive_delete(&self) -> bool {
+        let has_subcollections = matches!(
+            self.current.tree.listing(),
+            Listing::Listed(collection_ids) if !collection_ids.is_empty()
+        );
+        has_subcollections
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.deletes_document() && edit.can_write())
+    }
+
+    fn recursive_progress(&mut self, request: RequestId, deleted: usize) {
+        if let Some(edit) = self.edit.as_mut().filter(|edit| edit.waits_for(request)) {
+            edit.count_deleted(deleted);
+        }
+    }
+
+    /// Takes how the recursive delete `request` ended, unless the edit stopped waiting for it. A
+    /// document that went leaves the level as a deleted one does. One that stays keeps the
+    /// confirmation open on how far the delete got, the documents are read again, and the
+    /// subcollections are listed again when next asked for, since the delete changed them.
+    fn recursively_deleted(
+        &mut self,
+        request: RequestId,
+        outcome: FsqResult<RecursiveOutcome>,
+    ) -> Option<Effect> {
+        if !self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.waits_for(request))
+        {
+            return None;
+        }
+        let partial = match outcome {
+            Ok(RecursiveOutcome::Deleted) => {
+                let edit = self.edit.take()?;
+                self.current.remove(edit.document());
+                return None;
+            }
+            Ok(RecursiveOutcome::Partial(partial)) => Ok(partial),
+            Err(error) => Err(error),
+        };
+        self.edit.as_mut()?.end_partly(partial);
+        self.current.tree.forget_listing();
+        let filter = self.current.filter.clone();
+        Some(self.read(filter))
+    }
+
     /// Whether the delete of a document being confirmed waits for the listing of its
     /// subcollections, which its confirmation names before `y` can write it.
     pub fn waits_for_listing(&self) -> bool {
-        let deletes_document = matches!(
-            self.edit
-                .as_ref()
-                .and_then(Edit::confirmation)
-                .map(Confirmation::change),
-            Some(Change::Document(None))
-        );
-        deletes_document && self.current.tree.is_listing()
+        self.edit.as_ref().is_some_and(Edit::deletes_document) && self.current.tree.is_listing()
     }
 
     /// Takes the answer to the write `request`, unless the edit stopped waiting for it. A
@@ -1394,7 +1475,7 @@ mod tests {
     use crate::browse::new_field::FieldType;
     use crate::browse::tree::Row;
     use crate::browse::write::{
-        Confirmation, Note, Precondition, Stage, ValueChange, WriteOperation,
+        Confirmation, Halt, Note, PartialDelete, Precondition, Stage, ValueChange, WriteOperation,
     };
     use crate::errors::{
         GeoPointProblem, InvalidEditedText, InvalidFieldName, InvalidValueText, ValueTextProblem,
@@ -2263,6 +2344,81 @@ mod tests {
                 }))),
             })
         );
+    }
+
+    /// A browser of `dune` and `draft` that deletes `dune` with everything under it, once its
+    /// listing found `orders`, and the delete.
+    fn deleting_dune_recursively() -> (Browser, RecursiveDelete) {
+        let mut browser = browser_of(
+            "books",
+            "",
+            vec![stored(dune(), READ_AT), stored(draft(), READ_AT)],
+        );
+        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Delete)
+        else {
+            panic!("no listing")
+        };
+        browser.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(vec![orders()]),
+        });
+        match browser.update(Message::ConfirmRecursive) {
+            Some(Effect::DeleteRecursively(delete)) => (browser, delete),
+            other => panic!("no recursive delete: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_recursive_delete_that_ends_removes_the_row_as_a_delete_does() {
+        let (mut browser, delete) = deleting_dune_recursively();
+
+        let ended = browser.update(Message::RecursivelyDeleted {
+            request: delete.request,
+            outcome: Ok(RecursiveOutcome::Deleted),
+        });
+
+        assert_eq!(ended, None);
+        assert_eq!(delete.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(browser.level().documents().map(<[_]>::len), Some(1));
+        assert_eq!(selected_id(&browser), Some("draft"));
+        assert_eq!(browser.mode(), Mode::Panes);
+    }
+
+    #[test]
+    fn a_recursive_delete_that_ctrl_c_stops_keeps_its_count_and_reads_the_documents_again() {
+        let (mut browser, delete) = deleting_dune_recursively();
+        browser.update(Message::RecursiveProgress {
+            request: delete.request,
+            deleted: 500,
+        });
+
+        let interrupted = browser.update(Message::Interrupt);
+        let stopping = browser.is_waiting();
+        let ended = browser.update(Message::RecursivelyDeleted {
+            request: delete.request,
+            outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
+                deleted: 500,
+                halt: Halt::Stopped,
+            })),
+        });
+
+        assert_eq!(interrupted, Some(Effect::Cancel));
+        assert!(stopping);
+        assert!(matches!(ended, Some(Effect::Query(_))), "{ended:?}");
+        assert!(matches!(
+            browser
+                .edit()
+                .and_then(Edit::confirmation)
+                .map(Confirmation::stage),
+            Some(Stage::DeletedPartly(PartialDelete {
+                deleted: 500,
+                halt: Halt::Stopped
+            }))
+        ));
+        assert_eq!(browser.level().documents().map(<[_]>::len), Some(2));
+        assert_eq!(browser.update(Message::Confirm), None);
+        browser.update(Message::Discard);
+        assert_eq!(browser.mode(), Mode::Panes);
     }
 
     #[test]

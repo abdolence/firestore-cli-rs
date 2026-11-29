@@ -6,7 +6,7 @@ use super::editor::ValueEditor;
 use super::external::ExternalDraft;
 use super::state::RequestId;
 use super::tree::{MaskPath, NodePath};
-use crate::errors::{FsqError, NoUpdateTime};
+use crate::errors::{FsqError, FsqResult, NoUpdateTime};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::{MapValue, Value};
 use firestore::gcloud_sdk::prost_types::Timestamp;
@@ -129,6 +129,11 @@ pub enum Stage {
     /// Waits for a key, with the note shown when there is one.
     Asking(Option<Note>),
     Writing(RequestId),
+    /// Deletes the document and every document under it, which `R` asks for.
+    DeletingRecursively(RecursiveProgress),
+    /// A recursive delete ended before the document went, and only `n` is left, which closes the
+    /// confirmation.
+    DeletedPartly(PartialDelete),
     /// Reads the document again, after a write found that it changed since it was read.
     Reading(RequestId),
     /// The write or the read failed, and `y` writes again.
@@ -260,20 +265,40 @@ impl Edit {
         }
     }
 
-    /// Whether the change waits for its write, or for the document to be read again.
+    /// Whether the change waits for its write, for a recursive delete, or for the document to be
+    /// read again.
     pub fn is_waiting(&self) -> bool {
         matches!(
             self.confirmation().map(Confirmation::stage),
-            Some(Stage::Writing(_) | Stage::Reading(_))
+            Some(Stage::Writing(_) | Stage::DeletingRecursively(_) | Stage::Reading(_))
         )
     }
 
-    /// Whether `request` is the write or the read this edit waits for.
+    /// Whether `request` is the write, the recursive delete or the read this edit waits for.
     pub fn waits_for(&self, request: RequestId) -> bool {
+        match self.confirmation().map(Confirmation::stage) {
+            Some(Stage::Writing(waited) | Stage::Reading(waited)) => *waited == request,
+            Some(Stage::DeletingRecursively(progress)) => progress.request == request,
+            _ => false,
+        }
+    }
+
+    /// Whether the change is the delete of the whole document.
+    pub fn deletes_document(&self) -> bool {
         matches!(
-            self.confirmation().map(Confirmation::stage),
-            Some(Stage::Writing(waited) | Stage::Reading(waited)) if *waited == request
+            self.confirmation().map(Confirmation::change),
+            Some(Change::Document(None))
         )
+    }
+
+    /// Whether `y` writes the change now: it waits for a key, or its write failed, the document
+    /// it changes still exists, and no document has the name of a new one.
+    pub fn can_write(&self) -> bool {
+        let answered = matches!(
+            self.confirmation().map(Confirmation::stage),
+            Some(Stage::Asking(_) | Stage::Failed(_))
+        );
+        answered && !self.is_gone() && !self.exists_already()
     }
 
     /// The field the change gives a value, while the document as last read does not have it.
@@ -353,28 +378,13 @@ impl Edit {
     }
 
     /// Starts the write of the change over the document as last read, with `request` to name it.
-    /// `None` when no change waits for `y`, the document no longer exists, or a document of the
-    /// new document's name does; a document read without its update time fails the change
-    /// instead, since its write would have no precondition.
+    /// `None` unless [`Edit::can_write`]; a document read without its update time fails the
+    /// change instead, since its write would have no precondition.
     pub fn write(&mut self, request: RequestId) -> Option<DocumentWrite> {
-        let blocked = self.is_gone() || self.exists_already();
+        let precondition = self.precondition()?;
         let document = self.document().to_string();
         let Step::Confirming(confirmation) = &mut self.step else {
             return None;
-        };
-        if blocked || !matches!(confirmation.stage, Stage::Asking(_) | Stage::Failed(_)) {
-            return None;
-        }
-        let precondition = match &self.read {
-            Some(read) => match read.update_time {
-                Some(update_time) => Precondition::UpdateTime(update_time),
-                None => {
-                    confirmation.stage =
-                        Stage::Failed(FsqError::NoUpdateTime(NoUpdateTime { document }));
-                    return None;
-                }
-            },
-            None => Precondition::Missing,
         };
         confirmation.stage = Stage::Writing(request);
         Some(DocumentWrite {
@@ -383,6 +393,64 @@ impl Edit {
             operation: confirmation.change.operation(),
             precondition,
         })
+    }
+
+    /// Starts the delete of the document and of every document under it, with `request` to name
+    /// it, while the change is the delete of the document and [`Edit::can_write`].
+    pub fn delete_recursively(&mut self, request: RequestId) -> Option<RecursiveDelete> {
+        if !self.deletes_document() {
+            return None;
+        }
+        let precondition = self.precondition()?;
+        self.set_stage(Stage::DeletingRecursively(RecursiveProgress {
+            request,
+            deleted: 0,
+            stopping: false,
+        }));
+        Some(RecursiveDelete {
+            request,
+            document: self.document.clone(),
+            precondition,
+        })
+    }
+
+    /// The precondition of the write of the change over the document as last read, while
+    /// [`Edit::can_write`]. A document read without its update time fails the change instead.
+    fn precondition(&mut self) -> Option<Precondition> {
+        if !self.can_write() {
+            return None;
+        }
+        let Some(read) = &self.read else {
+            return Some(Precondition::Missing);
+        };
+        match read.update_time {
+            Some(update_time) => Some(Precondition::UpdateTime(update_time)),
+            None => {
+                let document = self.document().to_string();
+                self.fail(FsqError::NoUpdateTime(NoUpdateTime { document }));
+                None
+            }
+        }
+    }
+
+    /// Counts `deleted` documents deleted so far by the recursive delete under way.
+    pub fn count_deleted(&mut self, deleted: usize) {
+        if let Some(Stage::DeletingRecursively(progress)) = self.stage_mut() {
+            progress.deleted = deleted;
+        }
+    }
+
+    /// Ends the recursive delete under way with the document still stored: `partial`, or the
+    /// error of a call that ended without an answer, after the documents counted so far.
+    pub fn end_partly(&mut self, partial: FsqResult<PartialDelete>) {
+        let Some(Stage::DeletingRecursively(progress)) = self.stage_mut() else {
+            return;
+        };
+        let partial = partial.unwrap_or_else(|error| PartialDelete {
+            deleted: progress.deleted,
+            halt: Halt::Failed(error),
+        });
+        self.set_stage(Stage::DeletedPartly(partial));
     }
 
     /// Waits for the document to be read again, with `request` to name the read.
@@ -407,18 +475,29 @@ impl Edit {
         self.set_stage(Stage::Asking(Some(Note::Exists)));
     }
 
-    /// Stops waiting for the write or the read. `false` when the edit waited for neither.
+    /// Stops waiting for the write or the read, and asks a recursive delete to stop, which it
+    /// does once its request in flight answers. `false` when the edit waited for none of them.
     pub fn stop_waiting(&mut self) -> bool {
         if !self.is_waiting() {
             return false;
         }
-        self.set_stage(Stage::Asking(Some(Note::Stopped)));
+        match self.stage_mut() {
+            Some(Stage::DeletingRecursively(progress)) => progress.stopping = true,
+            _ => self.set_stage(Stage::Asking(Some(Note::Stopped))),
+        }
         true
     }
 
+    fn stage_mut(&mut self) -> Option<&mut Stage> {
+        match &mut self.step {
+            Step::Confirming(confirmation) => Some(&mut confirmation.stage),
+            Step::Editing(_) => None,
+        }
+    }
+
     fn set_stage(&mut self, stage: Stage) {
-        if let Step::Confirming(confirmation) = &mut self.step {
-            confirmation.stage = stage;
+        if let Some(current) = self.stage_mut() {
+            *current = stage;
         }
     }
 }
@@ -470,4 +549,57 @@ pub enum WriteOutcome {
     Stale,
     /// The write needed the document missing, and it exists, so nothing was written.
     Exists,
+}
+
+/// The delete of the document `document`, a full resource name, after every document under it,
+/// at any depth. Only the delete of the document itself carries `precondition`.
+#[derive(Debug, PartialEq)]
+pub struct RecursiveDelete {
+    pub request: RequestId,
+    pub document: String,
+    pub precondition: Precondition,
+}
+
+/// How far a recursive delete has got.
+#[derive(Debug)]
+pub struct RecursiveProgress {
+    pub request: RequestId,
+    /// The documents deleted so far.
+    pub deleted: usize,
+    /// Whether Ctrl-C asked the delete to stop, which it does once its request in flight answers.
+    pub stopping: bool,
+}
+
+/// How a recursive delete ended.
+#[derive(Debug)]
+pub enum RecursiveOutcome {
+    /// The document went, after every document under it.
+    Deleted,
+    Partial(PartialDelete),
+}
+
+/// A recursive delete that ended before the document went: the document stays, and so does every
+/// document under it that the delete did not reach.
+#[derive(Debug)]
+pub struct PartialDelete {
+    /// The documents under the document that the delete deleted.
+    pub deleted: usize,
+    pub halt: Halt,
+}
+
+/// Why a recursive delete ended before the document went.
+#[derive(Debug)]
+pub enum Halt {
+    /// Ctrl-C stopped it between two requests.
+    Stopped,
+    /// The document changed since it was read, which the delete found once every document under
+    /// it was deleted.
+    Stale,
+    Failed(FsqError),
+}
+
+impl From<FsqError> for Halt {
+    fn from(error: FsqError) -> Self {
+        Self::Failed(error)
+    }
 }
