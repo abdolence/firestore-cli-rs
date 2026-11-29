@@ -226,7 +226,7 @@ The main keys are below, and `?` in the browser lists them all:
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
 | `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
 | `E` | edits the value under the cursor, or in the popup of a value, in `$VISUAL` or `$EDITOR` as tagged JSON |
-| `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed |
+| `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed; `R` at the confirmation also deletes every document under it |
 | `a` | adds a field next to the one under the cursor, or inside the open map under it or the map of a popup: its name, its type, then its value, once the change is confirmed |
 | `n` | in the documents, creates a document in `$VISUAL` or `$EDITOR`, once the change is confirmed |
 | `D` | in the documents, copies the selected document under a new ID, once the change is confirmed |
@@ -295,8 +295,16 @@ The main keys are below, and `?` in the browser lists them all:
 * after the write the new document shows under the cursor and takes the selection, and its tree is marked "new, may
   not match the filter" until `r` reads the documents again;
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
-  deleted alone, since arrays are written whole. A deleted document leaves its subcollections, and the confirmation
-  names them;
+  deleted alone, since arrays are written whole. `y` deletes the document alone and leaves its subcollections, which
+  the confirmation names. When the document has subcollections, `R` also deletes every document under it, at any
+  depth;
+* a delete with `R` is not atomic. It deletes the documents under the document in batches of 500, each document after
+  the documents under it, and the document itself last, with the update time it was read with. The documents under a
+  document that does not exist go too. The confirmation counts the documents deleted as it goes, and Ctrl-C stops the
+  delete once the batch in flight is answered;
+* a delete with `R` that stops, fails, or finds that the document changed since it was read keeps the document, and
+  the confirmation shows how many documents under it were deleted. A stop leaves no document under one that was
+  deleted. The browser reads the documents again, and `n` closes the confirmation;
 * `a` adds a field next to the one under the cursor, or inside the open map under the cursor or the map of a popup. On
   the `subcollections` row it adds a top-level field, so a document without fields gets its first one there. In an
   array `a` does nothing, since arrays are written whole;
