@@ -157,6 +157,14 @@ impl From<&MaskPath> for NodePath {
     }
 }
 
+impl From<&MaskPath> for FieldPath {
+    fn from(path: &MaskPath) -> Self {
+        path.0
+            .iter()
+            .fold(Self::default(), |field_path, name| field_path.field(name))
+    }
+}
+
 impl Display for MaskPath {
     /// The path as an update mask writes it: each name bare when it is a simple name, else in
     /// backticks, and a dot between them.
@@ -385,21 +393,6 @@ impl Tree {
         self.cursor = same
             .unwrap_or(self.cursor)
             .min(rows.len().saturating_sub(1));
-    }
-
-    /// Opens the maps on the way to the value at `path` and puts the cursor on its row, where
-    /// `document` has one.
-    pub fn reveal(&mut self, document: &FirestoreDocument, path: &NodePath) {
-        for len in 1..path.0.len() {
-            self.expanded.insert(NodePath(path.0[..len].to_vec()));
-        }
-        let row = self
-            .rows(document)
-            .iter()
-            .position(|row| matches!(row, Row::Field { path: at, .. } if at == path));
-        if let Some(row) = row {
-            self.cursor = row;
-        }
     }
 
     pub fn cursor_row<'a>(&'a self, document: &'a FirestoreDocument) -> Option<Row<'a>> {

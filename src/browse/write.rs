@@ -10,7 +10,8 @@ use crate::errors::{FsqError, FsqResult, NoUpdateTime};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::{MapValue, Value};
 use firestore::gcloud_sdk::prost_types::Timestamp;
-use firestore::FirestoreDocument;
+use firestore::timestamp_utils::from_timestamp;
+use firestore::{FirestoreDocument, FirestoreWritePrecondition};
 use std::collections::HashMap;
 
 /// What the user asked to change in one document. It holds nothing of the document as read, so
@@ -64,10 +65,10 @@ impl Change {
 /// shown and the precondition of the next write are both of the latest read.
 #[derive(Debug)]
 pub struct Edit {
-    /// The full resource name of the document, and of the collection of a new document, which
-    /// its change names.
-    document: String,
-    /// The document as last read, `None` once a read found that it no longer exists.
+    /// The full resource name of the document, `None` for a new one, which its change names.
+    document: Option<String>,
+    /// The document as last read, `None` for a new one and once a read found that it no longer
+    /// exists.
     read: Option<FirestoreDocument>,
     step: Step,
 }
@@ -160,6 +161,14 @@ pub struct ValueChange {
     pub after: Option<Value>,
 }
 
+impl ValueChange {
+    /// Whether the change writes the value it replaces. A NaN double is never the same as
+    /// another, so a change to one always writes.
+    pub fn changes_nothing(&self) -> bool {
+        self.before == self.after
+    }
+}
+
 impl Edit {
     /// An edit of `document` in `draft`.
     pub fn editing(document: &FirestoreDocument, draft: Draft) -> Self {
@@ -176,11 +185,10 @@ impl Edit {
         Self::new(document, Step::Confirming(confirmation))
     }
 
-    /// The creation of a new document in `collection`, the full resource name of a collection,
-    /// from `draft`, whose text names the document.
-    pub fn creating(collection: String, draft: ExternalDraft) -> Self {
+    /// The creation of a new document from `draft`, whose text names it.
+    pub fn creating(draft: ExternalDraft) -> Self {
         Self {
-            document: collection,
+            document: None,
             read: None,
             step: Step::Editing(Draft::External(draft)),
         }
@@ -188,22 +196,21 @@ impl Edit {
 
     fn new(document: &FirestoreDocument, step: Step) -> Self {
         Self {
-            document: document.name.clone(),
+            document: Some(document.name.clone()),
             read: Some(document.clone()),
             step,
         }
     }
 
     /// The full resource name of the document. A new document has the name its text gives once
-    /// that reads as a change, and until then this is the name of its collection.
-    pub fn document(&self) -> &str {
+    /// that reads as a change, and none before.
+    pub fn document(&self) -> Option<&str> {
         match self.confirmation().map(Confirmation::change) {
-            Some(Change::NewDocument { name, .. }) => name,
-            _ => &self.document,
+            Some(Change::NewDocument { name, .. }) => Some(name),
+            _ => self.document.as_deref(),
         }
     }
 
-    /// Whether the change creates a new document.
     pub fn creates(&self) -> bool {
         matches!(
             self.confirmation().map(Confirmation::change),
@@ -283,7 +290,6 @@ impl Edit {
         }
     }
 
-    /// Whether the change is the delete of the whole document.
     pub fn deletes_document(&self) -> bool {
         matches!(
             self.confirmation().map(Confirmation::change),
@@ -301,22 +307,6 @@ impl Edit {
         answered && !self.is_gone() && !self.exists_already()
     }
 
-    /// The field the change gives a value, while the document as last read does not have it.
-    pub fn added_field(&self) -> Option<&MaskPath> {
-        let Change::Field {
-            path,
-            value: Some(_),
-        } = &self.confirmation()?.change
-        else {
-            return None;
-        };
-        let read = self.read.as_ref()?;
-        NodePath::from(path)
-            .value_in(read)
-            .is_none()
-            .then_some(path)
-    }
-
     /// Whether the document no longer exists, so that the change has nothing to be written to.
     pub fn is_gone(&self) -> bool {
         self.read.is_none()
@@ -326,8 +316,9 @@ impl Edit {
     }
 
     /// This edit with the change its editor gives, waiting for its confirmation. A text that does
-    /// not read as a value of the type of its field stays in the editor, with its error.
-    pub fn submitted(self) -> Self {
+    /// not read as a value of the type of its field stays in the editor, with its error. `None`
+    /// for a change to the value the document as last read holds, which leaves nothing to write.
+    pub fn submitted(self) -> Option<Self> {
         let step = match self.step {
             Step::Editing(mut draft) => match draft.submit() {
                 Some(change) => Step::Confirming(Confirmation {
@@ -339,7 +330,11 @@ impl Edit {
             },
             confirming @ Step::Confirming(_) => confirming,
         };
-        Self { step, ..self }
+        let edit = Self { step, ..self };
+        let changes_nothing = edit
+            .value_change()
+            .is_some_and(|values| values.changes_nothing());
+        (!changes_nothing).then_some(edit)
     }
 
     /// This edit back in the editor its change came from, with the text it was left with. A
@@ -382,7 +377,7 @@ impl Edit {
     /// change instead, since its write would have no precondition.
     pub fn write(&mut self, request: RequestId) -> Option<DocumentWrite> {
         let precondition = self.precondition()?;
-        let document = self.document().to_string();
+        let document = self.document()?.to_string();
         let Step::Confirming(confirmation) = &mut self.step else {
             return None;
         };
@@ -398,10 +393,11 @@ impl Edit {
     /// Starts the delete of the document and of every document under it, with `request` to name
     /// it, while the change is the delete of the document and [`Edit::can_write`].
     pub fn delete_recursively(&mut self, request: RequestId) -> Option<RecursiveDelete> {
-        if !self.deletes_document() {
+        if !self.deletes_document() || !self.can_write() {
             return None;
         }
-        let precondition = self.precondition()?;
+        let update_time = self.update_time()?;
+        let document = self.document.clone()?;
         self.set_stage(Stage::DeletingRecursively(RecursiveProgress {
             request,
             deleted: 0,
@@ -409,28 +405,39 @@ impl Edit {
         }));
         Some(RecursiveDelete {
             request,
-            document: self.document.clone(),
-            precondition,
+            document,
+            update_time,
         })
     }
 
-    /// The precondition of the write of the change over the document as last read, while
-    /// [`Edit::can_write`]. A document read without its update time fails the change instead.
-    fn precondition(&mut self) -> Option<Precondition> {
+    /// The precondition of the write of the change, while [`Edit::can_write`]: the update time of
+    /// the document as last read, or that no document has the name of one that does not exist.
+    fn precondition(&mut self) -> Option<FirestoreWritePrecondition> {
         if !self.can_write() {
             return None;
         }
-        let Some(read) = &self.read else {
-            return Some(Precondition::Missing);
-        };
-        match read.update_time {
-            Some(update_time) => Some(Precondition::UpdateTime(update_time)),
-            None => {
-                let document = self.document().to_string();
-                self.fail(FsqError::NoUpdateTime(NoUpdateTime { document }));
+        if self.read.is_none() {
+            return Some(FirestoreWritePrecondition::Exists(false));
+        }
+        match from_timestamp(self.update_time()?) {
+            Ok(update_time) => Some(FirestoreWritePrecondition::UpdateTime(update_time)),
+            Err(error) => {
+                self.fail(error.into());
                 None
             }
         }
+    }
+
+    /// The update time of the document as last read. A document read without one fails the
+    /// change instead, since its write could not check that the document is unchanged.
+    fn update_time(&mut self) -> Option<Timestamp> {
+        let read = self.read.as_ref()?;
+        let Some(update_time) = read.update_time else {
+            let document = read.name.clone();
+            self.fail(FsqError::NoUpdateTime(NoUpdateTime { document }));
+            return None;
+        };
+        Some(update_time)
     }
 
     /// Counts `deleted` documents deleted so far by the recursive delete under way.
@@ -454,7 +461,7 @@ impl Edit {
     }
 
     /// Waits for the document to be read again, with `request` to name the read.
-    pub fn reread(&mut self, request: RequestId) {
+    pub fn wait_for_read(&mut self, request: RequestId) {
         self.set_stage(Stage::Reading(request));
     }
 
@@ -515,7 +522,7 @@ pub struct DocumentWrite {
     /// The full resource name of the document.
     pub document: String,
     pub operation: WriteOperation,
-    pub precondition: Precondition,
+    pub precondition: FirestoreWritePrecondition,
 }
 
 #[derive(Debug, PartialEq)]
@@ -528,15 +535,6 @@ pub enum WriteOperation {
         mask: Option<MaskPath>,
     },
     Delete,
-}
-
-/// What must hold of the stored document for a write to go ahead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Precondition {
-    /// The document still has the update time it was read with.
-    UpdateTime(Timestamp),
-    /// The document does not exist.
-    Missing,
 }
 
 /// What Firestore answered to a write.
@@ -552,12 +550,12 @@ pub enum WriteOutcome {
 }
 
 /// The delete of the document `document`, a full resource name, after every document under it,
-/// at any depth. Only the delete of the document itself carries `precondition`.
+/// at any depth, while the document still has `update_time`, the update time it was read with.
 #[derive(Debug, PartialEq)]
 pub struct RecursiveDelete {
     pub request: RequestId,
     pub document: String,
-    pub precondition: Precondition,
+    pub update_time: Timestamp,
 }
 
 /// How far a recursive delete has got.
@@ -592,8 +590,8 @@ pub struct PartialDelete {
 pub enum Halt {
     /// Ctrl-C stopped it between two requests.
     Stopped,
-    /// The document changed since it was read, which the delete found once every document under
-    /// it was deleted.
+    /// The document changed since it was read: before the first request, with nothing deleted,
+    /// or by the time its own delete went.
     Stale,
     Failed(FsqError),
 }

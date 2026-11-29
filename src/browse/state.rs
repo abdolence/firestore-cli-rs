@@ -3,7 +3,8 @@ use super::external::{EditorFile, EditorOutcome, ExternalDraft};
 use super::new_field::{NewField, NewFieldStep};
 use super::tree::{Expansion, FieldParent, Fold, Listing, MaskPath, NodePath, Row, Tree};
 use super::write::{
-    Change, DocumentWrite, Draft, Edit, RecursiveDelete, RecursiveOutcome, Step, WriteOutcome,
+    Change, DocumentWrite, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome,
+    Step, WriteOutcome,
 };
 use super::BrowseTarget;
 use crate::describe::CollectionPath;
@@ -251,10 +252,16 @@ impl Level {
         }
     }
 
-    /// Puts `document`, just created, under the selected document and selects it, marked new
-    /// until the documents are read again. The tree moves to it as the cursor would.
+    /// Puts `document`, written where no document of its name was, in the level, marked new until
+    /// the documents are read again: in place of a row of the same name the level still shows,
+    /// else under the selected document, which it then is. The tree moves to it as the cursor
+    /// would.
     fn insert(&mut self, document: FirestoreDocument) {
         self.created.insert(document.name.clone());
+        if self.shows(&document.name) {
+            self.patch(document);
+            return;
+        }
         let documents = self.documents.get_or_insert_with(Vec::new);
         if documents.is_empty() {
             documents.push(document);
@@ -268,16 +275,11 @@ impl Level {
         self.selected = position;
     }
 
-    /// Opens the maps on the way to the field at `path` of the document `name` and puts the tree
-    /// cursor on it, while that document is the selected one.
-    fn reveal(&mut self, name: &str, path: &NodePath) {
-        let selected = self
-            .documents
-            .as_deref()
-            .and_then(|documents| documents.get(self.selected));
-        if let Some(document) = selected.filter(|document| document.name == name) {
-            self.tree.reveal(document, path);
-        }
+    fn shows(&self, name: &str) -> bool {
+        self.documents
+            .iter()
+            .flatten()
+            .any(|shown| shown.name == name)
     }
 
     /// Takes the document `name` out of the level, as deleted. The selection stays on its row,
@@ -476,8 +478,8 @@ pub enum Message {
     ClosePopup,
     EditFilter,
     Edit(LineEdit),
-    /// Text pasted at once, which goes into the filter being edited as one line. With no filter
-    /// being edited it is dropped.
+    /// Text pasted at once, which goes into the line being typed as one line. With no line being
+    /// typed it is dropped.
     Paste(String),
     RunFilter,
     CancelFilter,
@@ -500,12 +502,14 @@ pub enum Message {
     /// How the external editor ended, or why it did not run.
     EditorClosed(FsqResult<EditorOutcome>),
     /// Shows the change the value editor gives, to be confirmed. A text that does not read as a
-    /// value of the type of its field stays in the editor, with its error.
+    /// value of the type of its field stays in the editor, with its error, and one that reads as
+    /// the value the field holds closes the editor.
     SubmitValue,
     /// Closes the value editor and changes nothing.
     CancelValue,
-    /// Asks to delete the field under the tree cursor, or in the documents pane the document. An
-    /// element of an array is not deleted alone, since arrays are written whole.
+    /// Asks to delete the field under the tree cursor, also from the popup that shows its value,
+    /// or in the documents pane the document. An element of an array is not deleted alone, since
+    /// arrays are written whole.
     Delete,
     /// Opens the prompt for the name of a field to add where [`Browser::new_field_parent`] says.
     AddField,
@@ -702,7 +706,7 @@ impl Browser {
             Message::EditValue => return self.edit_value(EditorChoice::Fitting),
             Message::EditExternally => return self.edit_value(EditorChoice::External),
             Message::EditorClosed(outcome) => self.editor_closed(outcome),
-            Message::SubmitValue => self.edit = self.edit.take().map(Edit::submitted),
+            Message::SubmitValue => self.edit = self.edit.take().and_then(Edit::submitted),
             Message::CancelValue => self.edit = None,
             Message::Delete => return self.delete(),
             Message::AddField => self.add_field(),
@@ -942,7 +946,8 @@ impl Browser {
 
     /// Takes how the external editor ended. A text that changes the value goes to its
     /// confirmation, and one that does not read stays with its error. A text that reads as the
-    /// value it opened with, and an editor that failed, end the edit with nothing written.
+    /// value the document holds, the template of a new document saved as it opened, and an
+    /// editor that failed end the edit with nothing written.
     fn editor_closed(&mut self, outcome: FsqResult<EditorOutcome>) {
         let Some(draft) = self.edit.as_mut().and_then(Edit::external_draft_mut) else {
             return;
@@ -950,10 +955,10 @@ impl Browser {
         match outcome {
             Ok(EditorOutcome::Saved(text)) => {
                 draft.keep(text);
-                self.edit = if draft.changes_nothing() {
+                self.edit = if draft.is_untouched_template() {
                     None
                 } else {
-                    self.edit.take().map(Edit::submitted)
+                    self.edit.take().and_then(Edit::submitted)
                 };
             }
             Ok(EditorOutcome::Failed) => self.edit = None,
@@ -975,6 +980,7 @@ impl Browser {
         );
         let name = document.name.clone();
         self.edit = Some(Edit::confirming(document, change));
+        self.popup = None;
         if !deletes_document || listed {
             return None;
         }
@@ -992,9 +998,8 @@ impl Browser {
         if self.focus != Pane::Documents {
             return None;
         }
-        let collection = format!("{}/{}", self.documents_path, self.current.path);
-        let draft = ExternalDraft::new_document(collection.clone(), copied, &self.value_view());
-        self.edit = Some(Edit::creating(collection, draft));
+        let draft = ExternalDraft::new_document(&self.current.path, copied, &self.value_view());
+        self.edit = Some(Edit::creating(draft));
         self.external_editor()
     }
 
@@ -1059,9 +1064,10 @@ impl Browser {
     }
 
     /// Takes how the recursive delete `request` ended, unless the edit stopped waiting for it. A
-    /// document that went leaves the level as a deleted one does. One that stays keeps the
-    /// confirmation open on how far the delete got, the documents are read again, and the
-    /// subcollections are listed again when next asked for, since the delete changed them.
+    /// document that went leaves the level as a deleted one does. One found changed before
+    /// anything was deleted is read again, as after a stale write. One that stays otherwise keeps
+    /// the confirmation open on how far the delete got, and its subcollections are listed again
+    /// when next asked for, since the delete changed them.
     fn recursively_deleted(
         &mut self,
         request: RequestId,
@@ -1077,16 +1083,28 @@ impl Browser {
         let partial = match outcome {
             Ok(RecursiveOutcome::Deleted) => {
                 let edit = self.edit.take()?;
-                self.current.remove(edit.document());
+                self.current.remove(edit.document()?);
                 return None;
             }
+            Ok(RecursiveOutcome::Partial(PartialDelete {
+                deleted: 0,
+                halt: Halt::Stale,
+            })) => return self.read_edited_again(),
             Ok(RecursiveOutcome::Partial(partial)) => Ok(partial),
             Err(error) => Err(error),
         };
         self.edit.as_mut()?.end_partly(partial);
         self.current.tree.forget_listing();
-        let filter = self.current.filter.clone();
-        Some(self.read(filter))
+        None
+    }
+
+    /// Reads the document of the edit again, after a write found it other than it was read.
+    fn read_edited_again(&mut self) -> Option<Effect> {
+        let request = self.next_request();
+        let edit = self.edit.as_mut()?;
+        let document = edit.document()?.to_string();
+        edit.wait_for_read(request);
+        Some(Effect::ReadDocument { request, document })
     }
 
     /// Whether the delete of a document being confirmed waits for the listing of its
@@ -1097,9 +1115,9 @@ impl Browser {
 
     /// Takes the answer to the write `request`, unless the edit stopped waiting for it. A
     /// document written or deleted ends the edit, and the level shows it as Firestore returned
-    /// it, without reading the documents again, with the cursor on a field the write added, and
-    /// a new document under the cursor. A stale write reads the document again, and so does one
-    /// that needed the document missing and found it, unless it creates a new document: that
+    /// it, without reading the documents again: in place, or as a new document under the cursor
+    /// when it was written where none was. A stale write reads the document again, and so does
+    /// one that needed the document missing and found it, unless it creates a new document: that
     /// one waits for `e` to give it another name.
     fn written(&mut self, request: RequestId, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
         if !self
@@ -1110,35 +1128,18 @@ impl Browser {
             return None;
         }
         match outcome {
-            Ok(WriteOutcome::Written(document)) => {
-                let edit = self.edit.take()?;
-                if edit.creates() {
-                    self.current.insert(document);
-                    return None;
-                }
-                let added = edit.added_field().map(NodePath::from);
-                let name = document.name.clone();
-                self.current.patch(document);
-                if let Some(path) = added {
-                    self.current.reveal(&name, &path);
-                }
-            }
+            Ok(WriteOutcome::Written(document)) => match self.edit.take()?.read() {
+                Some(_) => self.current.patch(document),
+                None => self.current.insert(document),
+            },
             Ok(WriteOutcome::Deleted) => {
                 let edit = self.edit.take()?;
-                self.current.remove(edit.document());
+                self.current.remove(edit.document()?);
             }
             Ok(WriteOutcome::Exists) if self.edit.as_ref().is_some_and(Edit::creates) => {
                 self.edit.as_mut()?.refuse_existing();
             }
-            Ok(WriteOutcome::Stale | WriteOutcome::Exists) => {
-                let request = self.next_request();
-                let edit = self.edit.as_mut()?;
-                edit.reread(request);
-                return Some(Effect::ReadDocument {
-                    request,
-                    document: edit.document().to_string(),
-                });
-            }
+            Ok(WriteOutcome::Stale | WriteOutcome::Exists) => return self.read_edited_again(),
             Err(error) => {
                 if let Some(edit) = &mut self.edit {
                     edit.fail(error);
@@ -1149,16 +1150,21 @@ impl Browser {
     }
 
     /// Takes the document as read again, unless the edit stopped waiting for it: the level shows
-    /// it, or leaves it out when it no longer exists, and the edit shows its change over it.
+    /// it, as a new document when the level no longer did, or leaves it out when it no longer
+    /// exists, and the edit shows its change over it.
     fn document_read(&mut self, request: RequestId, outcome: FsqResult<Option<FirestoreDocument>>) {
         let Some(edit) = self.edit.as_mut().filter(|edit| edit.waits_for(request)) else {
             return;
         };
         match outcome {
             Ok(read) => {
-                match &read {
-                    Some(document) => self.current.patch(document.clone()),
-                    None => self.current.remove(edit.document()),
+                match (&read, edit.document()) {
+                    (Some(document), _) if self.current.shows(&document.name) => {
+                        self.current.patch(document.clone())
+                    }
+                    (Some(document), _) => self.current.insert(document.clone()),
+                    (None, Some(name)) => self.current.remove(name),
+                    (None, None) => {}
                 }
                 edit.read_again(read);
             }
@@ -1358,10 +1364,13 @@ impl Browser {
         }
     }
 
-    /// The change `d` asks to confirm: the delete of the field under the tree cursor, or in the
-    /// documents pane of the selected document. `None` on an element of an array, which is not
-    /// deleted alone.
+    /// The change `d` asks to confirm: the delete of the field under the tree cursor, also from
+    /// the popup that shows its value, or in the documents pane of the selected document. `None`
+    /// on an element of an array, which is not deleted alone.
     pub fn deletion_at_cursor(&self) -> Option<Change> {
+        if let Some(Popup::Error(_) | Popup::Help) = &self.popup {
+            return None;
+        }
         match self.focus {
             Pane::Documents => self
                 .current
@@ -1378,15 +1387,16 @@ impl Browser {
     }
 
     /// The fields `a` adds a field among: those of the map the value popup shows, of the open map
-    /// under the tree cursor, else those the row under the cursor is one of, which for the group
-    /// of subcollections are the document's own. `None` on an open array and inside one, since an
-    /// array is written whole, and on a subcollection.
+    /// under the tree cursor, else those the row under the cursor, or in the popup of its value,
+    /// is one of, which for the group of subcollections are the document's own. `None` on an
+    /// open array and inside one, since an array is written whole, and on a subcollection.
     pub fn new_field_parent(&self) -> Option<FieldParent> {
-        if let Some(popup) = &self.popup {
-            return match popup {
-                Popup::Value { path, value } if is_map(value) => path.mask().map(FieldParent::Map),
-                Popup::Value { .. } | Popup::Error(_) | Popup::Help => None,
-            };
+        match &self.popup {
+            Some(Popup::Value { path, value }) if is_map(value) => {
+                return path.mask().map(FieldParent::Map)
+            }
+            Some(Popup::Error(_) | Popup::Help) => return None,
+            Some(Popup::Value { .. }) | None => {}
         }
         match self.tree_cursor()?.1 {
             Row::Field {
@@ -1471,20 +1481,20 @@ fn is_map(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::fixtures::{browser_of, field_path, opened, stored, READ_AT, WRITTEN_AT};
-    use crate::browse::new_field::FieldType;
-    use crate::browse::tree::Row;
-    use crate::browse::write::{
-        Confirmation, Halt, Note, PartialDelete, Precondition, Stage, ValueChange, WriteOperation,
+    use crate::browse::fixtures::{
+        browser_of, field_path, opened, point_at, save, stored, unchanged_since, READ_AT,
+        WRITTEN_AT,
     };
+    use crate::browse::new_field::FieldType;
+    use crate::browse::write::{Confirmation, Note, Stage, ValueChange, WriteOperation};
     use crate::errors::{
         GeoPointProblem, InvalidEditedText, InvalidFieldName, InvalidValueText, ValueTextProblem,
     };
     use crate::render::fixtures::{document, draft, dune, string, value, DOCUMENTS_PATH};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue};
-    use firestore::gcloud_sdk::google::r#type::LatLng;
     use firestore::gcloud_sdk::prost_types::Timestamp;
+    use firestore::FirestoreWritePrecondition;
     use std::collections::HashMap;
 
     fn books(filter: &str) -> DocumentsQuery {
@@ -2001,20 +2011,6 @@ mod tests {
         browser
     }
 
-    fn point_at(browser: &mut Browser, path: &NodePath) {
-        let level = browser.level();
-        let document = level.selected_document().expect("a document");
-        let row = level
-            .tree()
-            .rows(document)
-            .iter()
-            .position(|row| matches!(row, Row::Field { path: at, .. } if at == path))
-            .unwrap_or_else(|| panic!("no row for {path:?}"));
-        browser.update(Message::Move(Movement::First));
-        browser.update(Message::Move(Movement::Down(row)));
-    }
-
-    /// Opens the value editor at the cursor, replaces its text with `text` and asks to confirm it.
     fn edit_value(browser: &mut Browser, text: &str) {
         browser.update(Message::EditValue);
         browser.update(Message::Edit(LineEdit::DeleteToStart));
@@ -2034,7 +2030,6 @@ mod tests {
         Some(editor.line().text())
     }
 
-    /// Why the text of the value editor did not read as a value when it was last submitted.
     fn rejection(browser: &Browser) -> Option<&ValueTextProblem> {
         match browser.edit()?.value_editor()?.error()? {
             FsqError::InvalidValueText(InvalidValueText { problem, .. }) => Some(problem),
@@ -2044,16 +2039,6 @@ mod tests {
 
     fn confirmed_change(browser: &Browser) -> Option<&Change> {
         browser.edit()?.confirmation().map(Confirmation::change)
-    }
-
-    /// A browser of `books` that has read one document, as stored at [`READ_AT`], whose field
-    /// `value` holds `value`, with the cursor on that field.
-    fn on_value(value: Value) -> Browser {
-        let held = document("held", vec![("value", value)]);
-        let mut browser = browser_of("books", "", vec![stored(held, READ_AT)]);
-        browser.update(Message::Expand);
-        point_at(&mut browser, &field_path(&["value"]));
-        browser
     }
 
     fn map(fields: Vec<(&str, Value)>) -> Value {
@@ -2073,7 +2058,7 @@ mod tests {
         let write = write_of(browser.update(Message::Confirm));
 
         assert_eq!(write.document, dune().name);
-        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(write.precondition, unchanged_since(READ_AT));
         assert_eq!(
             write.operation,
             WriteOperation::Update {
@@ -2158,11 +2143,9 @@ mod tests {
             Some(Stage::Asking(Some(Note::Changed)))
         ));
         assert_eq!(browser.level().selected_document(), Some(&retitled));
-        browser.update(Message::EditAgain);
-        assert_eq!(value_editor_text(&browser), Some("Dune Messiah"));
-        browser.update(Message::SubmitValue);
         let again = write_of(browser.update(Message::Confirm));
-        assert_eq!(again.precondition, Precondition::UpdateTime(WRITTEN_AT));
+        assert_eq!(again.precondition, unchanged_since(WRITTEN_AT));
+        assert_eq!(again.operation, stale.operation);
     }
 
     #[test]
@@ -2223,7 +2206,7 @@ mod tests {
                 mask: field_path(&["pages"]).mask(),
             }
         );
-        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(write.precondition, unchanged_since(READ_AT));
         assert_eq!(browser.level().selected_document(), Some(&written));
         assert_eq!(browser.level().tree().cursor(), row);
         assert_eq!(cursor_path(&browser), Some(field_path(&["published"])));
@@ -2245,62 +2228,12 @@ mod tests {
     }
 
     #[test]
-    fn every_scalar_reads_back_from_the_text_the_tree_shows_it_as() {
-        let scalars = [
-            string("Dune"),
-            value(ValueType::IntegerValue(-412)),
-            value(ValueType::DoubleValue(0.1)),
-            value(ValueType::DoubleValue(f64::NEG_INFINITY)),
-            value(ValueType::DoubleValue(f64::NAN)),
-            value(ValueType::BooleanValue(false)),
-            value(ValueType::TimestampValue(Timestamp {
-                seconds: 1_700_000_000,
-                nanos: 120_000_000,
-            })),
-            value(ValueType::ReferenceValue(format!(
-                "{DOCUMENTS_PATH}/authors/herbert"
-            ))),
-            value(ValueType::ReferenceValue(
-                "projects/latestbit/databases/other-db/documents/authors/herbert".to_string(),
-            )),
-            value(ValueType::GeoPointValue(LatLng {
-                latitude: 51.5,
-                longitude: -0.12,
-            })),
-        ];
-        for scalar in scalars {
-            let mut browser = on_value(scalar.clone());
-
-            browser.update(Message::EditValue);
-            browser.update(Message::SubmitValue);
-
-            let Some(Change::Field {
-                value: read_back, ..
-            }) = confirmed_change(&browser)
-            else {
-                panic!("no change of the field for {scalar:?}")
-            };
-            let read_back = read_back.as_ref();
-            let same = match (
-                &scalar.value_type,
-                read_back.and_then(|read| read.value_type.as_ref()),
-            ) {
-                (Some(ValueType::DoubleValue(stored)), Some(ValueType::DoubleValue(read))) => {
-                    stored == read || stored.is_nan() && read.is_nan()
-                }
-                (stored, read) => stored.as_ref() == read,
-            };
-            assert!(same, "{scalar:?} read back as {read_back:?}");
-        }
-    }
-
-    #[test]
     fn a_text_that_does_not_read_as_the_type_of_its_field_stays_in_the_editor_with_its_error() {
         let rejected = [
             ("pages", "412.5"),
             ("published", "14 November 2023"),
             ("author", "authors"),
-            ("location", "(91, -0.12)"),
+            ("location", "51.5"),
         ]
         .map(|(name, text)| {
             let mut browser = on_field(&[name]);
@@ -2319,7 +2252,7 @@ mod tests {
                     Some(ValueTextProblem::Integer(_)),
                     Some(ValueTextProblem::Timestamp(_)),
                     Some(ValueTextProblem::Reference(_)),
-                    Some(ValueTextProblem::GeoPoint(GeoPointProblem::Latitude(_))),
+                    Some(ValueTextProblem::GeoPoint(GeoPointProblem::NotAPair)),
                 ]
             ),
             "{problems:?}"
@@ -2330,7 +2263,7 @@ mod tests {
     fn a_timestamp_with_an_offset_is_written_as_the_same_instant_in_utc() {
         let mut browser = on_field(&["published"]);
 
-        edit_value(&mut browser, "2023-11-15T00:13:20+02:00");
+        edit_value(&mut browser, "2023-11-15T02:13:20+02:00");
 
         assert_eq!(
             confirmed_change(&browser),
@@ -2339,11 +2272,21 @@ mod tests {
                     .mask()
                     .expect("a top-level field"),
                 value: Some(value(ValueType::TimestampValue(Timestamp {
-                    seconds: 1_700_000_000,
+                    seconds: 1_700_007_200,
                     nanos: 0,
                 }))),
             })
         );
+    }
+
+    #[test]
+    fn a_text_that_reads_as_the_value_the_field_holds_closes_the_editor_and_writes_nothing() {
+        let mut browser = on_field(&["published"]);
+
+        edit_value(&mut browser, "2023-11-15T00:13:20+02:00");
+
+        assert!(browser.edit().is_none(), "{:?}", browser.edit());
+        assert_eq!(browser.mode(), Mode::Panes);
     }
 
     /// A browser of `dune` and `draft` that deletes `dune` with everything under it, once its
@@ -2378,14 +2321,14 @@ mod tests {
         });
 
         assert_eq!(ended, None);
-        assert_eq!(delete.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(delete.update_time, READ_AT);
         assert_eq!(browser.level().documents().map(<[_]>::len), Some(1));
         assert_eq!(selected_id(&browser), Some("draft"));
         assert_eq!(browser.mode(), Mode::Panes);
     }
 
     #[test]
-    fn a_recursive_delete_that_ctrl_c_stops_keeps_its_count_and_reads_the_documents_again() {
+    fn a_recursive_delete_that_ctrl_c_stops_keeps_its_count_and_the_documents_on_show() {
         let (mut browser, delete) = deleting_dune_recursively();
         browser.update(Message::RecursiveProgress {
             request: delete.request,
@@ -2404,7 +2347,7 @@ mod tests {
 
         assert_eq!(interrupted, Some(Effect::Cancel));
         assert!(stopping);
-        assert!(matches!(ended, Some(Effect::Query(_))), "{ended:?}");
+        assert_eq!(ended, None);
         assert!(matches!(
             browser
                 .edit()
@@ -2419,6 +2362,46 @@ mod tests {
         assert_eq!(browser.update(Message::Confirm), None);
         browser.update(Message::Discard);
         assert_eq!(browser.mode(), Mode::Panes);
+    }
+
+    #[test]
+    fn a_recursive_delete_of_a_document_changed_since_it_was_read_reads_it_again_and_offers_r() {
+        let (mut browser, delete) = deleting_dune_recursively();
+
+        let reread = browser.update(Message::RecursivelyDeleted {
+            request: delete.request,
+            outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
+                deleted: 0,
+                halt: Halt::Stale,
+            })),
+        });
+        let Some(Effect::ReadDocument { request, document }) = reread else {
+            panic!("no read: {reread:?}")
+        };
+        browser.update(Message::DocumentRead {
+            request,
+            outcome: Ok(Some(stored(dune(), WRITTEN_AT))),
+        });
+        let noted = matches!(
+            browser
+                .edit()
+                .and_then(Edit::confirmation)
+                .map(Confirmation::stage),
+            Some(Stage::Asking(Some(Note::Changed)))
+        );
+        let offered = browser.offers_recursive_delete();
+        let again = browser.update(Message::ConfirmRecursive);
+
+        assert_eq!(document, dune().name);
+        assert!(noted);
+        assert!(offered);
+        assert!(
+            matches!(
+                &again,
+                Some(Effect::DeleteRecursively(delete)) if delete.update_time == WRITTEN_AT
+            ),
+            "{again:?}"
+        );
     }
 
     #[test]
@@ -2446,7 +2429,7 @@ mod tests {
 
         assert_eq!(document, dune().name);
         assert_eq!(write.operation, WriteOperation::Delete);
-        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(write.precondition, unchanged_since(READ_AT));
         assert_eq!(browser.level().documents().map(<[_]>::len), Some(1));
         assert_eq!(selected_id(&browser), Some("draft"));
         assert_eq!(browser.focus(), Pane::Documents);
@@ -2460,13 +2443,6 @@ mod tests {
         }
     }
 
-    /// Closes the external editor as if it saved `text`.
-    fn save(browser: &mut Browser, text: &str) -> Option<Effect> {
-        let saved = EditorOutcome::Saved(text.to_string());
-        browser.update(Message::EditorClosed(Ok(saved)))
-    }
-
-    /// Why the text the external editor saved last was not written.
     fn rejected_text(browser: &Browser) -> Option<&FsqError> {
         browser.edit()?.external_draft()?.error()
     }
@@ -2573,7 +2549,7 @@ mod tests {
             write.operation,
             WriteOperation::Update { fields, mask: None }
         );
-        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(write.precondition, unchanged_since(READ_AT));
     }
 
     #[test]
@@ -2593,6 +2569,115 @@ mod tests {
             assert!(browser.edit().is_none());
             assert_eq!(browser.mode(), Mode::Panes);
         }
+    }
+
+    #[test]
+    fn after_a_stale_write_a_text_saved_as_it_first_opened_shows_over_the_document_read_again() {
+        let mut browser = on_field(&["address"]);
+        let opened = editor_file(browser.update(Message::EditValue));
+        save(&mut browser, &opened.text.replace("London", "Paris"));
+        let stale = write_of(browser.update(Message::Confirm));
+        let reread = browser.update(Message::Written {
+            request: stale.request,
+            outcome: Ok(WriteOutcome::Stale),
+        });
+        let Some(Effect::ReadDocument { request, .. }) = reread else {
+            panic!("no read: {reread:?}")
+        };
+        let mut moved = stored(dune(), WRITTEN_AT);
+        let address = map(vec![("city", string("London")), ("zip", string("E1 6AN"))]);
+        moved.fields.insert("address".to_string(), address.clone());
+        browser.update(Message::DocumentRead {
+            request,
+            outcome: Ok(Some(moved)),
+        });
+
+        browser.update(Message::EditAgain);
+        save(&mut browser, &opened.text);
+
+        assert_eq!(
+            browser.edit().and_then(Edit::value_change),
+            Some(ValueChange {
+                before: Some(address),
+                after: Some(map(vec![
+                    ("city", string("London")),
+                    ("zip", string("N1 9GU"))
+                ])),
+            })
+        );
+    }
+
+    /// A browser of `dune` and `draft` that has written a whole-document edit of `dune` and
+    /// found `dune` gone when it read it again, and the write that would recreate it.
+    fn editing_dune_deleted_meanwhile() -> (Browser, DocumentWrite) {
+        let mut browser = browser_of(
+            "books",
+            "",
+            vec![stored(dune(), READ_AT), stored(draft(), READ_AT)],
+        );
+        let file = editor_file(browser.update(Message::EditValue));
+        save(
+            &mut browser,
+            &file.text.replace("\"Dune\"", "\"Dune Messiah\""),
+        );
+        let stale = write_of(browser.update(Message::Confirm));
+        let reread = browser.update(Message::Written {
+            request: stale.request,
+            outcome: Ok(WriteOutcome::Stale),
+        });
+        let Some(Effect::ReadDocument { request, .. }) = reread else {
+            panic!("no read: {reread:?}")
+        };
+        browser.update(Message::DocumentRead {
+            request,
+            outcome: Ok(None),
+        });
+        assert_eq!(selected_id(&browser), Some("draft"));
+        let recreate = write_of(browser.update(Message::Confirm));
+        (browser, recreate)
+    }
+
+    #[test]
+    fn a_whole_document_edit_of_a_document_deleted_meanwhile_creates_it_again_and_shows_it() {
+        let (mut browser, recreate) = editing_dune_deleted_meanwhile();
+        let mut recreated = stored(dune(), WRITTEN_AT);
+        recreated
+            .fields
+            .insert("title".to_string(), string("Dune Messiah"));
+
+        browser.update(Message::Written {
+            request: recreate.request,
+            outcome: Ok(WriteOutcome::Written(recreated.clone())),
+        });
+
+        assert_eq!(
+            recreate.precondition,
+            FirestoreWritePrecondition::Exists(false)
+        );
+        assert_eq!(browser.level().selected_document(), Some(&recreated));
+        assert!(browser.level().is_new(&recreated));
+    }
+
+    #[test]
+    fn a_whole_document_edit_of_a_document_created_again_meanwhile_reads_it_and_writes_over_it() {
+        let (mut browser, recreate) = editing_dune_deleted_meanwhile();
+        let reread = browser.update(Message::Written {
+            request: recreate.request,
+            outcome: Ok(WriteOutcome::Exists),
+        });
+        let Some(Effect::ReadDocument { request, .. }) = reread else {
+            panic!("no read: {reread:?}")
+        };
+        let created_again = stored(dune(), WRITTEN_AT);
+
+        browser.update(Message::DocumentRead {
+            request,
+            outcome: Ok(Some(created_again.clone())),
+        });
+        let over = write_of(browser.update(Message::Confirm));
+
+        assert_eq!(over.precondition, unchanged_since(WRITTEN_AT));
+        assert_eq!(browser.level().selected_document(), Some(&created_again));
     }
 
     #[test]
@@ -2650,7 +2735,6 @@ mod tests {
         value(ValueType::NullValue(0))
     }
 
-    /// Asks to add a field at the cursor, names it `name` and picks `field_type` from the list.
     fn add_field(browser: &mut Browser, name: &str, field_type: FieldType) -> Option<Effect> {
         browser.update(Message::AddField);
         browser.update(Message::Paste(name.to_string()));
@@ -2663,7 +2747,6 @@ mod tests {
         browser.update(Message::PickFieldType)
     }
 
-    /// Why the name of the field being added was refused when it was last submitted.
     fn refused_name(browser: &Browser) -> Option<&InvalidFieldName> {
         match browser.new_field()?.error()? {
             FsqError::InvalidFieldName(problem) => Some(problem),
@@ -2695,6 +2778,11 @@ mod tests {
         browser.update(Message::Move(Movement::Last));
         add_field(&mut browser, "country", FieldType::Null);
         added.push(confirmed_change(&browser).cloned());
+        browser.update(Message::Discard);
+        point_at(&mut browser, &field_path(&["title"]));
+        browser.update(Message::Open);
+        add_field(&mut browser, "country", FieldType::Null);
+        added.push(confirmed_change(&browser).cloned());
 
         let null_at = |names: &[&str]| {
             Some(Change::Field {
@@ -2710,8 +2798,31 @@ mod tests {
                 null_at(&["address", "country"]),
                 null_at(&["address", "country"]),
                 null_at(&["country"]),
+                null_at(&["country"]),
             ]
         );
+    }
+
+    #[test]
+    fn a_new_bytes_field_saved_empty_or_as_eight_digits_reaches_its_confirmation() {
+        let mut browser = on_field(&["title"]);
+
+        let file = editor_file(add_field(&mut browser, "scan", FieldType::Bytes));
+        save(&mut browser, "");
+        let empty = confirmed_change(&browser).cloned();
+        editor_file(browser.update(Message::EditAgain));
+        save(&mut browser, "deadbeef\n");
+        let packed = confirmed_change(&browser).cloned();
+
+        let bytes_at = |bytes: Vec<u8>| {
+            Some(Change::Field {
+                path: mask(&["scan"]),
+                value: Some(value(ValueType::BytesValue(bytes))),
+            })
+        };
+        assert_eq!(file.text, "");
+        assert_eq!(empty, bytes_at(Vec::new()));
+        assert_eq!(packed, bytes_at(vec![0xde, 0xad, 0xbe, 0xef]));
     }
 
     #[test]
@@ -2764,7 +2875,7 @@ mod tests {
                 mask: Some(mask(&["copies"])),
             }
         );
-        assert_eq!(write.precondition, Precondition::UpdateTime(READ_AT));
+        assert_eq!(write.precondition, unchanged_since(READ_AT));
     }
 
     #[test]
@@ -2810,32 +2921,6 @@ mod tests {
         assert!(browser.new_field().is_none());
     }
 
-    #[test]
-    fn a_new_field_once_written_has_the_cursor_and_the_maps_on_the_way_to_it_open() {
-        let shelved = document(
-            "shelved",
-            vec![("shelf", map(Vec::new())), ("title", string("Dune"))],
-        );
-        let mut browser = browser_of("books", "", vec![stored(shelved.clone(), READ_AT)]);
-        browser.update(Message::Expand);
-        point_at(&mut browser, &field_path(&["shelf"]));
-        browser.update(Message::Open);
-        add_field(&mut browser, "top", FieldType::Null);
-        let write = write_of(browser.update(Message::Confirm));
-        let mut written = stored(shelved, WRITTEN_AT);
-        written
-            .fields
-            .insert("shelf".to_string(), map(vec![("top", null())]));
-
-        browser.update(Message::Written {
-            request: write.request,
-            outcome: Ok(WriteOutcome::Written(written)),
-        });
-
-        assert_eq!(cursor_path(&browser), Some(field_path(&["shelf", "top"])));
-    }
-
-    /// Opens the external editor on a new document with `n` and saves `text` in it.
     fn create(browser: &mut Browser, text: &str) {
         editor_file(browser.update(Message::NewDocument));
         save(browser, text);
@@ -2874,7 +2959,10 @@ mod tests {
         let write = write_of(browser.update(Message::Confirm));
 
         assert_eq!(write.document, format!("{DOCUMENTS_PATH}/books/dune-2"));
-        assert_eq!(write.precondition, Precondition::Missing);
+        assert_eq!(
+            write.precondition,
+            FirestoreWritePrecondition::Exists(false)
+        );
         assert_eq!(
             write.operation,
             WriteOperation::Update {
@@ -2995,5 +3083,34 @@ mod tests {
 
         assert_eq!(ids, ["draft", "dune-2", "dune"]);
         assert_eq!(browser.level().selected_document(), Some(&created));
+    }
+
+    #[test]
+    fn a_new_document_named_as_a_row_on_show_takes_the_place_of_that_row() {
+        let mut browser = browser_of(
+            "books",
+            "",
+            vec![stored(draft(), READ_AT), stored(dune(), READ_AT)],
+        );
+        create(
+            &mut browser,
+            r#"{"__name__": "books/dune", "title": "Dune Messiah"}"#,
+        );
+        let write = write_of(browser.update(Message::Confirm));
+        let created = stored(
+            document("dune", vec![("title", string("Dune Messiah"))]),
+            WRITTEN_AT,
+        );
+
+        browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Written(created.clone())),
+        });
+
+        assert_eq!(
+            browser.level().documents(),
+            Some(&[stored(draft(), READ_AT), created.clone()][..])
+        );
+        assert!(browser.level().is_new(&created));
     }
 }

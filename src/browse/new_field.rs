@@ -8,10 +8,11 @@ use super::tree::{FieldParent, MaskPath, NodePath};
 use super::write::{Change, Draft, Edit};
 use crate::errors::{FsqError, InvalidFieldName};
 use crate::field_path::FieldPath;
-use crate::render::View;
+use crate::render::{type_name, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
-use firestore::gcloud_sdk::prost_types::NullValue;
+use firestore::gcloud_sdk::google::r#type::LatLng;
+use firestore::gcloud_sdk::prost_types::{NullValue, Timestamp};
 use firestore::FirestoreDocument;
 use std::fmt::{Display, Formatter};
 
@@ -80,12 +81,11 @@ impl NewField {
         };
         let name = line.text();
         let path = self.parent.field(name);
-        let node_path = NodePath::from(&path);
         let refused = if name.is_empty() {
             InvalidFieldName::Empty
-        } else if node_path.value_in(&self.document).is_some() {
+        } else if NodePath::from(&path).value_in(&self.document).is_some() {
             InvalidFieldName::Taken {
-                field: FieldPath::from(&node_path).to_string(),
+                field: FieldPath::from(&path).to_string(),
             }
         } else {
             self.step = NewFieldStep::Typing {
@@ -97,7 +97,6 @@ impl NewField {
         *error = Some(FsqError::InvalidFieldName(refused));
     }
 
-    /// Moves the cursor of the list of types.
     pub fn move_type(&mut self, movement: Movement) {
         if let NewFieldStep::Typing { selected, .. } = &mut self.step {
             let position = FieldType::ALL
@@ -126,37 +125,20 @@ impl NewField {
             },
             FieldType::GeoPoint => ScalarKind::GeoPoint,
             FieldType::Bytes => {
-                let bytes = Value {
-                    value_type: Some(ValueType::BytesValue(Vec::new())),
-                };
-                let draft = ExternalDraft::field(path.clone(), &bytes, EditorChoice::Fitting, view);
+                let empty = selected.empty_value();
+                let draft = ExternalDraft::field(path.clone(), &empty, EditorChoice::Fitting, view);
                 return Some(Edit::editing(&self.document, Draft::External(draft)));
             }
-            FieldType::Null => {
-                return Some(
-                    self.confirming(path, ValueType::NullValue(NullValue::NullValue.into())),
-                )
-            }
-            FieldType::Map => {
-                return Some(self.confirming(path, ValueType::MapValue(MapValue::default())))
-            }
-            FieldType::Array => {
-                return Some(self.confirming(path, ValueType::ArrayValue(ArrayValue::default())))
+            FieldType::Null | FieldType::Map | FieldType::Array => {
+                let change = Change::Field {
+                    path: path.clone(),
+                    value: Some(selected.empty_value()),
+                };
+                return Some(Edit::confirming(&self.document, change));
             }
         };
         let editor = ValueEditor::empty(path.clone(), kind);
         Some(Edit::editing(&self.document, Draft::Value(editor)))
-    }
-
-    /// The field at `path` set to a value of `value_type`, waiting for its confirmation.
-    fn confirming(&self, path: &MaskPath, value_type: ValueType) -> Edit {
-        let change = Change::Field {
-            path: path.clone(),
-            value: Some(Value {
-                value_type: Some(value_type),
-            }),
-        };
-        Edit::confirming(&self.document, change)
     }
 }
 
@@ -190,23 +172,32 @@ impl FieldType {
         Self::GeoPoint,
         Self::Bytes,
     ];
+
+    /// A value of this type that holds nothing: empty, zero, false or the epoch. A new null, map,
+    /// array or bytes field starts from it.
+    fn empty_value(self) -> Value {
+        let value_type = match self {
+            Self::String => ValueType::StringValue(String::new()),
+            Self::Integer => ValueType::IntegerValue(0),
+            Self::Double => ValueType::DoubleValue(0.0),
+            Self::Boolean => ValueType::BooleanValue(false),
+            Self::Timestamp => ValueType::TimestampValue(Timestamp::default()),
+            Self::Null => ValueType::NullValue(NullValue::NullValue.into()),
+            Self::Map => ValueType::MapValue(MapValue::default()),
+            Self::Array => ValueType::ArrayValue(ArrayValue::default()),
+            Self::Reference => ValueType::ReferenceValue(String::new()),
+            Self::GeoPoint => ValueType::GeoPointValue(LatLng::default()),
+            Self::Bytes => ValueType::BytesValue(Vec::new()),
+        };
+        Value {
+            value_type: Some(value_type),
+        }
+    }
 }
 
 impl Display for FieldType {
     /// The type as the type column of the tree names it.
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::String => "string",
-            Self::Integer => "integer",
-            Self::Double => "double",
-            Self::Boolean => "boolean",
-            Self::Timestamp => "timestamp",
-            Self::Null => "null",
-            Self::Map => "map",
-            Self::Array => "array",
-            Self::Reference => "reference",
-            Self::GeoPoint => "geopoint",
-            Self::Bytes => "bytes",
-        })
+        f.write_str(type_name(&self.empty_value()))
     }
 }

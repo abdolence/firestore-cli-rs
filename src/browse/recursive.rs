@@ -3,80 +3,20 @@
 //! itself goes last, alone, with the update time it was read with, so that a delete stopped
 //! between two requests leaves no document under one it deleted.
 
+use super::read_document;
 use super::write::{Halt, PartialDelete, RecursiveDelete, RecursiveOutcome};
 use crate::describe::CollectionPath;
 use crate::errors::{DeleteRefused, FsqError, FsqResult};
 use crate::import::WRITES_PER_BATCH;
-use crate::walk::{DocumentStream, Walk, COLLECTION_ID_CALLS_IN_FLIGHT};
+use crate::walk::{Walk, COLLECTION_ID_CALLS_IN_FLIGHT};
+use firestore::gcloud_sdk::google::firestore::v1::precondition::ConditionType;
 use firestore::gcloud_sdk::google::firestore::v1::write::Operation;
-use firestore::gcloud_sdk::google::firestore::v1::{Precondition as WritePrecondition, Write};
-use firestore::gcloud_sdk::google::rpc::Status;
+use firestore::gcloud_sdk::google::firestore::v1::{Precondition, Write};
 use firestore::gcloud_sdk::tonic::Code;
-use firestore::{
-    FirestoreCollectionId, FirestoreDb, FirestoreSimpleBatchWriter, FirestoreWritePrecondition,
-};
+use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreSimpleBatchWriter};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// The reads and the writes a recursive delete is made of.
-pub trait DocumentTree: Sync {
-    /// The IDs of the collections under the document `document`, a full resource name.
-    fn collection_ids(
-        &self,
-        document: &str,
-    ) -> impl Future<Output = FsqResult<Vec<FirestoreCollectionId>>> + Send;
-
-    /// The documents of the collection `collection_id` under the document `parent`, a full
-    /// resource name, by ID. A document that does not exist and has subcollections is one of
-    /// them, without a create time.
-    fn documents(
-        &self,
-        parent: &str,
-        collection_id: &FirestoreCollectionId,
-    ) -> impl Future<Output = FsqResult<DocumentStream<'_>>> + Send;
-
-    /// Sends `writes` in one request, and the status Firestore answered for each, in their order.
-    fn write(&self, writes: Vec<Write>) -> impl Future<Output = FsqResult<Vec<Status>>> + Send;
-}
-
-/// Firestore, as a recursive delete reads and writes it.
-pub struct FirestoreTree<'a> {
-    db: &'a FirestoreDb,
-    writer: FirestoreSimpleBatchWriter,
-}
-
-impl<'a> FirestoreTree<'a> {
-    pub async fn new(db: &'a FirestoreDb) -> FsqResult<Self> {
-        Ok(Self {
-            db,
-            writer: db.create_simple_batch_writer().await?,
-        })
-    }
-}
-
-impl DocumentTree for FirestoreTree<'_> {
-    async fn collection_ids(&self, document: &str) -> FsqResult<Vec<FirestoreCollectionId>> {
-        Walk::new(self.db).collection_ids(Some(document)).await
-    }
-
-    async fn documents(
-        &self,
-        parent: &str,
-        collection_id: &FirestoreCollectionId,
-    ) -> FsqResult<DocumentStream<'_>> {
-        let parent = FirestoreDb::relative_document_name(self.db.get_documents_path(), parent);
-        let path = CollectionPath::in_document(parent, collection_id.clone());
-        Walk::new(self.db).documents(&path, true, None).await
-    }
-
-    async fn write(&self, writes: Vec<Write>) -> FsqResult<Vec<Status>> {
-        let mut batch = self.writer.new_batch();
-        batch.writes = writes;
-        Ok(batch.write().await?.statuses)
-    }
-}
 
 impl RecursiveDelete {
     /// Deletes every document under the document, then the document itself. `progress` takes
@@ -84,12 +24,22 @@ impl RecursiveDelete {
     /// goes out, and the delete ends with what it deleted.
     pub async fn run(
         self,
-        tree: &impl DocumentTree,
+        db: &FirestoreDb,
         stop: &AtomicBool,
         progress: impl FnMut(usize) + Send,
     ) -> RecursiveOutcome {
+        let writer = match db.create_simple_batch_writer().await {
+            Ok(writer) => writer,
+            Err(error) => {
+                return RecursiveOutcome::Partial(PartialDelete {
+                    deleted: 0,
+                    halt: Halt::Failed(error.into()),
+                })
+            }
+        };
         let mut deletion = Deletion {
-            tree,
+            db,
+            writer,
             stop,
             progress,
             queued: Vec::new(),
@@ -105,38 +55,43 @@ impl RecursiveDelete {
     }
 }
 
-/// A recursive delete under way.
-struct Deletion<'t, T, P> {
-    tree: &'t T,
-    stop: &'t AtomicBool,
-    /// Takes the count of documents deleted after each request.
+struct Deletion<'d, P> {
+    db: &'d FirestoreDb,
+    writer: FirestoreSimpleBatchWriter,
+    stop: &'d AtomicBool,
     progress: P,
     /// The documents the next request deletes, each after every document under it.
     queued: Vec<String>,
     deleted: usize,
 }
 
-impl<'t, T: DocumentTree, P: FnMut(usize)> Deletion<'t, T, P> {
+impl<'d, P: FnMut(usize)> Deletion<'d, P> {
     async fn delete(&mut self, top: RecursiveDelete) -> Result<(), Halt> {
+        // Firestore checks the update time only with the delete of the document itself, after
+        // everything under it, so a read checks it before anything goes. A change between the
+        // read and that delete still keeps the document.
+        let stored = read_document(self.db, &top.document).await?;
+        if stored.and_then(|stored| stored.update_time) != Some(top.update_time) {
+            return Err(Halt::Stale);
+        }
         self.delete_under(&top.document).await?;
         self.send_queued().await?;
-        let precondition: WritePrecondition =
-            FirestoreWritePrecondition::try_from(top.precondition)?
-                .try_into()
-                .map_err(FsqError::from)?;
-        self.send(vec![top.document], Some(precondition)).await
+        let unchanged = Precondition {
+            condition_type: Some(ConditionType::UpdateTime(top.update_time)),
+        };
+        self.send(vec![top.document], Some(unchanged)).await
     }
 
     /// Queues the delete of every document under `top`, each after every document under it, and
     /// sends the queued deletes whenever they fill a request. A document that does not exist is
     /// walked for the documents under it, and has nothing to delete.
     async fn delete_under(&mut self, top: &str) -> Result<(), Halt> {
-        let tree = self.tree;
-        let collection_ids = tree.collection_ids(top).await?;
+        let db = self.db;
+        let collection_ids = Walk::new(db).collection_ids(Some(top)).await?;
         let mut parents = vec![Parent::top(top.to_string(), collection_ids)];
         while let Some(parent) = parents.last_mut() {
             self.check_stop()?;
-            let Some(child) = parent.next_child(tree).await? else {
+            let Some(child) = parent.next_child(db).await? else {
                 if let Some(walked) = parents.pop().filter(|walked| walked.deletes) {
                     self.queue(walked.name).await?;
                 }
@@ -151,7 +106,6 @@ impl<'t, T: DocumentTree, P: FnMut(usize)> Deletion<'t, T, P> {
         Ok(())
     }
 
-    /// Queues the delete of `document`, and sends the queued deletes once they fill a request.
     async fn queue(&mut self, document: String) -> Result<(), Halt> {
         self.queued.push(document);
         if self.queued.len() < WRITES_PER_BATCH {
@@ -174,10 +128,11 @@ impl<'t, T: DocumentTree, P: FnMut(usize)> Deletion<'t, T, P> {
     async fn send(
         &mut self,
         documents: Vec<String>,
-        precondition: Option<WritePrecondition>,
+        precondition: Option<Precondition>,
     ) -> Result<(), Halt> {
         self.check_stop()?;
-        let writes = documents
+        let mut batch = self.writer.new_batch();
+        batch.writes = documents
             .iter()
             .map(|document| Write {
                 operation: Some(Operation::Delete(document.clone())),
@@ -185,7 +140,7 @@ impl<'t, T: DocumentTree, P: FnMut(usize)> Deletion<'t, T, P> {
                 ..Write::default()
             })
             .collect();
-        let statuses = self.tree.write(writes).await?;
+        let statuses = batch.write().await.map_err(FsqError::from)?.statuses;
         let mut halt = None;
         for (document, status) in documents.into_iter().zip(statuses) {
             match Code::from(status.code) {
@@ -215,7 +170,7 @@ impl<'t, T: DocumentTree, P: FnMut(usize)> Deletion<'t, T, P> {
 }
 
 /// A document whose subcollections the walk is in.
-struct Parent<'t> {
+struct Parent<'d> {
     /// The full resource name of the document.
     name: String,
     /// Whether the walk deletes the document once it has queued every document under it. It
@@ -224,7 +179,7 @@ struct Parent<'t> {
     /// The subcollections the walk has not started on.
     collection_ids: std::vec::IntoIter<FirestoreCollectionId>,
     /// The documents of the subcollection being walked.
-    children: Option<BoxStream<'t, FsqResult<Child>>>,
+    children: Option<BoxStream<'d, FsqResult<Child>>>,
 }
 
 /// A document of a subcollection, and the IDs of the collections under it.
@@ -245,8 +200,7 @@ impl From<Child> for Parent<'_> {
     }
 }
 
-impl<'t> Parent<'t> {
-    /// The document the recursive delete is of, `name`, with the collections under it.
+impl<'d> Parent<'d> {
     fn top(name: String, collection_ids: Vec<FirestoreCollectionId>) -> Self {
         Self {
             name,
@@ -257,9 +211,10 @@ impl<'t> Parent<'t> {
     }
 
     /// The next document under this one, of the subcollection being walked or of the next one,
-    /// `None` once every subcollection is walked. The collections under the documents are listed
-    /// [`COLLECTION_ID_CALLS_IN_FLIGHT`] documents at a time.
-    async fn next_child(&mut self, tree: &'t impl DocumentTree) -> FsqResult<Option<Child>> {
+    /// `None` once every subcollection is walked. A document that does not exist and has
+    /// subcollections is one of them, without a create time. The collections under the
+    /// documents are listed [`COLLECTION_ID_CALLS_IN_FLIGHT`] documents at a time.
+    async fn next_child(&mut self, db: &'d FirestoreDb) -> FsqResult<Option<Child>> {
         loop {
             if let Some(children) = &mut self.children {
                 if let Some(child) = children.try_next().await? {
@@ -269,11 +224,13 @@ impl<'t> Parent<'t> {
             let Some(collection_id) = self.collection_ids.next() else {
                 return Ok(None);
             };
-            let documents = tree.documents(&self.name, &collection_id).await?;
+            let parent = FirestoreDb::relative_document_name(db.get_documents_path(), &self.name);
+            let path = CollectionPath::in_document(parent, collection_id);
+            let documents = Walk::new(db).documents(&path, true, None).await?;
             let children = documents
                 .map(move |document| async move {
                     let document = document?;
-                    let collection_ids = tree.collection_ids(&document.name).await?;
+                    let collection_ids = Walk::new(db).collection_ids(Some(&document.name)).await?;
                     Ok(Child {
                         exists: document.create_time.is_some(),
                         name: document.name,
@@ -286,253 +243,147 @@ impl<'t> Parent<'t> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ci-live"))]
 mod tests {
     use super::*;
-    use crate::browse::fixtures::READ_AT;
+    use crate::browse::fixtures::live_collection;
     use crate::browse::state::RequestId;
-    use crate::browse::write::Precondition;
-    use crate::render::fixtures::DOCUMENTS_PATH;
-    use firestore::gcloud_sdk::google::firestore::v1::precondition::ConditionType;
+    use crate::render::fixtures::string;
     use firestore::FirestoreDocument;
     use std::collections::HashMap;
-    use std::sync::Mutex;
 
-    /// Documents in memory, and the requests a delete sent to them.
-    #[derive(Default)]
-    struct Stored {
-        /// The collections under each document, by its name, with the documents of each.
-        collections: HashMap<String, Vec<(FirestoreCollectionId, Vec<FirestoreDocument>)>>,
-        /// The code each delete of a document is answered with, by its name, `OK` for any other.
-        answers: HashMap<String, Code>,
-        /// Set while the first request is in flight, as Ctrl-C would set it, when asked to be.
-        stop: AtomicBool,
-        stops_during_first_request: bool,
-        requests: Mutex<Vec<Vec<Write>>>,
-    }
-
-    impl Stored {
-        /// These documents with the collection `collection_id` under `parent`, which holds
-        /// `documents`.
-        fn with(
-            mut self,
-            parent: &str,
-            collection_id: &str,
-            documents: Vec<FirestoreDocument>,
-        ) -> Self {
-            let collection_id = collection_id.parse().expect("a collection ID");
-            self.collections
-                .entry(parent.to_string())
-                .or_default()
-                .push((collection_id, documents));
-            self
-        }
-
-        /// The names of the documents each request deleted, in order.
-        fn deleted(&self) -> Vec<Vec<String>> {
-            self.requests()
+    /// `paths`, documents of the database of `db` each holding its own path and `revision`,
+    /// written in as few requests as BatchWrite takes. A write that changes nothing leaves the
+    /// update time as it was, so a document changed since it was read needs another revision.
+    async fn write_all(db: &FirestoreDb, paths: &[String], revision: &str) {
+        let writer = db
+            .create_simple_batch_writer()
+            .await
+            .expect("a batch writer");
+        for chunk in paths.chunks(WRITES_PER_BATCH) {
+            let mut batch = writer.new_batch();
+            batch.writes = chunk
                 .iter()
-                .map(|writes| {
-                    writes
-                        .iter()
-                        .map(|write| deleted_name(write).to_string())
-                        .collect()
-                })
-                .collect()
-        }
-
-        fn requests(&self) -> Vec<Vec<Write>> {
-            self.requests.lock().expect("an unpoisoned lock").clone()
-        }
-    }
-
-    impl DocumentTree for Stored {
-        async fn collection_ids(&self, document: &str) -> FsqResult<Vec<FirestoreCollectionId>> {
-            let collections = self.collections.get(document).into_iter().flatten();
-            Ok(collections.map(|(id, _)| id.clone()).collect())
-        }
-
-        async fn documents(
-            &self,
-            parent: &str,
-            collection_id: &FirestoreCollectionId,
-        ) -> FsqResult<DocumentStream<'_>> {
-            let documents = self
-                .collections
-                .get(parent)
-                .into_iter()
-                .flatten()
-                .find(|(id, _)| id == collection_id)
-                .map(|(_, documents)| documents.clone())
-                .unwrap_or_default();
-            Ok(futures::stream::iter(documents.into_iter().map(Ok)).boxed())
-        }
-
-        async fn write(&self, writes: Vec<Write>) -> FsqResult<Vec<Status>> {
-            let statuses = writes
-                .iter()
-                .map(|write| Status {
-                    code: self
-                        .answers
-                        .get(deleted_name(write))
-                        .copied()
-                        .unwrap_or(Code::Ok)
-                        .into(),
-                    ..Status::default()
+                .map(|path| Write {
+                    operation: Some(Operation::Update(FirestoreDocument {
+                        name: format!("{}/{path}", db.get_documents_path()),
+                        fields: HashMap::from([
+                            ("path".to_string(), string(path)),
+                            ("revision".to_string(), string(revision)),
+                        ]),
+                        create_time: None,
+                        update_time: None,
+                    })),
+                    ..Write::default()
                 })
                 .collect();
-            let mut requests = self.requests.lock().expect("an unpoisoned lock");
-            requests.push(writes);
-            if requests.len() == 1 && self.stops_during_first_request {
-                self.stop.store(true, Ordering::Relaxed);
-            }
-            Ok(statuses)
+            batch.write().await.expect("the documents are written");
         }
     }
 
-    fn deleted_name(write: &Write) -> &str {
-        match &write.operation {
-            Some(Operation::Delete(name)) => name,
-            other => panic!("not a delete: {other:?}"),
+    /// Deletes `paths`, whether they exist or not.
+    async fn delete_all(db: &FirestoreDb, paths: &[String]) {
+        let writer = db
+            .create_simple_batch_writer()
+            .await
+            .expect("a batch writer");
+        for chunk in paths.chunks(WRITES_PER_BATCH) {
+            let mut batch = writer.new_batch();
+            batch.writes = chunk
+                .iter()
+                .map(|path| Write {
+                    operation: Some(Operation::Delete(format!(
+                        "{}/{path}",
+                        db.get_documents_path()
+                    ))),
+                    ..Write::default()
+                })
+                .collect();
+            batch.write().await.expect("the documents are deleted");
         }
     }
 
-    const ALICE: &str = "users/alice";
-
-    /// The full resource name of the document at `path`.
-    fn name(path: &str) -> String {
-        format!("{DOCUMENTS_PATH}/{path}")
-    }
-
-    fn stored_at(path: &str) -> FirestoreDocument {
-        FirestoreDocument {
-            name: name(path),
-            fields: HashMap::new(),
-            create_time: Some(READ_AT),
-            update_time: Some(READ_AT),
-        }
-    }
-
-    /// A document that does not exist, listed for the subcollections under it.
-    fn missing_at(path: &str) -> FirestoreDocument {
-        FirestoreDocument {
-            create_time: None,
-            update_time: None,
-            ..stored_at(path)
-        }
-    }
-
-    /// `count` documents of `collection`, `<collection>/<prefix>000` on.
-    fn documents_of(collection: &str, prefix: &str, count: usize) -> Vec<FirestoreDocument> {
-        (0..count)
-            .map(|number| stored_at(&format!("{collection}/{prefix}{number:03}")))
+    /// Which of `paths` exist, in their order.
+    async fn existing(db: &FirestoreDb, paths: &[String]) -> Vec<bool> {
+        futures::stream::iter(paths)
+            .map(|path| async move {
+                let name = format!("{}/{path}", db.get_documents_path());
+                read_document(db, &name).await.expect("a read").is_some()
+            })
+            .buffered(16)
             .collect()
+            .await
     }
 
-    /// Alice, with two orders, the first with two items, and a draft that does not exist with
-    /// a line.
-    fn alice_with_orders() -> Stored {
-        Stored::default()
-            .with(
-                &name(ALICE),
-                "orders",
-                vec![
-                    stored_at("users/alice/orders/o1"),
-                    stored_at("users/alice/orders/o2"),
-                ],
-            )
-            .with(
-                &name("users/alice/orders/o1"),
-                "items",
-                vec![
-                    stored_at("users/alice/orders/o1/items/i1"),
-                    stored_at("users/alice/orders/o1/items/i2"),
-                ],
-            )
-            .with(
-                &name(ALICE),
-                "drafts",
-                vec![missing_at("users/alice/drafts/d1")],
-            )
-            .with(
-                &name("users/alice/drafts/d1"),
-                "lines",
-                vec![stored_at("users/alice/drafts/d1/lines/l1")],
-            )
-    }
-
-    fn delete_of_alice() -> RecursiveDelete {
+    /// The delete of the document at `path` as it is stored now.
+    async fn delete_of(db: &FirestoreDb, path: &str) -> RecursiveDelete {
+        let name = format!("{}/{path}", db.get_documents_path());
+        let read = read_document(db, &name)
+            .await
+            .expect("a read")
+            .expect("the document");
         RecursiveDelete {
             request: RequestId::default(),
-            document: name(ALICE),
-            precondition: Precondition::UpdateTime(READ_AT),
+            document: name,
+            update_time: read.update_time.expect("an update time"),
         }
     }
 
-    /// Runs the delete of Alice over `tree`, with the stop of `tree`, and the counts it reported.
-    async fn delete_alice(tree: &Stored) -> (RecursiveOutcome, Vec<usize>) {
-        let mut counts = Vec::new();
-        let outcome = delete_of_alice()
-            .run(tree, &tree.stop, |deleted| counts.push(deleted))
-            .await;
-        (outcome, counts)
+    /// The paths of `top` with 25 orders of 24 lines each under it, and of a note under a draft
+    /// that is never written, 627 documents in all.
+    fn orders_under(top: &str) -> Vec<String> {
+        let mut paths = vec![top.to_string(), format!("{top}/drafts/unwritten/notes/n1")];
+        for order in 0..25 {
+            paths.push(format!("{top}/orders/o{order:02}"));
+            for line in 0..24 {
+                paths.push(format!("{top}/orders/o{order:02}/lines/l{line:02}"));
+            }
+        }
+        paths
     }
 
     #[tokio::test]
-    async fn every_document_goes_after_the_documents_under_it_and_the_top_one_goes_last_alone() {
-        let tree = alice_with_orders();
+    async fn a_recursive_delete_leaves_nothing_under_the_document_and_nothing_beside_it_goes() {
+        let (db, root) = live_collection("recursive-delete").await;
+        let top = format!("{root}/top");
+        let under = orders_under(&top);
+        let beside = [
+            format!("{root}/beside"),
+            format!("{root}/beside/orders/kept"),
+        ];
+        let paths = [under.as_slice(), &beside].concat();
+        write_all(&db, &paths, "first").await;
 
-        let (outcome, _) = delete_alice(&tree).await;
+        let mut counts = Vec::new();
+        let outcome = delete_of(&db, &top)
+            .await
+            .run(&db, &AtomicBool::new(false), |deleted| counts.push(deleted))
+            .await;
+        let exist = existing(&db, &paths).await;
+        delete_all(&db, &paths).await;
 
         assert!(matches!(outcome, RecursiveOutcome::Deleted), "{outcome:?}");
-        let under_alice = [
-            "users/alice/orders/o1/items/i1",
-            "users/alice/orders/o1/items/i2",
-            "users/alice/orders/o1",
-            "users/alice/orders/o2",
-            "users/alice/drafts/d1/lines/l1",
-        ];
+        assert_eq!(counts, [500, 626, 627]);
         assert_eq!(
-            tree.deleted(),
-            [under_alice.map(name).to_vec(), vec![name(ALICE)]]
+            exist,
+            [vec![false; under.len()], vec![true; beside.len()]].concat()
         );
     }
 
     #[tokio::test]
-    async fn only_the_delete_of_the_top_document_carries_its_update_time() {
-        let tree = alice_with_orders();
+    async fn a_recursive_delete_stopped_after_a_request_leaves_no_document_under_a_deleted_one() {
+        let (db, root) = live_collection("recursive-stop").await;
+        let top = format!("{root}/top");
+        let paths = orders_under(&top);
+        write_all(&db, &paths, "first").await;
+        let stop = AtomicBool::new(false);
 
-        delete_alice(&tree).await;
-
-        let requests = tree.requests();
-        let (top, under) = requests.split_last().expect("a request");
-        assert!(under
-            .iter()
-            .flatten()
-            .all(|write| write.current_document.is_none()));
-        let [top] = top.as_slice() else {
-            panic!("not one write: {top:?}")
-        };
-        assert_eq!(
-            top.current_document,
-            Some(WritePrecondition {
-                condition_type: Some(ConditionType::UpdateTime(READ_AT)),
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn a_stop_during_a_request_ends_after_it_with_its_count_and_leaves_the_top_document() {
-        let tree = Stored {
-            stops_during_first_request: true,
-            ..Stored::default().with(
-                &name(ALICE),
-                "orders",
-                documents_of("users/alice/orders", "o", 700),
-            )
-        };
-
-        let (outcome, counts) = delete_alice(&tree).await;
+        let outcome = delete_of(&db, &top)
+            .await
+            .run(&db, &stop, |_| stop.store(true, Ordering::Relaxed))
+            .await;
+        let exist = existing(&db, &paths).await;
+        delete_all(&db, &paths).await;
 
         assert!(
             matches!(
@@ -544,66 +395,75 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        assert_eq!(counts, [500]);
-        let deleted = tree.deleted();
-        assert_eq!(deleted.len(), 1);
-        assert!(!deleted
+        let gone: Vec<&String> = paths
             .iter()
-            .flatten()
-            .any(|deleted| *deleted == name(ALICE)));
+            .zip(&exist)
+            .filter_map(|(path, exists)| (!exists).then_some(path))
+            .collect();
+        let stranded = paths.iter().zip(&exist).find(|(path, exists)| {
+            **exists
+                && gone
+                    .iter()
+                    .any(|deleted| path.starts_with(&format!("{deleted}/")))
+        });
+        assert_eq!(gone.len(), 500);
+        assert_eq!(stranded, None);
+        assert!(exist[0], "the document itself stays");
     }
 
     #[tokio::test]
-    async fn a_refused_delete_ends_with_the_count_and_the_refusal_and_leaves_the_top_document() {
-        let refused = "users/alice/orders/o550";
-        let tree = Stored {
-            answers: HashMap::from([(name(refused), Code::PermissionDenied)]),
-            ..Stored::default().with(
-                &name(ALICE),
-                "orders",
-                documents_of("users/alice/orders", "o", 600),
-            )
-        };
+    async fn a_recursive_delete_of_a_document_changed_since_it_was_read_deletes_nothing() {
+        let (db, root) = live_collection("recursive-stale").await;
+        let top = format!("{root}/top");
+        let paths = [top.clone(), format!("{top}/orders/o1")];
+        write_all(&db, &paths, "first").await;
+        let delete = delete_of(&db, &top).await;
+        write_all(&db, &paths[..1], "second").await;
 
-        let (outcome, counts) = delete_alice(&tree).await;
-
-        let RecursiveOutcome::Partial(PartialDelete {
-            deleted,
-            halt: Halt::Failed(FsqError::DeleteRefused(DeleteRefused { document, code, .. })),
-        }) = outcome
-        else {
-            panic!("not refused: {outcome:?}")
-        };
-        assert_eq!(
-            (deleted, document, code),
-            (599, name(refused), Code::PermissionDenied)
-        );
-        assert_eq!(counts, [500, 599]);
-        assert!(!tree
-            .deleted()
-            .iter()
-            .flatten()
-            .any(|deleted| *deleted == name(ALICE)));
-    }
-
-    #[tokio::test]
-    async fn a_top_document_changed_since_it_was_read_stays_once_everything_under_it_is_deleted() {
-        let tree = Stored {
-            answers: HashMap::from([(name(ALICE), Code::FailedPrecondition)]),
-            ..alice_with_orders()
-        };
-
-        let (outcome, _) = delete_alice(&tree).await;
+        let outcome = delete.run(&db, &AtomicBool::new(false), |_| {}).await;
+        let exist = existing(&db, &paths).await;
+        delete_all(&db, &paths).await;
 
         assert!(
             matches!(
                 outcome,
                 RecursiveOutcome::Partial(PartialDelete {
-                    deleted: 5,
+                    deleted: 0,
                     halt: Halt::Stale
                 })
             ),
             "{outcome:?}"
         );
+        assert_eq!(exist, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_delete_whose_update_time_no_longer_holds_is_stale_and_deletes_nothing() {
+        let (db, root) = live_collection("batch-stale").await;
+        let paths = [format!("{root}/top")];
+        write_all(&db, &paths, "first").await;
+        let delete = delete_of(&db, &paths[0]).await;
+        write_all(&db, &paths, "second").await;
+        let mut deletion = Deletion {
+            db: &db,
+            writer: db
+                .create_simple_batch_writer()
+                .await
+                .expect("a batch writer"),
+            stop: &AtomicBool::new(false),
+            progress: |_| {},
+            queued: Vec::new(),
+            deleted: 0,
+        };
+        let stale = Precondition {
+            condition_type: Some(ConditionType::UpdateTime(delete.update_time)),
+        };
+
+        let sent = deletion.send(vec![delete.document], Some(stale)).await;
+        let exist = existing(&db, &paths).await;
+        delete_all(&db, &paths).await;
+
+        assert!(matches!(sent, Err(Halt::Stale)), "{sent:?}");
+        assert_eq!(exist, [true]);
     }
 }

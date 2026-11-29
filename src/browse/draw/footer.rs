@@ -4,10 +4,11 @@ use crate::browse::new_field::{NewField, NewFieldStep};
 use crate::browse::state::{
     Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, Pane, BROWSE_DOCUMENT_LIMIT,
 };
-use crate::browse::tree::{FieldParent, NodePath, Row};
+use crate::browse::tree::{FieldParent, Row};
 use crate::browse::write::Edit;
 use crate::errors::FsqError;
 use crate::field_path::FieldPath;
+use crate::render::cut_middle;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
@@ -46,7 +47,7 @@ impl Browser {
                 Hint::new("Enter", "confirm", 2),
                 Hint::new("Esc", "cancel", 1),
             ]);
-            let prompt = format!("{} = ", FieldPath::from(&NodePath::from(editor.path())));
+            let prompt = format!("{} = ", FieldPath::from(editor.path()));
             let decorations = Decorations {
                 prompt: &prompt,
                 placeholder: None,
@@ -69,10 +70,7 @@ impl Browser {
                 let prompt = match new_field.parent() {
                     FieldParent::Document => NEW_FIELD_PROMPT.to_string(),
                     FieldParent::Map(map) => {
-                        format!(
-                            "{NEW_FIELD_PROMPT}{}.",
-                            FieldPath::from(&NodePath::from(map))
-                        )
+                        format!("{NEW_FIELD_PROMPT}{}.", FieldPath::from(map))
                     }
                 };
                 let decorations = Decorations {
@@ -238,7 +236,9 @@ impl LineEditor {
         frame.render_widget(hints.line(), hints_area);
 
         let text = self.text();
-        let prompt_width = Span::from(decorations.prompt).width();
+        // The path of a deep field would leave no room for its value.
+        let prompt = cut_middle(decorations.prompt, usize::from(line_area.width) / 2);
+        let prompt_width = Span::from(prompt.as_str()).width();
         let room = usize::from(line_area.width).saturating_sub(prompt_width);
         let mut window = self.window(room, viewport.editor_start);
         let ghost = decorations.ghost.filter(|ghost| {
@@ -249,7 +249,7 @@ impl LineEditor {
         }
         viewport.editor_start = window.start;
 
-        let mut spans = vec![Span::from(decorations.prompt.to_string())];
+        let mut spans = vec![Span::from(prompt)];
         if let (true, Some(placeholder)) = (text.is_empty(), decorations.placeholder) {
             spans.push(Span::from(placeholder).dim());
         }

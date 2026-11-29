@@ -11,17 +11,15 @@ use thiserror::Error;
 
 pub type FsqResult<T> = Result<T, FsqError>;
 
-/// Whether `error` is Firestore refusing to run a pipeline on this database, as a Standard edition
-/// database does with `FAILED_PRECONDITION`.
-pub fn is_pipeline_refusal(error: &FirestoreError) -> bool {
-    is_refused_with(error, Code::FailedPrecondition)
-}
-
-/// Whether `error` is Firestore refusing a write whose update time precondition does not hold:
-/// the document changed since it was read, or no longer exists. Firestore refuses both with
-/// `FAILED_PRECONDITION`.
-pub fn is_stale_write(error: &FirestoreError) -> bool {
-    is_refused_with(error, Code::FailedPrecondition)
+/// Whether `error` is Firestore refusing a call with `FAILED_PRECONDITION`: a Standard edition
+/// database refuses a pipeline so, and any database a write whose update time precondition does
+/// not hold, because the document changed since it was read or no longer exists.
+pub fn is_failed_precondition(error: &FirestoreError) -> bool {
+    matches!(
+        error,
+        FirestoreError::DatabaseError(refused)
+            if refused.public.code == format!("{:?}", Code::FailedPrecondition)
+    )
 }
 
 /// Whether `error` is Firestore refusing a write that needs the document missing, because it
@@ -31,13 +29,6 @@ pub fn is_existing_document(error: &FirestoreError) -> bool {
         error,
         FirestoreError::DataConflictError(conflict)
             if conflict.public.code == format!("{:?}", Code::AlreadyExists)
-    )
-}
-
-fn is_refused_with(error: &FirestoreError, code: Code) -> bool {
-    matches!(
-        error,
-        FirestoreError::DatabaseError(refused) if refused.public.code == format!("{code:?}")
     )
 }
 
@@ -324,12 +315,14 @@ pub struct DeleteRefused {
     pub message: String,
 }
 
+// The errors below print the error they wrap in their own message, which is how fsq reports an
+// error, so they do not also give it as their source: a reader of the chain would print it twice.
+
 /// A text in the browser's value editor that does not read as a value of the type of its field.
 #[derive(Debug, Error)]
 #[error("`{text}` is not {problem}")]
 pub struct InvalidValueText {
     pub text: String,
-    #[source]
     pub problem: ValueTextProblem,
 }
 
@@ -337,17 +330,26 @@ pub struct InvalidValueText {
 #[derive(Debug, Error)]
 pub enum ValueTextProblem {
     #[error("an integer: {0}")]
-    Integer(#[from] ParseIntError),
+    Integer(ParseIntError),
     #[error("a double: {0}")]
-    Double(#[from] ParseFloatError),
+    Double(ParseFloatError),
     #[error("a boolean: {0}")]
-    Boolean(#[from] ParseBoolError),
+    Boolean(ParseBoolError),
     #[error("an RFC 3339 timestamp: {0}")]
-    Timestamp(#[source] <FirestoreInstant as FromStr>::Err),
+    Timestamp(<FirestoreInstant as FromStr>::Err),
     #[error("a document path: {0}")]
-    Reference(&'static str),
+    Reference(ReferenceProblem),
     #[error("a geopoint: {0}")]
-    GeoPoint(#[from] GeoPointProblem),
+    GeoPoint(GeoPointProblem),
+}
+
+/// Why a text is not the path of a document.
+#[derive(Debug, Error)]
+pub enum ReferenceProblem {
+    #[error("a segment is empty")]
+    EmptySegment,
+    #[error("it names a collection; a document path has an even number of segments")]
+    Collection,
 }
 
 /// Why a text is not a geopoint.
@@ -356,20 +358,16 @@ pub enum GeoPointProblem {
     #[error("write it as (latitude, longitude)")]
     NotAPair,
     #[error("a coordinate is not a number: {0}")]
-    Coordinate(#[from] ParseFloatError),
-    #[error("the latitude {0} is outside -90 to 90")]
-    Latitude(f64),
-    #[error("the longitude {0} is outside -180 to 180")]
-    Longitude(f64),
+    Coordinate(ParseFloatError),
 }
 
 /// A text the external editor saved that the browser does not write.
 #[derive(Debug, Error)]
 pub enum InvalidEditedText {
     #[error("not JSON: {0}")]
-    NotJson(#[source] serde_json::Error),
+    NotJson(serde_json::Error),
     #[error("not a value in the tagged encoding: {0}")]
-    NotTagged(#[source] FirestoreError),
+    NotTagged(FirestoreError),
     #[error(transparent)]
     NotHexDump(#[from] InvalidHexDump),
     #[error("`__name__` is {edited}, not {read}: an edit keeps the ID, and D copies a document under a new one")]
@@ -392,7 +390,6 @@ pub enum InvalidFieldName {
 #[error("line {line}: {problem}")]
 pub struct InvalidHexDump {
     pub line: usize,
-    #[source]
     pub problem: HexDumpProblem,
 }
 
@@ -405,11 +402,10 @@ pub enum HexDumpProblem {
 }
 
 #[derive(Debug, Error)]
-#[error("the editor `{program}` did not run: {source}")]
+#[error("the editor `{program}` did not run: {error}")]
 pub struct EditorFailed {
     pub program: String,
-    #[source]
-    pub source: std::io::Error,
+    pub error: std::io::Error,
 }
 
 #[derive(Debug, Error)]

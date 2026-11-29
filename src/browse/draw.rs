@@ -43,8 +43,8 @@ const TREE_PANE_MIN_WIDTH_WITH_TYPES: u16 = 50;
 const BROWSE_SCROLL_PADDING: usize = 2;
 
 /// What the title of the tree of a document says after its ID, while the document is new since
-/// the documents were read.
-const NEW_DOCUMENT_TITLE_NOTE: &str = " · new, may not match the filter";
+/// the documents were read, the second where the first does not fit beside the whole ID.
+const NEW_DOCUMENT_TITLE_NOTES: [&str; 2] = [" · new, may not match the filter", " · new"];
 
 /// Marks the selected row of both panes. It shows the selection of the pane without the focus,
 /// which has no bar, and shows without colour.
@@ -365,8 +365,12 @@ impl Browser {
         let rows = tree.rows(document);
         let cursor = tree.cursor();
         let title_width = usize::from(area.width).saturating_sub(4);
+        let beside_id = title_width.saturating_sub(Span::from(document_id(document)).width());
         let note = if level.is_new(document) {
-            NEW_DOCUMENT_TITLE_NOTE
+            NEW_DOCUMENT_TITLE_NOTES
+                .into_iter()
+                .find(|note| Span::from(*note).width() <= beside_id)
+                .unwrap_or_default()
         } else {
             ""
         };
@@ -774,7 +778,7 @@ mod tests {
     use super::*;
     use crate::browse::editor::{LineEdit, ValueEditor};
     use crate::browse::external::{EditorOutcome, ExternalDraft};
-    use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
+    use crate::browse::fixtures::{books, browser_of, opened, save, stored, READ_AT, WRITTEN_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
     use crate::browse::write::{Edit, Halt, PartialDelete, RecursiveOutcome, WriteOutcome};
@@ -1547,6 +1551,91 @@ mod tests {
     }
 
     #[test]
+    fn a_change_the_text_of_the_popup_does_not_show_is_drawn_as_tagged_json() {
+        let held = document(
+            "held",
+            vec![
+                ("author", string("authors/herbert")),
+                ("title", string("Dune ")),
+            ],
+        );
+        let mut retyped = in_tree_at(vec![stored(held.clone(), READ_AT)], "author");
+        let mut trimmed = in_tree_at(vec![stored(held, READ_AT)], "title");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut retyped, KeyCode::Char('E'));
+        save(&mut retyped, r#"{"$ref": "authors/herbert"}"#);
+        screen.press(&mut trimmed, KeyCode::Char('e'));
+        screen.press(&mut trimmed, KeyCode::Backspace);
+
+        let reference = screen.draw(&retyped);
+        let trimmed = screen.press(&mut trimmed, KeyCode::Enter);
+
+        line_with(&reference, r#"- "authors/herbert""#);
+        line_with(&reference, r#"+   "$ref": "authors/herbert""#);
+        line_with(&trimmed, r#"- "Dune ""#);
+        line_with(&trimmed, r#"+ "Dune""#);
+    }
+
+    /// `browser`, at the confirmation of an edit of `pages` in `dune`, once the write found the
+    /// document changed and read it again as `read_again`.
+    fn stale_edit_of_pages(browser: &mut Browser, read_again: Option<FirestoreDocument>) {
+        browser.update(Message::EditValue);
+        browser.update(Message::Edit(LineEdit::Insert('0')));
+        browser.update(Message::SubmitValue);
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let Some(Effect::ReadDocument { request, .. }) = browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Stale),
+        }) else {
+            panic!("no read")
+        };
+        browser.update(Message::DocumentRead {
+            request,
+            outcome: Ok(read_again),
+        });
+    }
+
+    #[test]
+    fn the_note_of_a_stale_write_wraps_inside_the_confirmation_of_a_short_value() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
+        let mut screen = TestScreen::new(160, 30);
+        stale_edit_of_pages(&mut browser, Some(stored(dune(), WRITTEN_AT)));
+
+        let shown = screen.draw(&browser);
+
+        let note = "nothing was written: the document changed since it was read, and the diff is \
+                    against what it holds now";
+        assert!(!shown.iter().any(|line| line.contains(note)), "{shown:#?}");
+        let words: Vec<&str> = shown
+            .iter()
+            .flat_map(|line| line.split(['│', ' ']))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let note_words: Vec<&str> = note.split(' ').collect();
+        assert!(
+            words.windows(note_words.len()).any(|run| run == note_words),
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
+    fn a_field_edit_whose_document_was_deleted_meanwhile_offers_its_text_again_and_no_write() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
+        let mut screen = TestScreen::new(80, 24);
+        stale_edit_of_pages(&mut browser, None);
+
+        let shown = screen.draw(&browser);
+        let again = browser.update(Message::Confirm);
+
+        line_with(&shown, "the document no longer exists");
+        let hints = line_with(&shown, "n close");
+        assert!(hints.contains("e edit") && !hints.contains("y "), "{hints}");
+        assert_eq!(again, None);
+    }
+
+    #[test]
     fn a_text_that_does_not_read_as_the_type_of_its_field_shows_its_error_under_the_editor() {
         let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
         let mut screen = TestScreen::new(50, 20);
@@ -1695,22 +1784,17 @@ mod tests {
         line_with(&typing, "Enter pick");
     }
 
-    fn saved(browser: &mut Browser, text: &str) -> Option<Effect> {
-        browser.update(Message::EditorClosed(Ok(EditorOutcome::Saved(
-            text.to_string(),
-        ))))
-    }
-
     #[test]
     fn a_new_document_without_an_id_shows_a_uuid_v7_in_its_confirmation_and_no_value_before() {
         for text in [
             r#"{"__name__": "books/", "title": "Dune"}"#,
+            r#"{"__name__": "", "title": "Dune"}"#,
             r#"{"title": "Dune"}"#,
         ] {
             let mut browser = browser_of("books", "", Vec::new());
             let mut screen = TestScreen::new(80, 24);
             screen.press(&mut browser, KeyCode::Char('n'));
-            saved(&mut browser, text);
+            save(&mut browser, text);
 
             let shown = screen.draw(&browser);
 
@@ -1736,7 +1820,7 @@ mod tests {
         let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
         let mut screen = TestScreen::new(80, 24);
         screen.press(&mut browser, KeyCode::Char('n'));
-        saved(
+        save(
             &mut browser,
             r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
         );

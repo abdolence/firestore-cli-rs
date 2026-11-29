@@ -4,7 +4,7 @@ use crate::browse::external::ExternalDraft;
 use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
 use crate::browse::new_field::FieldType;
 use crate::browse::state::{Browser, EditorChoice, Popup};
-use crate::browse::tree::{Listing, MaskPath, NodePath};
+use crate::browse::tree::{Listing, MaskPath};
 use crate::browse::write::{
     Change, Confirmation, Edit, Halt, Note, PartialDelete, Stage, ValueChange,
 };
@@ -32,6 +32,9 @@ const POPUP_MARGIN: usize = 2;
 
 /// The columns a tab in a value takes in a popup.
 const POPUP_TAB: &str = "    ";
+
+/// The most columns a note, a line without a marker, widens a popup to. A longer one wraps.
+const POPUP_NOTE_WIDTH: usize = 60;
 
 impl Browser {
     /// Draws `popup` over `body`, the area of the panes.
@@ -91,7 +94,7 @@ impl Browser {
         let mut details = Vec::new();
         let action = match change {
             Change::Field { path, value } => {
-                details.push(FieldPath::from(&NodePath::from(path)).to_string());
+                details.push(FieldPath::from(path).to_string());
                 value.as_ref().map_or("delete", type_name)
             }
             Change::Document(None) => "delete",
@@ -107,7 +110,7 @@ impl Browser {
         let view = self.value_view();
         let mut lines = edit
             .value_change()
-            .map(|values| diff_lines(values, &view))
+            .map(|values| values.lines(&view))
             .unwrap_or_default();
         let deletes_document = matches!(change, Change::Document(None));
         let recursive_delete_started = matches!(
@@ -168,6 +171,9 @@ impl Browser {
         if edit.is_waiting() {
             hints.push(Hint::new("Ctrl-C", "stop", 4));
         } else if edit.is_gone() || recursive_delete_started {
+            if confirmation.has_draft() {
+                hints.push(Hint::new("e", "edit", 2));
+            }
             hints.push(Hint::new("n", "close", 4));
         } else {
             let deletes = matches!(
@@ -211,7 +217,7 @@ impl Browser {
             name: self.edited_document_path(edit),
             details: draft
                 .path()
-                .map(|path| FieldPath::from(&NodePath::from(path)).to_string())
+                .map(|path| FieldPath::from(path).to_string())
                 .into_iter()
                 .collect(),
         };
@@ -242,7 +248,7 @@ impl Browser {
         viewport: &mut Viewport,
     ) {
         let title = PopupTitle {
-            name: FieldPath::from(&NodePath::from(path)).to_string(),
+            name: FieldPath::from(path).to_string(),
             details: vec!["type".to_string()],
         };
         let hints = vec![
@@ -274,9 +280,15 @@ impl Browser {
         );
     }
 
-    /// The path of the document `edit` changes, from the root of the database.
+    /// The path of the document `edit` changes, from the root of the database, or of the
+    /// collection on show for a new document its text does not name yet.
     fn edited_document_path(&self, edit: &Edit) -> String {
-        FirestoreDb::relative_document_name(self.documents_path(), edit.document()).to_string()
+        match edit.document() {
+            Some(name) => {
+                FirestoreDb::relative_document_name(self.documents_path(), name).to_string()
+            }
+            None => self.level().path().to_string(),
+        }
     }
 }
 
@@ -291,9 +303,16 @@ fn draw_box(
     text: PopupText,
     mut hints: Vec<Hint>,
 ) {
-    let inner_width = box_width(body, text.natural_width(), &title, &hints);
-    let lines = text.lines(inner_width);
-    let (area, rows) = box_area(body, inner_width, lines.len());
+    let mut inner_width = box_width(body, text.natural_width(), &title, &hints);
+    let mut lines = text.lines(inner_width);
+    let mut rows = box_area(body, inner_width, lines.len()).1;
+    if rows < lines.len() {
+        hints.insert(0, Hint::new("↑↓", "scroll", 1));
+        inner_width = box_width(body, text.natural_width(), &title, &hints);
+        lines = text.lines(inner_width);
+    }
+    let area;
+    (area, rows) = box_area(body, inner_width, lines.len());
     let last_top = lines.len() - rows;
     let scroll = viewport.popup.get_or_insert_with(PopupScroll::default);
     scroll.top = scroll.top.min(last_top);
@@ -301,9 +320,6 @@ fn draw_box(
     let top = scroll.top;
     viewport.page_rows = rows;
 
-    if last_top > 0 {
-        hints.insert(0, Hint::new("↑↓", "scroll", 1));
-    }
     let block = box_block(&title, hints, inner_width);
     let shown: Vec<Line> = lines.into_iter().skip(top).take(rows).collect();
     frame.render_widget(Clear, area);
@@ -341,45 +357,63 @@ fn box_block(title: &PopupTitle, hints: Vec<Hint>, inner_width: usize) -> Block<
         .border_style(Style::new().cyan())
 }
 
-/// The value before and after a change as a line diff: the lines both share dim, the others
-/// after a `-` or a `+`.
-fn diff_lines(values: ValueChange, view: &View<'_>) -> Vec<MarkedLine> {
-    if values.before == values.after {
-        return vec![MarkedLine::note("no change", Style::new().dim())];
+impl ValueChange {
+    /// The value before and after the change as a line diff: the lines both share dim, the
+    /// others after a `-` or a `+`.
+    fn lines(&self, view: &View<'_>) -> Vec<MarkedLine> {
+        if self.changes_nothing() {
+            return vec![MarkedLine::note("no change", Style::new().dim())];
+        }
+        let [before, after] = self.texts(view);
+        TextDiff::configure()
+            .timeout(CONFIRMATION_DIFF_TIMEOUT)
+            .diff_lines(&before, &after)
+            .iter_all_changes()
+            .map(|line| {
+                let (marker, style) = match line.tag() {
+                    ChangeTag::Equal => ("  ", Style::new().dim()),
+                    ChangeTag::Delete => ("- ", Style::new().red()),
+                    ChangeTag::Insert => ("+ ", Style::new().green()),
+                };
+                MarkedLine {
+                    marker,
+                    text: line.value().trim_end_matches(['\r', '\n']).to_string(),
+                    style,
+                }
+            })
+            .collect()
     }
-    let text = |value: Option<Value>| {
-        value
-            .map(|value| diff_text(&value, view))
-            .unwrap_or_default()
-    };
-    let before = text(values.before);
-    let after = text(values.after);
-    TextDiff::configure()
-        .timeout(CONFIRMATION_DIFF_TIMEOUT)
-        .diff_lines(&before, &after)
-        .iter_all_changes()
-        .map(|line| {
-            let (marker, style) = match line.tag() {
-                ChangeTag::Equal => ("  ", Style::new().dim()),
-                ChangeTag::Delete => ("- ", Style::new().red()),
-                ChangeTag::Insert => ("+ ", Style::new().green()),
-            };
-            MarkedLine {
-                marker,
-                text: line.value().trim_end_matches(['\r', '\n']).to_string(),
-                style,
-            }
-        })
-        .collect()
+
+    /// The texts the diff compares: those the value popup shows, so that it compares what was
+    /// seen, unless they do not tell the two values apart or show nothing of one: values of two
+    /// types, text that differs only in whitespace, which a wrapped line does not show, and an
+    /// empty string or empty bytes. Then the tagged JSON, which names each type and quotes a
+    /// string.
+    fn texts(&self, view: &View<'_>) -> [String; 2] {
+        let values = [&self.before, &self.after];
+        let shown = values.map(|value| value.as_ref().map(|value| value_text(value, view)));
+        let retyped = matches!(
+            (&self.before, &self.after),
+            (Some(before), Some(after)) if type_name(before) != type_name(after)
+        );
+        let blank = shown.iter().flatten().any(String::is_empty);
+        let [before, after] = shown.map(Option::unwrap_or_default);
+        if retyped || blank || before.split_whitespace().eq(after.split_whitespace()) {
+            return values.map(|value| {
+                value
+                    .as_ref()
+                    .map(|value| format!("{:#}", view.tagged_json(value)))
+                    .unwrap_or_default()
+            });
+        }
+        [before, after]
+    }
 }
 
-/// `value` as the value popup shows it, with bytes as lines of [`HEX_BYTES_PER_LINE`], so that a
-/// diff compares the text that was seen. An empty string shows as `""`, which would otherwise
-/// have no line.
-fn diff_text(value: &Value, view: &View<'_>) -> String {
+/// `value` as the value popup shows it, with bytes as lines of [`HEX_BYTES_PER_LINE`].
+fn value_text(value: &Value, view: &View<'_>) -> String {
     match &value.value_type {
         Some(ValueType::BytesValue(bytes)) => hex_lines(bytes, HEX_BYTES_PER_LINE).join("\n"),
-        Some(ValueType::StringValue(text)) if text.is_empty() => "\"\"".to_string(),
         _ => view.pretty_value(value),
     }
 }
@@ -447,7 +481,10 @@ impl PartialDelete {
             )],
             Halt::Failed(error) => vec![
                 MarkedLine::note(&format!("error: {error}"), Style::new().red()),
-                MarkedLine::note(&stopped, Style::new().dim()),
+                MarkedLine::note(
+                    &format!("deleted {deleted} under it; the document stays"),
+                    Style::new().dim(),
+                ),
             ],
         }
     }
@@ -565,8 +602,13 @@ impl<'a> PopupText<'a> {
                 .iter()
                 .flat_map(|line| {
                     let marker = Span::from(line.marker).width();
+                    let most = if line.marker.is_empty() {
+                        POPUP_NOTE_WIDTH
+                    } else {
+                        usize::MAX
+                    };
                     text_lines(&line.text)
-                        .map(move |text| marker + Span::from(text.as_ref()).width())
+                        .map(move |text| (marker + Span::from(text.as_ref()).width()).min(most))
                 })
                 .max()
                 .unwrap_or_default(),
@@ -924,8 +966,12 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 action: "edit the value, as e and E do in the tree",
             },
             HelpKey {
+                keys: "d",
+                action: "delete the field",
+            },
+            HelpKey {
                 keys: "a",
-                action: "add a field to the map",
+                action: "add a field to the map, or beside any other value",
             },
             HelpKey {
                 keys: "Esc",

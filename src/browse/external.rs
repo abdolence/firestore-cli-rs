@@ -5,6 +5,7 @@ use super::hex::{hex_lines, HexDump, HEX_BYTES_PER_LINE};
 use super::state::EditorChoice;
 use super::tree::MaskPath;
 use super::write::Change;
+use crate::describe::CollectionPath;
 use crate::errors::{
     EditorFailed, FileAccess, FsqError, FsqResult, InvalidEditedText, UnclosedQuote,
 };
@@ -12,23 +13,20 @@ use crate::render::View;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{FirestoreDb, FirestoreDocument};
-use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command;
 use tempfile::TempPath;
 use uuid::Uuid;
 
-/// The key of the tagged JSON document that holds its name.
 const DOCUMENT_NAME_KEY: &str = "__name__";
 
-/// A field or a whole document in the external editor: the text the editor opened with first,
-/// and the text it saved last, which it opens with again.
+/// A field or a whole document in the external editor, with the text the editor saved last,
+/// which it opens with again.
 #[derive(Debug)]
 pub struct ExternalDraft {
     subject: Subject,
     /// The documents path of the database, which references and `__name__` are relative to.
     documents_path: String,
-    opened: String,
     text: String,
     /// Why the text was not written, until the editor saves again.
     error: Option<FsqError>,
@@ -38,58 +36,60 @@ pub struct ExternalDraft {
 enum Subject {
     Field {
         path: MaskPath,
-        value: FieldValue,
+        form: ValueForm,
     },
-    /// The document named `name`, with the fields it had when the editor first opened.
     Document {
         name: String,
-        fields: HashMap<String, Value>,
     },
-    /// A document to create in `collection`, the full resource name of a collection, under the
-    /// ID its `__name__` gives, else under `id`.
+    /// A document to create in `collection`, under the ID its `__name__` gives, else under `id`.
     NewDocument {
-        collection: String,
+        collection: CollectionPath,
         id: String,
         template: Template,
     },
 }
 
 /// What the editor of a new document first opens with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Template {
-    /// No fields, so that a save as it opened writes nothing.
-    Empty,
-    /// The fields of another document, which a save as it opened writes under the new ID.
+    /// No fields: this text, which saved as it is writes nothing.
+    Empty(String),
+    /// The fields of another document, which saved as they are write the copy.
     Copy,
 }
 
-/// The value of a field as the editor first opened with it, in the form the editor shows it in.
-#[derive(Debug)]
-enum FieldValue {
-    /// Any value, as tagged JSON, which names its type.
-    TaggedJson(Value),
-    /// A string, as its text.
-    Text(String),
-    /// Bytes, as the hex dump the value popup shows.
-    HexDump(Vec<u8>),
+/// The form the external editor shows the value of a field in.
+#[derive(Debug, Clone, Copy)]
+enum ValueForm {
+    /// Tagged JSON, which names the type.
+    TaggedJson,
+    /// A string as its text.
+    Text,
+    /// Bytes as the hex dump the value popup shows.
+    HexDump,
 }
 
 impl ExternalDraft {
     /// A draft of `value`, the value of the field at `path`: as tagged JSON for
     /// [`EditorChoice::External`], and else a string as its text, bytes as a hex dump and any other
-    /// value as tagged JSON.
+    /// value as tagged JSON. The last line of the file ends in a line break, as editors end a
+    /// file, which reading a string back drops.
     pub fn field(path: MaskPath, value: &Value, choice: EditorChoice, view: &View<'_>) -> Self {
-        let value = match (choice, &value.value_type) {
+        let (form, text) = match (choice, &value.value_type) {
             (EditorChoice::Fitting, Some(ValueType::StringValue(text))) => {
-                FieldValue::Text(text.clone())
+                (ValueForm::Text, format!("{text}\n"))
             }
             (EditorChoice::Fitting, Some(ValueType::BytesValue(bytes))) => {
-                FieldValue::HexDump(bytes.clone())
+                let lines = hex_lines(bytes, HEX_BYTES_PER_LINE);
+                let dump = lines.iter().map(|line| format!("{line}\n")).collect();
+                (ValueForm::HexDump, dump)
             }
-            _ => FieldValue::TaggedJson(value.clone()),
+            _ => (
+                ValueForm::TaggedJson,
+                format!("{:#}\n", view.tagged_json(value)),
+            ),
         };
-        let text = value.text(view);
-        Self::new(Subject::Field { path, value }, text, view)
+        Self::new(Subject::Field { path, form }, text, view)
     }
 
     /// A draft of the whole of `document`, as the tagged JSON document `fsq export` writes.
@@ -97,42 +97,43 @@ impl ExternalDraft {
         let json = view.tagged_document(document);
         let subject = Subject::Document {
             name: document.name.clone(),
-            fields: document.fields.clone(),
         };
         Self::new(subject, format!("{json:#}\n"), view)
     }
 
-    /// A draft of a new document in `collection`, the full resource name of a collection, as
-    /// the tagged JSON document `fsq export` writes: with the fields of `copied`, else none, and
-    /// a `__name__` of the path of the collection and a `/`, for the ID to follow. Left so, or
-    /// left out, the document gets a new UUID v7.
+    /// A draft of a new document in `collection`, as the tagged JSON document `fsq export`
+    /// writes: with the fields of `copied`, else none, and a `__name__` of the path of the
+    /// collection and a `/`, for the ID to follow. Left so, left empty or left out, the document
+    /// gets a new UUID v7.
     pub fn new_document(
-        collection: String,
+        collection: &CollectionPath,
         copied: Option<&FirestoreDocument>,
         view: &View<'_>,
     ) -> Self {
         let template = FirestoreDocument {
-            name: format!("{collection}/"),
+            name: format!("{}/{collection}/", view.documents_path),
             fields: copied
                 .map(|copied| copied.fields.clone())
                 .unwrap_or_default(),
             create_time: None,
             update_time: None,
         };
-        let json = view.tagged_document(&template);
+        let text = format!("{:#}\n", view.tagged_document(&template));
         let subject = Subject::NewDocument {
-            collection,
+            collection: collection.clone(),
             id: Uuid::now_v7().to_string(),
-            template: copied.map_or(Template::Empty, |_| Template::Copy),
+            template: match copied {
+                Some(_) => Template::Copy,
+                None => Template::Empty(text.clone()),
+            },
         };
-        Self::new(subject, format!("{json:#}\n"), view)
+        Self::new(subject, text, view)
     }
 
     fn new(subject: Subject, text: String, view: &View<'_>) -> Self {
         Self {
             subject,
             documents_path: view.documents_path.to_string(),
-            opened: text.clone(),
             text,
             error: None,
         }
@@ -142,13 +143,13 @@ impl ExternalDraft {
     pub fn file(&self) -> EditorFile {
         let extension = match &self.subject {
             Subject::Field {
-                value: FieldValue::TaggedJson(_),
+                form: ValueForm::TaggedJson,
                 ..
             }
             | Subject::Document { .. }
             | Subject::NewDocument { .. } => "json",
             Subject::Field {
-                value: FieldValue::Text(_) | FieldValue::HexDump(_),
+                form: ValueForm::Text | ValueForm::HexDump,
                 ..
             } => "txt",
         };
@@ -177,13 +178,13 @@ impl ExternalDraft {
         self.text = text;
     }
 
-    /// Whether the text reads back to the value as the editor first opened with it, so that
-    /// there is nothing to write. A copy of a document as it opened is a change all the same.
-    pub fn changes_nothing(&self) -> bool {
-        let Some(opened) = self.subject.opened() else {
-            return false;
-        };
-        self.text == self.opened || self.read().is_ok_and(|change| change == opened)
+    /// Whether the text is the template of a new document without fields as the editor opened
+    /// with it, which writes nothing.
+    pub fn is_untouched_template(&self) -> bool {
+        matches!(
+            &self.subject,
+            Subject::NewDocument { template: Template::Empty(opened), .. } if *opened == self.text
+        )
     }
 
     /// The change the text stands for. `None` for a text that does not read as one, and
@@ -208,21 +209,23 @@ impl ExternalDraft {
 
     fn read(&self) -> Result<Change, InvalidEditedText> {
         match &self.subject {
-            Subject::Field { path, value } => Ok(Change::Field {
+            Subject::Field { path, form } => Ok(Change::Field {
                 path: path.clone(),
-                value: Some(value.read(&self.text, &self.documents_path)?),
+                value: Some(form.read(&self.text, &self.documents_path)?),
             }),
-            Subject::Document { name, .. } => {
+            Subject::Document { name } => {
                 let json = serde_json::from_str(&self.text).map_err(InvalidEditedText::NotJson)?;
                 let document = FirestoreDb::deserialize_doc_from_json(&self.documents_path, json)
                     .map_err(InvalidEditedText::NotTagged)?;
                 if document.name != *name {
-                    let relative = |name| {
-                        FirestoreDb::relative_document_name(&self.documents_path, name).to_string()
-                    };
                     return Err(InvalidEditedText::Renamed {
-                        read: relative(name),
-                        edited: relative(&document.name),
+                        read: FirestoreDb::relative_document_name(&self.documents_path, name)
+                            .to_string(),
+                        edited: FirestoreDb::relative_document_name(
+                            &self.documents_path,
+                            &document.name,
+                        )
+                        .to_string(),
                     });
                 }
                 Ok(Change::Document(Some(document.fields)))
@@ -234,7 +237,11 @@ impl ExternalDraft {
     /// The new document the text stands for, in `collection`, under the ID its `__name__` gives,
     /// else under `id`. A `__name__` that is not a string is left for the tagged encoding to
     /// refuse.
-    fn read_new_document(&self, collection: &str, id: &str) -> Result<Change, InvalidEditedText> {
+    fn read_new_document(
+        &self,
+        collection: &CollectionPath,
+        id: &str,
+    ) -> Result<Change, InvalidEditedText> {
         let mut json = serde_json::from_str(&self.text).map_err(InvalidEditedText::NotJson)?;
         if let serde_json::Value::Object(object) = &mut json {
             let named = match object.get(DOCUMENT_NAME_KEY) {
@@ -244,8 +251,9 @@ impl ExternalDraft {
                 }
                 Some(_) => None,
             };
-            if let Some(named) = named.map(|named| format!("{collection}/{named}")) {
-                object.insert(DOCUMENT_NAME_KEY.to_string(), named.into());
+            if let Some(named) = named {
+                let name = format!("{}/{collection}/{named}", self.documents_path);
+                object.insert(DOCUMENT_NAME_KEY.to_string(), name.into());
             }
         }
         let document = FirestoreDb::deserialize_doc_from_json(&self.documents_path, json)
@@ -257,89 +265,44 @@ impl ExternalDraft {
     }
 
     /// The ID that `name`, the `__name__` of a new document in `collection`, gives it, `None`
-    /// for the path of the collection and a `/` alone. A document of another collection, or one
-    /// deeper down, is refused.
+    /// when it is empty or the path of the collection and a `/` alone. A document of another
+    /// collection, or one deeper down, is refused.
     fn new_document_id<'n>(
         &self,
-        collection: &str,
+        collection: &CollectionPath,
         name: &'n str,
     ) -> Result<Option<&'n str>, InvalidEditedText> {
-        let collection = FirestoreDb::relative_document_name(&self.documents_path, collection);
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let collection = collection.to_string();
         let id = FirestoreDb::relative_document_name(&self.documents_path, name)
-            .strip_prefix(collection)
+            .strip_prefix(collection.as_str())
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|id| !id.contains('/'))
             .ok_or_else(|| InvalidEditedText::OutsideCollection {
-                collection: collection.to_string(),
+                collection: collection.clone(),
                 edited: name.to_string(),
             })?;
         Ok(Some(id).filter(|id| !id.is_empty()))
     }
 }
 
-impl Subject {
-    /// The change that writes nothing new, the value as the editor first opened with it. `None`
-    /// for a copy of a document, which is new as it opened.
-    fn opened(&self) -> Option<Change> {
-        Some(match self {
-            Self::Field { path, value } => Change::Field {
-                path: path.clone(),
-                value: Some(value.value()),
-            },
-            Self::Document { fields, .. } => Change::Document(Some(fields.clone())),
-            Self::NewDocument {
-                collection,
-                id,
-                template: Template::Empty,
-            } => Change::NewDocument {
-                name: format!("{collection}/{id}"),
-                fields: HashMap::new(),
-            },
-            Self::NewDocument {
-                template: Template::Copy,
-                ..
-            } => return None,
-        })
-    }
-}
-
-impl FieldValue {
-    /// The text of the file the editor opens. Its last line ends in a line break, as editors end
-    /// a file, which reading it back drops from a string.
-    fn text(&self, view: &View<'_>) -> String {
-        match self {
-            Self::TaggedJson(value) => format!("{:#}\n", view.tagged_json(value)),
-            Self::Text(text) => format!("{text}\n"),
-            Self::HexDump(bytes) => hex_lines(bytes, HEX_BYTES_PER_LINE)
-                .iter()
-                .map(|line| format!("{line}\n"))
-                .collect(),
-        }
-    }
-
-    fn value(&self) -> Value {
+impl ValueForm {
+    /// The value `text` reads as in this form. Tagged JSON may name another type.
+    fn read(self, text: &str, documents_path: &str) -> Result<Value, InvalidEditedText> {
         let value_type = match self {
-            Self::TaggedJson(value) => value.value_type.clone(),
-            Self::Text(text) => Some(ValueType::StringValue(text.clone())),
-            Self::HexDump(bytes) => Some(ValueType::BytesValue(bytes.clone())),
-        };
-        Value { value_type }
-    }
-
-    /// The value `text` reads as, in the form of this value. Tagged JSON may name another type.
-    fn read(&self, text: &str, documents_path: &str) -> Result<Value, InvalidEditedText> {
-        let value_type = match self {
-            Self::TaggedJson(_) => {
+            Self::TaggedJson => {
                 let json = serde_json::from_str(text).map_err(InvalidEditedText::NotJson)?;
                 FirestoreDb::deserialize_value_from_json(documents_path, json)
                     .map_err(InvalidEditedText::NotTagged)?
                     .value
                     .value_type
             }
-            Self::Text(_) => Some(ValueType::StringValue(
+            Self::Text => Some(ValueType::StringValue(
                 text.strip_suffix('\n').unwrap_or(text).to_string(),
             )),
-            Self::HexDump(_) => Some(ValueType::BytesValue(text.parse::<HexDump>()?.into_value())),
+            Self::HexDump => Some(ValueType::BytesValue(text.parse::<HexDump>()?.into_value())),
         };
         Ok(Value { value_type })
     }
@@ -365,7 +328,6 @@ pub enum EditorOutcome {
 /// The variables that name the external editor, in the order they are read.
 const EDITOR_VARIABLES: [&str; 2] = ["VISUAL", "EDITOR"];
 
-/// The editor when no variable names one.
 const DEFAULT_EDITOR: &str = "vi";
 
 /// The program of the external editor, and the arguments that go before the file it edits.
@@ -412,10 +374,10 @@ impl EditorCommand {
             .args(&self.arguments)
             .arg(&path)
             .status()
-            .map_err(|source| {
+            .map_err(|error| {
                 FsqError::EditorFailed(EditorFailed {
                     program: self.program.clone(),
-                    source,
+                    error,
                 })
             })?;
         if !status.success() {

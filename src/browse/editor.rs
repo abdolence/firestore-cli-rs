@@ -1,7 +1,9 @@
 use super::state::FilterTail;
 use super::tree::{MaskPath, NodePath};
 use super::write::Change;
-use crate::errors::{FsqError, FsqResult, GeoPointProblem, InvalidValueText, ValueTextProblem};
+use crate::errors::{
+    FsqError, FsqResult, GeoPointProblem, InvalidValueText, ReferenceProblem, ValueTextProblem,
+};
 use crate::render::View;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
@@ -10,7 +12,6 @@ use firestore::timestamp_utils::to_timestamp;
 use firestore::FirestoreReference;
 use ratatui::buffer::CellWidth;
 use reedline::LineBuffer;
-use std::str::FromStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A change to a line being edited. The cursor moves and deletes by grapheme, and by word as
@@ -49,8 +50,12 @@ impl LineEditor {
     }
 
     /// Inserts `pasted` at the cursor as one line: a line break, a tab or another control
-    /// character becomes a space.
+    /// character becomes a space, except the line break that ends the paste, which a line copied
+    /// whole brings along.
     pub fn paste(&mut self, pasted: &str) {
+        let pasted = pasted
+            .strip_suffix('\n')
+            .map_or(pasted, |line| line.strip_suffix('\r').unwrap_or(line));
         let line = pasted.replace("\r\n", " ").replace(char::is_control, " ");
         self.0.insert_str(&line);
     }
@@ -399,17 +404,26 @@ impl ScalarKind {
         let trimmed = text.trim();
         let value_type = match self {
             Self::String => ValueType::StringValue(text.to_string()),
-            Self::Integer => ValueType::IntegerValue(trimmed.parse()?),
-            Self::Double => ValueType::DoubleValue(trimmed.parse()?),
-            Self::Boolean => ValueType::BooleanValue(trimmed.parse()?),
+            Self::Integer => {
+                ValueType::IntegerValue(trimmed.parse().map_err(ValueTextProblem::Integer)?)
+            }
+            Self::Double => {
+                ValueType::DoubleValue(trimmed.parse().map_err(ValueTextProblem::Double)?)
+            }
+            Self::Boolean => {
+                ValueType::BooleanValue(trimmed.parse().map_err(ValueTextProblem::Boolean)?)
+            }
             Self::Timestamp => {
                 let instant = trimmed.parse().map_err(ValueTextProblem::Timestamp)?;
                 ValueType::TimestampValue(to_timestamp(instant))
             }
-            Self::Reference { documents_path } => {
-                ValueType::ReferenceValue(Self::reference_name(documents_path, trimmed)?)
+            Self::Reference { documents_path } => ValueType::ReferenceValue(
+                Self::reference_name(documents_path, trimmed)
+                    .map_err(ValueTextProblem::Reference)?,
+            ),
+            Self::GeoPoint => {
+                ValueType::GeoPointValue(geo_point(trimmed).map_err(ValueTextProblem::GeoPoint)?)
             }
-            Self::GeoPoint => ValueType::GeoPointValue(trimmed.parse::<GeoPoint>()?.0),
         };
         Ok(value_type)
     }
@@ -417,7 +431,7 @@ impl ScalarKind {
     /// The full name of the document `text` names, read as the tree shows a reference: a path
     /// from the documents root at `documents_path`, or the full name of a document in another
     /// database, which `FirestoreDb::relative_document_name` leaves whole.
-    fn reference_name(documents_path: &str, text: &str) -> Result<String, ValueTextProblem> {
+    fn reference_name(documents_path: &str, text: &str) -> Result<String, ReferenceProblem> {
         let reference = FirestoreReference::new(text.to_string());
         let (name, from_root) = match reference.parse() {
             Ok(parsed) if parsed.path().split('/').count().is_multiple_of(2) => {
@@ -426,43 +440,31 @@ impl ScalarKind {
             _ => (format!("{documents_path}/{text}"), text),
         };
         if from_root.split('/').any(str::is_empty) {
-            return Err(ValueTextProblem::Reference("a segment is empty"));
+            return Err(ReferenceProblem::EmptySegment);
         }
         if !from_root.split('/').count().is_multiple_of(2) {
-            return Err(ValueTextProblem::Reference(
-                "it names a collection; a document path has an even number of segments",
-            ));
+            return Err(ReferenceProblem::Collection);
         }
         Ok(name)
     }
 }
 
-/// A geopoint as the tree shows it, `(latitude, longitude)` in degrees, read with or without the
-/// parentheses.
-struct GeoPoint(LatLng);
-
-impl FromStr for GeoPoint {
-    type Err = GeoPointProblem;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let pair = text
-            .strip_prefix('(')
-            .and_then(|inside| inside.strip_suffix(')'))
-            .unwrap_or(text);
-        let (latitude, longitude) = pair.split_once(',').ok_or(GeoPointProblem::NotAPair)?;
-        let latitude: f64 = latitude.trim().parse()?;
-        let longitude: f64 = longitude.trim().parse()?;
-        if !(-90.0..=90.0).contains(&latitude) {
-            return Err(GeoPointProblem::Latitude(latitude));
-        }
-        if !(-180.0..=180.0).contains(&longitude) {
-            return Err(GeoPointProblem::Longitude(longitude));
-        }
-        Ok(Self(LatLng {
-            latitude,
-            longitude,
-        }))
-    }
+/// The geopoint `text` is as the tree shows one, `(latitude, longitude)` in degrees, read with or
+/// without the parentheses. Firestore refuses a coordinate out of range itself.
+fn geo_point(text: &str) -> Result<LatLng, GeoPointProblem> {
+    let pair = text.strip_prefix('(').unwrap_or(text);
+    let pair = pair.strip_suffix(')').unwrap_or(pair);
+    let (latitude, longitude) = pair.split_once(',').ok_or(GeoPointProblem::NotAPair)?;
+    Ok(LatLng {
+        latitude: latitude
+            .trim()
+            .parse()
+            .map_err(GeoPointProblem::Coordinate)?,
+        longitude: longitude
+            .trim()
+            .parse()
+            .map_err(GeoPointProblem::Coordinate)?,
+    })
 }
 
 /// The part of an editor's text that shows on its line. A `…` of one column stands for the text
@@ -481,6 +483,58 @@ pub struct Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browse::fixtures::{browser_of, field_path};
+    use crate::render::fixtures::{string, value, DOCUMENTS_PATH};
+    use firestore::gcloud_sdk::prost_types::Timestamp;
+
+    #[test]
+    fn every_scalar_reads_back_from_the_text_the_tree_shows_it_as() {
+        let browser = browser_of("books", "", Vec::new());
+        let view = browser.value_view();
+        let scalars = [
+            string("Dune"),
+            value(ValueType::IntegerValue(-412)),
+            value(ValueType::DoubleValue(0.1)),
+            value(ValueType::DoubleValue(f64::NEG_INFINITY)),
+            value(ValueType::DoubleValue(f64::NAN)),
+            value(ValueType::BooleanValue(false)),
+            value(ValueType::TimestampValue(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 120_000_000,
+            })),
+            value(ValueType::ReferenceValue(format!(
+                "{DOCUMENTS_PATH}/authors/herbert"
+            ))),
+            value(ValueType::ReferenceValue(
+                "projects/latestbit/databases/other-db/documents/authors/herbert".to_string(),
+            )),
+            value(ValueType::GeoPointValue(LatLng {
+                latitude: 51.5,
+                longitude: -0.12,
+            })),
+        ];
+
+        for scalar in scalars {
+            let mut editor =
+                ValueEditor::new(&field_path(&["value"]), &scalar, &view).expect("a scalar");
+
+            let read_back = match editor.submit() {
+                Some(Change::Field { value, .. }) => value,
+                other => panic!("{scalar:?} read back as {other:?}"),
+            };
+
+            let same = match (
+                &scalar.value_type,
+                read_back.as_ref().and_then(|read| read.value_type.as_ref()),
+            ) {
+                (Some(ValueType::DoubleValue(stored)), Some(ValueType::DoubleValue(read))) => {
+                    stored == read || stored.is_nan() && read.is_nan()
+                }
+                (stored, read) => stored.as_ref() == read,
+            };
+            assert!(same, "{scalar:?} read back as {read_back:?}");
+        }
+    }
 
     const LONG_FILTER: &str =
         "WHERE genre = 'Science fiction' AND pages BETWEEN 200 AND 900 ORDER BY rating DESC";
@@ -526,17 +580,17 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_goes_in_at_the_cursor_as_one_line() {
+    fn a_paste_goes_in_at_the_cursor_as_one_line_without_the_line_break_that_ends_it() {
         let mut editor = edited("WHERE  ORDER BY title", &[LineEdit::Start]);
         for _ in 0.."WHERE ".len() {
             editor.apply(LineEdit::Right);
         }
 
-        editor.paste("genre = 'sf'\r\nAND\tpages > 100\n");
+        editor.paste("genre = 'sf'\r\nAND\tpages > 100\r\n");
 
         assert_eq!(
             editor.text(),
-            "WHERE genre = 'sf' AND pages > 100  ORDER BY title"
+            "WHERE genre = 'sf' AND pages > 100 ORDER BY title"
         );
     }
 
