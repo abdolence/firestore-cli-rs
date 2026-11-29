@@ -224,7 +224,7 @@ The main keys are below, and `?` in the browser lists them all:
 | `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
-| `e` | edits the string under the cursor on one line; Enter shows the change to confirm |
+| `e` | edits the value under the cursor, or in the popup of a value, on one line; Enter shows the change to confirm |
 | `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed |
 | `r` | reads the documents again |
 | `q` | quits, and in the REPL returns to the prompt; Ctrl-C does the same when nothing is loading and nothing is open |
@@ -258,7 +258,15 @@ The main keys are below, and `?` in the browser lists them all:
 
 * every change shows before it is written: the path of the document and of the field, then the value before and after
   as a line diff. `y` writes it, `e` goes back to the editor with the text as it was left, and `n` or Esc discards it;
-* `e` edits a string on one line, and Enter shows the change;
+* `e` edits a string, a number, a boolean, a timestamp, a reference or a geopoint on one line, from the tree or from
+  the popup of the value. The editor opens with the value as the tree shows it, and the text keeps the type of the
+  field: `4` in a double field writes the double `4.0`. Enter shows the change;
+* an integer is an int64, and a double also takes `NaN`, `inf` and `-inf`, or `Infinity`. A timestamp is RFC 3339 with
+  any offset, such as `2023-11-15T00:13:20+02:00`, and is stored in UTC. A reference is the path of a document from
+  the root of the database, such as `authors/herbert`, and a geopoint is `(latitude, longitude)` in degrees;
+* a text that does not read as a value of the type of the field shows its error under the editor, which stays open
+  with the text;
+* `e` does nothing on a null, bytes, a map, an array, a string over several lines and an element of an array;
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
   deleted alone, since arrays are written whole. A deleted document leaves its subcollections, and the confirmation
   names them;
