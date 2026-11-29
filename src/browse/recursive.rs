@@ -5,7 +5,6 @@
 
 use super::read_document;
 use super::write::{Halt, PartialDelete, RecursiveDelete, RecursiveOutcome};
-use crate::describe::CollectionPath;
 use crate::errors::{DeleteRefused, FsqError, FsqResult};
 use crate::import::WRITES_PER_BATCH;
 use crate::walk::{Walk, COLLECTION_ID_CALLS_IN_FLIGHT};
@@ -76,10 +75,24 @@ impl<'d, P: FnMut(usize)> Deletion<'d, P> {
         }
         self.delete_under(&top.document).await?;
         self.send_queued().await?;
+        self.delete_top(top).await
+    }
+
+    /// Deletes the document itself while it still has the update time it was read with. A delete
+    /// that is not OK is taken as done when a read finds the document gone: the batch writer sends
+    /// a request again after a failure it can retry, and when an earlier attempt deleted the
+    /// document but its answer was lost, the next attempt finds none and fails its precondition.
+    async fn delete_top(&mut self, top: RecursiveDelete) -> Result<(), Halt> {
         let unchanged = Precondition {
             condition_type: Some(ConditionType::UpdateTime(top.update_time)),
         };
-        self.send(vec![top.document], Some(unchanged)).await
+        let deleted = self.send(vec![top.document.clone()], Some(unchanged)).await;
+        if matches!(deleted, Err(Halt::Stale | Halt::Failed(_)))
+            && matches!(read_document(self.db, &top.document).await, Ok(None))
+        {
+            return Ok(());
+        }
+        deleted
     }
 
     /// Queues the delete of every document under `top`, each after every document under it, and
@@ -224,9 +237,17 @@ impl<'d> Parent<'d> {
             let Some(collection_id) = self.collection_ids.next() else {
                 return Ok(None);
             };
-            let parent = FirestoreDb::relative_document_name(db.get_documents_path(), &self.name);
-            let path = CollectionPath::in_document(parent, collection_id);
-            let documents = Walk::new(db).documents(&path, true, None).await?;
+            // An empty field mask: a listing gives the name and the create time of a document
+            // without its fields, and the walk needs no more.
+            let documents = db
+                .fluent()
+                .list()
+                .fields(std::iter::empty::<&str>())
+                .from(&collection_id)
+                .parent(&self.name)
+                .show_missing()
+                .stream_all_with_errors()
+                .await?;
             let children = documents
                 .map(move |document| async move {
                     let document = document?;
@@ -437,6 +458,22 @@ mod tests {
         assert_eq!(exist, [true, true]);
     }
 
+    /// A deletion in the database of `db` that nothing stops.
+    async fn unstopped_deletion(db: &FirestoreDb) -> Deletion<'_, fn(usize)> {
+        static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
+        Deletion {
+            db,
+            writer: db
+                .create_simple_batch_writer()
+                .await
+                .expect("a batch writer"),
+            stop: &NEVER_STOPPED,
+            progress: |_| {},
+            queued: Vec::new(),
+            deleted: 0,
+        }
+    }
+
     #[tokio::test]
     async fn a_batch_delete_whose_update_time_no_longer_holds_is_stale_and_deletes_nothing() {
         let (db, root) = live_collection("batch-stale").await;
@@ -444,17 +481,7 @@ mod tests {
         write_all(&db, &paths, "first").await;
         let delete = delete_of(&db, &paths[0]).await;
         write_all(&db, &paths, "second").await;
-        let mut deletion = Deletion {
-            db: &db,
-            writer: db
-                .create_simple_batch_writer()
-                .await
-                .expect("a batch writer"),
-            stop: &AtomicBool::new(false),
-            progress: |_| {},
-            queued: Vec::new(),
-            deleted: 0,
-        };
+        let mut deletion = unstopped_deletion(&db).await;
         let stale = Precondition {
             condition_type: Some(ConditionType::UpdateTime(delete.update_time)),
         };
@@ -465,5 +492,19 @@ mod tests {
 
         assert!(matches!(sent, Err(Halt::Stale)), "{sent:?}");
         assert_eq!(exist, [true]);
+    }
+
+    #[tokio::test]
+    async fn the_delete_of_the_document_itself_that_finds_it_gone_has_deleted_it() {
+        let (db, root) = live_collection("recursive-gone").await;
+        let paths = [format!("{root}/top")];
+        write_all(&db, &paths, "first").await;
+        let delete = delete_of(&db, &paths[0]).await;
+        delete_all(&db, &paths).await;
+        let mut deletion = unstopped_deletion(&db).await;
+
+        let deleted = deletion.delete_top(delete).await;
+
+        assert!(matches!(deleted, Ok(())), "{deleted:?}");
     }
 }
