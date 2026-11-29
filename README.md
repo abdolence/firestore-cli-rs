@@ -224,7 +224,8 @@ The main keys are below, and `?` in the browser lists them all:
 | `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
-| `e` | edits the value under the cursor, or in the popup of a value, on one line; Enter shows the change to confirm |
+| `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
+| `E` | edits the value under the cursor, or in the popup of a value, in `$VISUAL` or `$EDITOR` as tagged JSON |
 | `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed |
 | `r` | reads the documents again |
 | `q` | quits, and in the REPL returns to the prompt; Ctrl-C does the same when nothing is loading and nothing is open |
@@ -266,7 +267,18 @@ The main keys are below, and `?` in the browser lists them all:
   the root of the database, such as `authors/herbert`, and a geopoint is `(latitude, longitude)` in degrees;
 * a text that does not read as a value of the type of the field shows its error under the editor, which stays open
   with the text;
-* `e` does nothing on a null, bytes, a map, an array, a string over several lines and an element of an array;
+* `e` on a map, an array, bytes or a string over several lines opens `$VISUAL`, else `$EDITOR`, else `vi`, on a
+  temporary file that holds the value, and the browser comes back as it was left once the editor exits. A string is
+  its text, bytes are the hex dump the popup shows, and any other value is the tagged JSON `y` copies. When a hex dump
+  is read back, whitespace and the offset that starts a line are left out;
+* `e` on an element of an array edits the whole array. `e` does nothing on a null;
+* `E` edits any value as tagged JSON, which names the type, so `{"$int": "5"}` in place of a string writes an
+  integer and `null` writes a null;
+* `e` in the documents edits the selected document as the tagged JSON document `fsq export` writes, `__name__`
+  included, and the write replaces the whole document. A changed `__name__` is refused, since an edit keeps the ID;
+* a file that does not read shows its error. `e` opens the editor again on the text as it was saved, and `n` discards
+  it. A file saved with the value as it was, or an editor that exits with an error, such as `:cq` in Vim, writes
+  nothing;
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
   deleted alone, since arrays are written whole. A deleted document leaves its subcollections, and the confirmation
   names them;
