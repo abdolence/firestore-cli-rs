@@ -79,9 +79,11 @@ pub enum Draft {
 }
 
 impl Draft {
-    fn change(&self) -> Change {
+    /// The change the draft gives, `None` when its text does not read as a value, and its editor
+    /// then shows why.
+    fn submit(&mut self) -> Option<Change> {
         match self {
-            Self::Value(editor) => editor.change(),
+            Self::Value(editor) => editor.submit(),
         }
     }
 }
@@ -220,14 +222,18 @@ impl Edit {
                 .is_some_and(|confirmation| confirmation.change.needs_document())
     }
 
-    /// This edit with the change its editor gives, waiting for its confirmation.
+    /// This edit with the change its editor gives, waiting for its confirmation. A text that does
+    /// not read as a value of the type of its field stays in the editor, with its error.
     pub fn submitted(self) -> Self {
         let step = match self.step {
-            Step::Editing(draft) => Step::Confirming(Confirmation {
-                change: draft.change(),
-                draft: Some(draft),
-                stage: Stage::Asking(None),
-            }),
+            Step::Editing(mut draft) => match draft.submit() {
+                Some(change) => Step::Confirming(Confirmation {
+                    change,
+                    draft: Some(draft),
+                    stage: Stage::Asking(None),
+                }),
+                None => Step::Editing(draft),
+            },
             confirming @ Step::Confirming(_) => confirming,
         };
         Self { step, ..self }

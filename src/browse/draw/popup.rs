@@ -61,10 +61,14 @@ impl Browser {
             }
             Popup::Help => (PopupTitle::named("keys"), PopupText::Help),
         };
-        let mut hints = vec![Hint::new("Esc", "close", 3)];
+        let mut hints = Vec::new();
         if let Popup::Value { .. } = popup {
-            hints.insert(0, Hint::new("y", "copy", 2));
+            hints.push(Hint::new("y", "copy", 2));
         }
+        if self.value_editor_at_cursor().is_some() {
+            hints.push(Hint::new("e", "edit", 1));
+        }
+        hints.push(Hint::new("Esc", "close", 3));
         draw_box(frame, body, viewport, title, text, hints);
     }
 
@@ -583,7 +587,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpKey {
                 keys: "e",
-                action: "edit the string under the cursor on one line, then confirm the change",
+                action: "edit the value under the cursor on one line, then confirm the change",
             },
             HelpKey {
                 keys: "d",
@@ -653,7 +657,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
         keys: &[
             HelpKey {
                 keys: "Enter",
-                action: "show the change, to confirm it",
+                action: "show the change, to confirm it, or the error of a text that does not read as a value of the field's type",
             },
             HelpKey {
                 keys: "Esc",
@@ -708,6 +712,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpKey {
                 keys: "y Y",
                 action: "copy the value, or its path, to the clipboard",
+            },
+            HelpKey {
+                keys: "e",
+                action: "edit the value on one line, as e does in the tree",
             },
             HelpKey {
                 keys: "Esc",

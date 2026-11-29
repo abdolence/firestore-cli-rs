@@ -2,10 +2,11 @@ use crate::render::counted;
 use crate::script::Input;
 use firestore::errors::FirestoreError;
 use firestore::gcloud_sdk::tonic::Code;
-use firestore::FirestoreCollectionId;
+use firestore::{FirestoreCollectionId, FirestoreInstant};
 use std::fmt::{Display, Formatter};
-use std::num::{NonZeroUsize, ParseIntError};
+use std::num::{NonZeroUsize, ParseFloatError, ParseIntError};
 use std::path::{Path, PathBuf};
+use std::str::{FromStr, ParseBoolError};
 use thiserror::Error;
 
 pub type FsqResult<T> = Result<T, FsqError>;
@@ -88,6 +89,8 @@ pub enum FsqError {
     CallPanicked(#[source] tokio::task::JoinError),
     #[error(transparent)]
     NoUpdateTime(NoUpdateTime),
+    #[error(transparent)]
+    InvalidValueText(InvalidValueText),
     #[error(transparent)]
     InputsFailed(InputsFailed),
     #[error(transparent)]
@@ -292,6 +295,45 @@ pub struct PagerFailed {
 #[error("{document} was read without its update time, so a write cannot check that it is unchanged; r reads the documents again")]
 pub struct NoUpdateTime {
     pub document: String,
+}
+
+/// A text in the browser's value editor that does not read as a value of the type of its field.
+#[derive(Debug, Error)]
+#[error("`{text}` is not {problem}")]
+pub struct InvalidValueText {
+    pub text: String,
+    #[source]
+    pub problem: ValueTextProblem,
+}
+
+/// What a text is not, by the type it was read as, and why.
+#[derive(Debug, Error)]
+pub enum ValueTextProblem {
+    #[error("an integer: {0}")]
+    Integer(#[from] ParseIntError),
+    #[error("a double: {0}")]
+    Double(#[from] ParseFloatError),
+    #[error("a boolean: {0}")]
+    Boolean(#[from] ParseBoolError),
+    #[error("an RFC 3339 timestamp: {0}")]
+    Timestamp(#[source] <FirestoreInstant as FromStr>::Err),
+    #[error("a document path: {0}")]
+    Reference(&'static str),
+    #[error("a geopoint: {0}")]
+    GeoPoint(#[from] GeoPointProblem),
+}
+
+/// Why a text is not a geopoint.
+#[derive(Debug, Error)]
+pub enum GeoPointProblem {
+    #[error("write it as (latitude, longitude)")]
+    NotAPair,
+    #[error("a coordinate is not a number: {0}")]
+    Coordinate(#[from] ParseFloatError),
+    #[error("the latitude {0} is outside -90 to 90")]
+    Latitude(f64),
+    #[error("the longitude {0} is outside -180 to 180")]
+    Longitude(f64),
 }
 
 #[derive(Debug, Error)]

@@ -1,5 +1,5 @@
 use super::Viewport;
-use crate::browse::editor::{FilterEditor, LineEditor};
+use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
 use crate::browse::state::{
     Browser, Copied, Failure, FilterTail, Load, Mode, BROWSE_DOCUMENT_LIMIT,
 };
@@ -109,10 +109,18 @@ impl Browser {
         frame.render_widget(pinned.line(), right);
     }
 
-    /// The error under the footer, the one Ctrl-G shows whole, wrapped at words to `width`
-    /// columns. A new filter that failed shows its error only under the editor: under the keys,
-    /// it would sit beside the documents and the header of the filter before.
+    /// The error under the footer, wrapped at words to `width` columns: of the text the value
+    /// editor could not read, else the one Ctrl-G shows whole. A new filter that failed shows its
+    /// error only under the editor: under the keys, it would sit beside the documents and the
+    /// header of the filter before.
     pub(super) fn footer_error(&self, width: usize) -> Vec<Line<'static>> {
+        let rejected = self
+            .edit()
+            .and_then(Edit::value_editor)
+            .and_then(ValueEditor::error);
+        if let Some(error) = rejected {
+            return error.footer_lines(width);
+        }
         let level = self.level();
         let new_filter_failed =
             matches!(level.load(), Load::Failed { filter, .. } if filter != level.filter());

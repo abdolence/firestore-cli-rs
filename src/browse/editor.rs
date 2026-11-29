@@ -1,10 +1,16 @@
 use super::state::FilterTail;
 use super::tree::{MaskPath, NodePath};
 use super::write::Change;
+use crate::errors::{FsqError, FsqResult, GeoPointProblem, InvalidValueText, ValueTextProblem};
+use crate::render::View;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
+use firestore::gcloud_sdk::google::r#type::LatLng;
+use firestore::timestamp_utils::to_timestamp;
+use firestore::FirestoreReference;
 use ratatui::buffer::CellWidth;
 use reedline::LineBuffer;
+use std::str::FromStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A change to a line being edited. The cursor moves and deletes by grapheme, and by word as
@@ -270,18 +276,21 @@ pub struct ValueEditor {
     path: MaskPath,
     kind: ScalarKind,
     line: LineEditor,
+    error: Option<FsqError>,
 }
 
 impl ValueEditor {
-    /// An editor of `value` at `path`, with the cursor at the end of its text. `None` for a value
-    /// inside an array, which is written whole, and for a value that does not fit on one line.
-    pub fn new(path: &NodePath, value: &Value) -> Option<Self> {
+    /// An editor of `value` at `path`, with the cursor at the end of the text `view` shows of the
+    /// value. `None` for a value inside an array, which is written whole, and for a null, bytes, a
+    /// map, an array and a string over more than one line, which this editor does not edit.
+    pub fn new(path: &NodePath, value: &Value, view: &View<'_>) -> Option<Self> {
         let path = path.mask()?;
-        let (kind, text) = ScalarKind::of(value)?;
+        let kind = ScalarKind::of(value, view.documents_path)?;
         Some(Self {
             path,
             kind,
-            line: LineEditor::from(text.as_str()),
+            line: LineEditor::from(view.leaf_value(value).as_str()),
+            error: None,
         })
     }
 
@@ -297,42 +306,151 @@ impl ValueEditor {
         &mut self.line
     }
 
-    /// The change the text stands for: the field set to the value the text reads as.
-    pub fn change(&self) -> Change {
-        Change::Field {
-            path: self.path.clone(),
-            value: Some(self.kind.value(self.line.text())),
+    /// Why the text did not read as a value of the type of the field when it was last submitted,
+    /// an [`FsqError::InvalidValueText`].
+    pub fn error(&self) -> Option<&FsqError> {
+        self.error.as_ref()
+    }
+
+    /// The change the text stands for: the field set to the value the text reads as. `None` for a
+    /// text that does not read as a value of the type of the field, and [`Self::error`] says why
+    /// until the next submit.
+    pub fn submit(&mut self) -> Option<Change> {
+        match self.kind.value(self.line.text()) {
+            Ok(value) => {
+                self.error = None;
+                Some(Change::Field {
+                    path: self.path.clone(),
+                    value: Some(value),
+                })
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
         }
     }
 }
 
-/// The types of value the one-line editor edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The types of value the one-line editor edits, each read back from the text the tree shows of
+/// it.
+#[derive(Debug)]
 enum ScalarKind {
     /// A string without control characters, which the tree shows as it is.
     String,
+    Integer,
+    Double,
+    Boolean,
+    Timestamp,
+    /// A reference, shown as the path of its document from the documents root at
+    /// `documents_path`, or as the full name of a document in another database.
+    Reference {
+        documents_path: String,
+    },
+    GeoPoint,
 }
 
 impl ScalarKind {
-    /// The kind of `value` and the text an editor of it starts with, `None` for a value the
-    /// one-line editor does not edit.
-    fn of(value: &Value) -> Option<(Self, String)> {
-        match &value.value_type {
-            Some(ValueType::StringValue(text)) if !text.contains(char::is_control) => {
-                Some((Self::String, text.clone()))
-            }
-            _ => None,
-        }
+    /// The kind of `value`, `None` for a value the one-line editor does not edit. A reference
+    /// reads back from a path below `documents_path`.
+    fn of(value: &Value, documents_path: &str) -> Option<Self> {
+        let kind = match value.value_type.as_ref()? {
+            ValueType::StringValue(text) if !text.contains(char::is_control) => Self::String,
+            ValueType::IntegerValue(_) => Self::Integer,
+            ValueType::DoubleValue(_) => Self::Double,
+            ValueType::BooleanValue(_) => Self::Boolean,
+            ValueType::TimestampValue(_) => Self::Timestamp,
+            ValueType::ReferenceValue(_) => Self::Reference {
+                documents_path: documents_path.to_string(),
+            },
+            ValueType::GeoPointValue(_) => Self::GeoPoint,
+            _ => return None,
+        };
+        Some(kind)
     }
 
     /// The value of this kind that `text` reads as.
-    fn value(self, text: &str) -> Value {
+    fn value(&self, text: &str) -> FsqResult<Value> {
+        let value_type = self.value_type(text).map_err(|problem| {
+            FsqError::InvalidValueText(InvalidValueText {
+                text: text.to_string(),
+                problem,
+            })
+        })?;
+        Ok(Value {
+            value_type: Some(value_type),
+        })
+    }
+
+    /// The value of this kind that `text` reads as, without its error. Every kind but a string
+    /// reads the text without the spaces around it, which a pasted value often brings.
+    fn value_type(&self, text: &str) -> Result<ValueType, ValueTextProblem> {
+        let trimmed = text.trim();
         let value_type = match self {
             Self::String => ValueType::StringValue(text.to_string()),
+            Self::Integer => ValueType::IntegerValue(trimmed.parse()?),
+            Self::Double => ValueType::DoubleValue(trimmed.parse()?),
+            Self::Boolean => ValueType::BooleanValue(trimmed.parse()?),
+            Self::Timestamp => {
+                let instant = trimmed.parse().map_err(ValueTextProblem::Timestamp)?;
+                ValueType::TimestampValue(to_timestamp(instant))
+            }
+            Self::Reference { documents_path } => {
+                ValueType::ReferenceValue(Self::reference_name(documents_path, trimmed)?)
+            }
+            Self::GeoPoint => ValueType::GeoPointValue(trimmed.parse::<GeoPoint>()?.0),
         };
-        Value {
-            value_type: Some(value_type),
+        Ok(value_type)
+    }
+
+    /// The full name of the document `text` names, read as the tree shows a reference: a path
+    /// from the documents root at `documents_path`, or the full name of a document in another
+    /// database, which `FirestoreDb::relative_document_name` leaves whole.
+    fn reference_name(documents_path: &str, text: &str) -> Result<String, ValueTextProblem> {
+        let reference = FirestoreReference::new(text.to_string());
+        let (name, from_root) = match reference.parse() {
+            Ok(parsed) if parsed.path().split('/').count().is_multiple_of(2) => {
+                (text.to_string(), parsed.path())
+            }
+            _ => (format!("{documents_path}/{text}"), text),
+        };
+        if from_root.split('/').any(str::is_empty) {
+            return Err(ValueTextProblem::Reference("a segment is empty"));
         }
+        if !from_root.split('/').count().is_multiple_of(2) {
+            return Err(ValueTextProblem::Reference(
+                "it names a collection; a document path has an even number of segments",
+            ));
+        }
+        Ok(name)
+    }
+}
+
+/// A geopoint as the tree shows it, `(latitude, longitude)` in degrees, read with or without the
+/// parentheses.
+struct GeoPoint(LatLng);
+
+impl FromStr for GeoPoint {
+    type Err = GeoPointProblem;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let pair = text
+            .strip_prefix('(')
+            .and_then(|inside| inside.strip_suffix(')'))
+            .unwrap_or(text);
+        let (latitude, longitude) = pair.split_once(',').ok_or(GeoPointProblem::NotAPair)?;
+        let latitude: f64 = latitude.trim().parse()?;
+        let longitude: f64 = longitude.trim().parse()?;
+        if !(-90.0..=90.0).contains(&latitude) {
+            return Err(GeoPointProblem::Latitude(latitude));
+        }
+        if !(-180.0..=180.0).contains(&longitude) {
+            return Err(GeoPointProblem::Longitude(longitude));
+        }
+        Ok(Self(LatLng {
+            latitude,
+            longitude,
+        }))
     }
 }
 

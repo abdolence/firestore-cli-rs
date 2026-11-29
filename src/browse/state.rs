@@ -417,10 +417,12 @@ pub enum Message {
     FilterOnValue,
     /// Shows an earlier filter that ran, or a later one, in the filter editor.
     Recall(Recall),
-    /// Opens the one-line editor of the value under the tree cursor, when that is a string that
-    /// fits on one line, outside an array.
+    /// Opens the one-line editor of the value under the tree cursor, from the tree or from the
+    /// popup that shows the value whole, when that is a string on one line, a number, a boolean,
+    /// a timestamp, a reference or a geopoint, outside an array.
     EditValue,
-    /// Shows the change the value editor gives, to be confirmed.
+    /// Shows the change the value editor gives, to be confirmed. A text that does not read as a
+    /// value of the type of its field stays in the editor, with its error.
     SubmitValue,
     /// Closes the value editor and changes nothing.
     CancelValue,
@@ -769,6 +771,7 @@ impl Browser {
             return;
         };
         self.edit = Some(Edit::editing(document, Draft::Value(editor)));
+        self.popup = None;
     }
 
     /// Asks to confirm the delete `d` stands for. The delete of a document lists its
@@ -1015,11 +1018,16 @@ impl Browser {
         Some((document, level.tree.cursor_row(document)?))
     }
 
-    /// The editor `e` opens on the value under the tree cursor, `None` where `e` does nothing.
+    /// The editor `e` opens on the value under the tree cursor, also from the popup that shows
+    /// that value whole. `None` where `e` does nothing.
     pub fn value_editor_at_cursor(&self) -> Option<ValueEditor> {
-        match self.tree_cursor()? {
-            (_, Row::Field { path, value, .. }) => ValueEditor::new(&path, value),
-            _ => None,
+        let (_, Row::Field { path, value, .. }) = self.tree_cursor()? else {
+            return None;
+        };
+        match &self.popup {
+            Some(Popup::Value { path: shown, .. }) if *shown != path => None,
+            Some(Popup::Error(_) | Popup::Help) => None,
+            Some(Popup::Value { .. }) | None => ValueEditor::new(&path, value, &self.value_view()),
         }
     }
 
@@ -1115,9 +1123,12 @@ mod tests {
     use crate::browse::write::{
         Confirmation, Note, Precondition, Stage, ValueChange, WriteOperation,
     };
-    use crate::render::fixtures::{draft, dune, string, value, DOCUMENTS_PATH};
+    use crate::errors::{GeoPointProblem, InvalidValueText, ValueTextProblem};
+    use crate::render::fixtures::{document, draft, dune, string, value, DOCUMENTS_PATH};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue};
+    use firestore::gcloud_sdk::google::r#type::LatLng;
+    use firestore::gcloud_sdk::prost_types::Timestamp;
     use std::collections::HashMap;
 
     fn books(filter: &str) -> DocumentsQuery {
@@ -1667,6 +1678,28 @@ mod tests {
         Some(editor.line().text())
     }
 
+    /// Why the text of the value editor did not read as a value when it was last submitted.
+    fn rejection(browser: &Browser) -> Option<&ValueTextProblem> {
+        match browser.edit()?.value_editor()?.error()? {
+            FsqError::InvalidValueText(InvalidValueText { problem, .. }) => Some(problem),
+            _ => None,
+        }
+    }
+
+    fn confirmed_change(browser: &Browser) -> Option<&Change> {
+        browser.edit()?.confirmation().map(Confirmation::change)
+    }
+
+    /// A browser of `books` that has read one document, as stored at [`READ_AT`], whose field
+    /// `value` holds `value`, with the cursor on that field.
+    fn on_value(value: Value) -> Browser {
+        let held = document("held", vec![("value", value)]);
+        let mut browser = browser_of("books", "", vec![stored(held, READ_AT)]);
+        browser.update(Message::Expand);
+        point_at(&mut browser, &field_path(&["value"]));
+        browser
+    }
+
     fn map(fields: Vec<(&str, Value)>) -> Value {
         let fields = fields
             .into_iter()
@@ -1854,6 +1887,108 @@ mod tests {
 
         assert!(browser.edit().is_none());
         assert_eq!(browser.mode(), Mode::Panes);
+    }
+
+    #[test]
+    fn every_scalar_reads_back_from_the_text_the_tree_shows_it_as() {
+        let scalars = [
+            string("Dune"),
+            value(ValueType::IntegerValue(-412)),
+            value(ValueType::DoubleValue(0.1)),
+            value(ValueType::DoubleValue(f64::NEG_INFINITY)),
+            value(ValueType::DoubleValue(f64::NAN)),
+            value(ValueType::BooleanValue(false)),
+            value(ValueType::TimestampValue(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 120_000_000,
+            })),
+            value(ValueType::ReferenceValue(format!(
+                "{DOCUMENTS_PATH}/authors/herbert"
+            ))),
+            value(ValueType::ReferenceValue(
+                "projects/latestbit/databases/other-db/documents/authors/herbert".to_string(),
+            )),
+            value(ValueType::GeoPointValue(LatLng {
+                latitude: 51.5,
+                longitude: -0.12,
+            })),
+        ];
+        for scalar in scalars {
+            let mut browser = on_value(scalar.clone());
+
+            browser.update(Message::EditValue);
+            browser.update(Message::SubmitValue);
+
+            let Some(Change::Field {
+                value: read_back, ..
+            }) = confirmed_change(&browser)
+            else {
+                panic!("no change of the field for {scalar:?}")
+            };
+            let read_back = read_back.as_ref();
+            let same = match (
+                &scalar.value_type,
+                read_back.and_then(|read| read.value_type.as_ref()),
+            ) {
+                (Some(ValueType::DoubleValue(stored)), Some(ValueType::DoubleValue(read))) => {
+                    stored == read || stored.is_nan() && read.is_nan()
+                }
+                (stored, read) => stored.as_ref() == read,
+            };
+            assert!(same, "{scalar:?} read back as {read_back:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_does_not_read_as_the_type_of_its_field_stays_in_the_editor_with_its_error() {
+        let rejected = [
+            ("pages", "412.5"),
+            ("published", "14 November 2023"),
+            ("author", "authors"),
+            ("location", "(91, -0.12)"),
+        ]
+        .map(|(name, text)| {
+            let mut browser = on_field(&[name]);
+            edit_value(&mut browser, text);
+            assert_eq!(browser.mode(), Mode::ValueEditor, "{name}");
+            assert_eq!(value_editor_text(&browser), Some(text), "{name}");
+            browser
+        });
+
+        let problems = rejected.each_ref().map(rejection);
+
+        assert!(
+            matches!(
+                problems,
+                [
+                    Some(ValueTextProblem::Integer(_)),
+                    Some(ValueTextProblem::Timestamp(_)),
+                    Some(ValueTextProblem::Reference(_)),
+                    Some(ValueTextProblem::GeoPoint(GeoPointProblem::Latitude(_))),
+                ]
+            ),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_timestamp_with_an_offset_is_written_as_the_same_instant_in_utc() {
+        let mut browser = on_field(&["published"]);
+
+        edit_value(&mut browser, "2023-11-15T00:13:20+02:00");
+
+        assert_eq!(
+            confirmed_change(&browser),
+            Some(&Change::Field {
+                path: field_path(&["published"])
+                    .mask()
+                    .expect("a top-level field"),
+                value: Some(value(ValueType::TimestampValue(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                }))),
+            })
+        );
     }
 
     #[test]

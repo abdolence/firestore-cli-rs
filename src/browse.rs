@@ -142,10 +142,10 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
 }
 
 /// What `key` asks of the browser in `mode`: while the filter or a value is being edited, a typed
-/// character goes into it, a popup takes no key but Esc, Ctrl-C, and `y` and `Y`, which copy, and
-/// a confirmation no key but `y`, `e`, `n`, Esc and Ctrl-C. A letter
-/// with Ctrl is a key of its own, which does nothing unless it is bound, as Ctrl-C is. Raw mode
-/// delivers Ctrl-C as a key rather than a signal.
+/// character goes into it, a popup takes no key but Esc, Ctrl-C, `y` and `Y`, which copy, and `e`,
+/// which edits the value it shows, and a confirmation no key but `y`, `e`, `n`, Esc and Ctrl-C. A
+/// letter with Ctrl is a key of its own, which does nothing unless it is bound, as Ctrl-C is. Raw
+/// mode delivers Ctrl-C as a key rather than a signal.
 fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -162,6 +162,7 @@ fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
             KeyCode::Esc => Some(Message::ClosePopup),
             KeyCode::Char('y') if !control => Some(Message::Copy(Copied::Value)),
             KeyCode::Char('Y') if !control => Some(Message::Copy(Copied::Path)),
+            KeyCode::Char('e') if !control => Some(Message::EditValue),
             _ => None,
         },
         Mode::Confirmation => confirmation_message_for(key, control),
@@ -626,9 +627,11 @@ impl<'a> DocumentName<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
+    use crate::browse::fixtures::{books, browser_of, field_path, opened, stored, READ_AT};
     use crate::browse::state::{Load, Pane};
-    use crate::render::fixtures::{document, draft, dune};
+    use crate::browse::write::{Change, Confirmation, Edit};
+    use crate::render::fixtures::{document, draft, dune, value};
+    use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use ratatui::backend::TestBackend;
     use std::time::Duration;
 
@@ -945,6 +948,75 @@ mod tests {
         let written = press(&mut browser, &mut viewport, KeyCode::Char('y'));
 
         assert!(matches!(written, Some(Effect::Write(_))), "{written:?}");
+    }
+
+    #[test]
+    fn e_on_a_number_edits_it_as_a_number_of_the_type_of_its_field() {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        let mut changes = Vec::new();
+        for (row, typed) in [(6, "500"), (8, "4")] {
+            press(&mut browser, &mut viewport, KeyCode::Char('g'));
+            for _ in 0..row {
+                press(&mut browser, &mut viewport, KeyCode::Down);
+            }
+            press(&mut browser, &mut viewport, KeyCode::Char('e'));
+            press_with(
+                &mut browser,
+                &mut viewport,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            );
+            for typed in typed.chars() {
+                press(&mut browser, &mut viewport, KeyCode::Char(typed));
+            }
+            press(&mut browser, &mut viewport, KeyCode::Enter);
+            changes.push(
+                browser
+                    .edit()
+                    .and_then(Edit::confirmation)
+                    .map(Confirmation::change)
+                    .cloned(),
+            );
+            press(&mut browser, &mut viewport, KeyCode::Char('n'));
+        }
+
+        assert_eq!(
+            changes,
+            [
+                Some(Change::Field {
+                    path: field_path(&["pages"]).mask().expect("a top-level field"),
+                    value: Some(value(ValueType::IntegerValue(500))),
+                }),
+                Some(Change::Field {
+                    path: field_path(&["rating"]).mask().expect("a top-level field"),
+                    value: Some(value(ValueType::DoubleValue(4.0))),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn e_in_the_popup_of_a_value_opens_the_editor_on_it() {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        for _ in 0..6 {
+            press(&mut browser, &mut viewport, KeyCode::Down);
+        }
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        assert_eq!(browser.mode(), Mode::Popup);
+
+        press(&mut browser, &mut viewport, KeyCode::Char('e'));
+
+        assert_eq!(browser.mode(), Mode::ValueEditor);
+        assert!(browser.popup().is_none());
+        assert_eq!(
+            browser
+                .edit()
+                .and_then(Edit::value_editor)
+                .map(|editor| editor.line().text()),
+            Some("412")
+        );
     }
 
     #[cfg(feature = "ci-live")]

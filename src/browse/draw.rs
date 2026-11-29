@@ -408,7 +408,7 @@ impl Browser {
 
     /// How fsq's renderer writes the values of this browser's documents: without colour, which
     /// the browser adds itself, and with names and references relative to the database.
-    fn value_view(&self) -> View<'_> {
+    pub(super) fn value_view(&self) -> View<'_> {
         View {
             theme: &PLAIN_THEME,
             format: OutputFormat::Table,
@@ -735,10 +735,11 @@ fn value_style(value: &Value) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::editor::LineEdit;
+    use crate::browse::editor::{LineEdit, ValueEditor};
     use crate::browse::fixtures::{books, browser_of, opened, stored, READ_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
+    use crate::browse::write::Edit;
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1503,6 +1504,34 @@ mod tests {
         assert!(
             hints.contains("e edit") && hints.contains("n discard"),
             "{hints}"
+        );
+    }
+
+    #[test]
+    fn a_text_that_does_not_read_as_the_type_of_its_field_shows_its_error_under_the_editor() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
+        let mut screen = TestScreen::new(50, 20);
+        screen.press(&mut browser, KeyCode::Char('e'));
+        screen.press(&mut browser, KeyCode::Char('x'));
+
+        let lines = screen.press(&mut browser, KeyCode::Enter);
+
+        let error = browser
+            .edit()
+            .and_then(Edit::value_editor)
+            .and_then(ValueEditor::error)
+            .expect("the error of the text");
+        let shown = format!("error: {error}");
+        let editor = lines
+            .iter()
+            .position(|line| line.starts_with("pages = 412x"))
+            .unwrap_or_else(|| panic!("no editor in\n{}", lines.join("\n")));
+        assert_eq!(
+            lines[editor + 1..]
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            shown.split_whitespace().collect::<Vec<_>>()
         );
     }
 
