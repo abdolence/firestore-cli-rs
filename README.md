@@ -224,6 +224,8 @@ The main keys are below, and `?` in the browser lists them all:
 | `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
+| `e` | edits the string under the cursor on one line; Enter shows the change to confirm |
+| `d` | deletes the field under the cursor, or in the documents the selected document, once the change is confirmed |
 | `r` | reads the documents again |
 | `q` | quits, and in the REPL returns to the prompt; Ctrl-C does the same when nothing is loading and nothing is open |
 | `?` | lists every key in a popup |
@@ -251,6 +253,20 @@ The main keys are below, and `?` in the browser lists them all:
 
 * the last row of the tree is `subcollections`. Opening it lists the collections under the document, and opening one
   of them browses it without a filter. Esc returns to the document as it was left.
+
+**Editing**
+
+* every change shows before it is written: the path of the document and of the field, then the value before and after
+  as a line diff. `y` writes it, `e` goes back to the editor with the text as it was left, and `n` or Esc discards it;
+* `e` edits a string on one line, and Enter shows the change;
+* `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
+  deleted alone, since arrays are written whole. A deleted document leaves its subcollections, and the confirmation
+  names them;
+* a change to a field writes that field alone, and every write carries the update time the document was read with.
+  When the document changed since, Firestore refuses the write, and the browser reads the document again and shows the
+  same change over what it holds now;
+* after a write the browser shows the document as Firestore returned it, with the cursor and the open maps kept, and
+  reads nothing else again.
 
 **Copying**
 
