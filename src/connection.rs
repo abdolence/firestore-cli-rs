@@ -1,4 +1,4 @@
-use crate::errors::{is_pipeline_refusal, FsqError, FsqResult};
+use crate::errors::{is_failed_precondition, FsqError, FsqResult};
 use firestore::errors::FirestoreError;
 use firestore::{
     FirestoreDatabaseEdition, FirestoreDb, FirestoreDbOptions, FirestoreLiteralsSource,
@@ -114,7 +114,7 @@ impl PipelineProbe {
     fn of(outcome: FirestoreResult<()>) -> Self {
         match outcome {
             Ok(()) => Self::Accepted,
-            Err(error) if is_pipeline_refusal(&error) => Self::Refused,
+            Err(error) if is_failed_precondition(&error) => Self::Refused,
             Err(error) => {
                 debug!(%error, "The pipeline probe failed.");
                 Self::Failed

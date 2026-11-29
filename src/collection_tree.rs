@@ -1,7 +1,7 @@
 use crate::describe::{CollectionPath, SampleSize};
 use crate::errors::{FsqError, FsqResult, InvalidTreeDepth};
 use crate::render::{Cell, Grid, Sample};
-use crate::walk::Walk;
+use crate::walk::{Walk, COLLECTION_ID_CALLS_IN_FLIGHT};
 use firestore::{FirestoreCollectionId, FirestoreDb};
 use futures::{StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
@@ -83,10 +83,6 @@ pub struct CollectionTree {
     target: CollectionTreeTarget,
     collections: Vec<TreeCollection>,
 }
-
-/// How many ListCollectionIds calls of one sample run at once; each is a round trip, and a
-/// sample can be hundreds of documents.
-const COLLECTION_ID_CALLS_IN_FLIGHT: usize = 8;
 
 /// A collection by its path with `*`, and every collection of that path whose documents the
 /// next level is sampled from.

@@ -8,7 +8,7 @@ collection browser, and a scripting mode with JSON output. It is built on the
 query format of the Enterprise edition. The SQL dialect is documented in the
 [firestore book](https://firestore-rust.abdolence.dev).
 
-![fsq REPL: SELECT, UPDATE, describing a collection, listing subcollections, browsing and generating Rust code](media/fsq-demo.webp)
+![fsq REPL: SELECT, UPDATE, describing a collection, listing subcollections, browsing, editing a value and generating Rust code](media/fsq-demo.webp)
 
 * **SQL REPL:** highlighting, completion of collections and fields, statements across several lines and a history,
   see [The REPL](#the-repl);
@@ -224,6 +224,12 @@ The main keys are below, and `?` in the browser lists them all:
 | `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
+| `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
+| `E` | edits the value under the cursor, or in the popup of a value, in `$VISUAL` or `$EDITOR` as tagged JSON |
+| `d` | deletes the field under the cursor, or in the popup of a value, or in the documents the selected document, once the change is confirmed; `R` at the confirmation also deletes every document under it |
+| `a` | adds a field next to the one under the cursor or in the popup of its value, or inside the open map under it or the map of a popup: its name, its type, then its value, once the change is confirmed |
+| `n` | in the documents, creates a document in `$VISUAL` or `$EDITOR`, once the change is confirmed |
+| `D` | in the documents, copies the selected document under a new ID, once the change is confirmed |
 | `r` | reads the documents again |
 | `q` | quits, and in the REPL returns to the prompt; Ctrl-C does the same when nothing is loading and nothing is open |
 | `?` | lists every key in a popup |
@@ -251,6 +257,80 @@ The main keys are below, and `?` in the browser lists them all:
 
 * the last row of the tree is `subcollections`. Opening it lists the collections under the document, and opening one
   of them browses it without a filter. Esc returns to the document as it was left.
+
+**Editing**
+
+* every change shows before it is written: the path of the document and of the field, then the value before and after
+  as a line diff. `y` writes it, `e` goes back to the editor with the text as it was left, and `n` or Esc discards it.
+  When the two values differ only in type, or in what the diff does not show, such as spaces at the end of a string,
+  the diff is of their tagged JSON, which names the type;
+* `e` edits a string, a number, a boolean, a timestamp, a reference or a geopoint on one line, from the tree or from
+  the popup of the value. The editor opens with the value as the tree shows it, and the text keeps the type of the
+  field: `4` in a double field writes the double `4.0`. Enter shows the change, and a text that reads as the value the
+  field holds closes the editor and writes nothing;
+* an integer is an int64, and a double also takes `NaN`, `inf` and `-inf`, or `Infinity`. A timestamp is RFC 3339 with
+  any offset, such as `2023-11-15T00:13:20+02:00`, and is stored in UTC. A reference is the path of a document from
+  the root of the database, such as `authors/herbert`, and a geopoint is `(latitude, longitude)` in degrees;
+* a text that does not read as a value of the type of the field shows its error under the editor, which stays open
+  with the text;
+* `e` on a map, an array, bytes or a string over several lines opens `$VISUAL`, else `$EDITOR`, else `vi`, on a
+  temporary file that holds the value, and the browser comes back as it was left once the editor exits. A string is
+  its text, bytes are the hex dump the popup shows, and any other value is the tagged JSON `y` copies. When a hex dump
+  is read back, whitespace is left out, and so is the offset that starts a line, eight hex digits and two spaces as the
+  dump writes it. Eight digits typed without the two spaces are four bytes, and so is an offset left alone on its line
+  once an editor strips the spaces after it: delete the line whole with its bytes;
+* `e` on an element of an array edits the whole array. `e` does nothing on a null;
+* `E` edits any value as tagged JSON, which names the type, so `{"$int": "5"}` in place of a string writes an
+  integer and `null` writes a null;
+* `e` in the documents edits the selected document as the tagged JSON document `fsq export` writes, `__name__`
+  included, and the write replaces the whole document. A changed `__name__` is refused, since an edit keeps the ID, and
+  `D` copies a document under a new one;
+* a file that does not read shows its error. `e` opens the editor again on the text as it was saved, and `n` discards
+  it. A file that reads as the value the document holds, or an editor that exits with an error, such as `:cq` in Vim,
+  writes nothing. An editor that returns at once, such as `code` without `--wait`, reads back the file as it opened,
+  so nothing is written;
+* `n` in the documents opens `$VISUAL` or `$EDITOR` on a new document of the collection on show, a subcollection
+  included: `{"__name__": "books/"}`, with no fields. The ID goes after the `/`. A `__name__` left as the collection
+  path and a `/`, left empty or left out, gives the document a new UUID v7, which the confirmation shows in the path
+  before the write. A `__name__` in another collection, or deeper down, is refused;
+* `D` in the documents opens the same editor on the fields of the selected document, with `__name__` left for a new
+  ID. A file saved as it opened writes the copy, while the `n` template saved as it opened writes nothing;
+* a new document is written only while no document has its name, so it never replaces one. When the ID is taken,
+  nothing is written, and `e` goes back to the editor with the text as it was left. The confirmation shows no value
+  before the change;
+* after the write the new document shows under the cursor and takes the selection, or takes the place of a row of the
+  same name, and its tree is marked "new, may not match the filter" until `r` reads the documents again;
+* `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
+  deleted alone, since arrays are written whole. `y` deletes the document alone and leaves its subcollections, which
+  the confirmation names. When the document has subcollections, `R` also deletes every document under it, at any
+  depth;
+* a delete with `R` is not atomic. It deletes the documents under the document in batches of 500, each document after
+  the documents under it, and the document itself last, with the update time it was read with. The documents under a
+  document that does not exist go too. The confirmation counts the documents deleted as it goes, and Ctrl-C stops the
+  delete once the batch in flight is answered. A second Ctrl-C stops waiting for that batch;
+* a delete with `R` first reads the document. When it changed since it was read, nothing is deleted, and the
+  confirmation shows the delete over what the document holds now, as after a stale write;
+* a delete with `R` that stops or fails keeps the document, and the confirmation shows how many documents under it were
+  deleted. A stop leaves no document under one that was deleted, and `n` closes the confirmation. After a second Ctrl-C
+  the batch in flight may still delete documents, the document itself among them, and `r` shows what stays;
+* `a` adds a field next to the one under the cursor or in the popup of its value, or inside the open map under the
+  cursor or the map of a popup. On
+  the `subcollections` row it adds a top-level field, so a document without fields gets its first one there. In an
+  array `a` does nothing, since arrays are written whole;
+* a new field asks for its name, then for its type from a list of string, integer, double, boolean, timestamp, null,
+  map, array, reference, geopoint and bytes, then for its value. An empty name is refused, and so is the name of a
+  field beside it. A name such as `first name` needs no quotes;
+* a string, a number, a boolean, a timestamp, a reference or a geopoint opens the value editor with no text, and bytes
+  open `$VISUAL` or `$EDITOR` on an empty file, which saved empty writes empty bytes. A null, a map and an array go
+  straight to the confirmation, the map and the array empty;
+* Esc at the name, the type or the value drops the new field and writes nothing. The confirmation shows no value before
+  the change;
+* a change to a field writes that field alone, and every write carries the update time the document was read with.
+  When the document changed since, Firestore refuses the write, and the browser reads the document again and shows the
+  same change over what it holds now. When it was deleted since, a change to a field is not written, and `e` still
+  opens its text, while an edit of the whole document creates the document again;
+* after a write the browser shows the document as Firestore returned it, with the cursor and the open maps kept, and
+  reads nothing else again.
 
 **Copying**
 

@@ -4,15 +4,20 @@
 
 mod draw;
 mod editor;
+mod external;
 #[cfg(test)]
 mod fixtures;
+mod hex;
 mod matching;
+mod new_field;
+mod recursive;
 mod state;
 mod tree;
+mod write;
 
 use crate::connection::Connection;
 use crate::describe::CollectionPath;
-use crate::errors::{is_pipeline_refusal, FsqError, FsqResult};
+use crate::errors::{is_existing_document, is_failed_precondition, FsqError, FsqResult};
 use crate::render::ANIMATION_TICK;
 use crate::walk::Walk;
 use crossterm::clipboard::CopyToClipboard;
@@ -24,8 +29,10 @@ use crossterm::execute;
 use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use draw::Viewport;
 pub use editor::FilterHistory;
-use editor::{Edit, Recall};
+use editor::{LineEdit, Recall};
+use external::{EditorCommand, EditorFile, EditorOutcome};
 use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreSqlOptions};
+use futures::channel::mpsc::{self, UnboundedReceiver};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
@@ -37,9 +44,10 @@ use state::{
 use std::future::Future;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
+use write::{DocumentWrite, RecursiveDelete, RecursiveOutcome, WriteOperation, WriteOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct BrowseTarget {
@@ -88,8 +96,20 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
             Some(Effect::ListSubcollections { request, document }) => {
                 calls.list_subcollections(db, request, document)
             }
+            Some(Effect::Write(write)) => calls.write(db, write),
+            Some(Effect::DeleteRecursively(delete)) => calls.delete_recursively(db, delete),
+            Some(Effect::ReadDocument { request, document }) => {
+                calls.read_document(db, request, document)
+            }
+            Some(Effect::OpenEditor(file)) => {
+                let outcome;
+                (screen, outcome) = screen.hand_over(&file)?;
+                effect = browser.update(Message::EditorClosed(outcome));
+                continue;
+            }
             Some(Effect::Copy { text, .. }) => screen.copy(&text)?,
             Some(Effect::Cancel) => calls.cancel(),
+            Some(Effect::AbandonRecursiveDelete) => calls.recursive = None,
             Some(Effect::Quit) => return Ok(()),
             None => {}
         }
@@ -113,13 +133,15 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
     }
 }
 
-/// Takes `key`: while a popup is open, a move scrolls its text, and any other key goes to the
-/// browser as the message it stands for. The note of a copy shows until the next key.
+/// Takes `key`: while a box is open over the panes, a move scrolls its text, and any other key
+/// goes to the browser as the message it stands for. The note of a copy shows until the next key.
 fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
     viewport.copied = None;
     let mode = browser.mode();
     let page_rows = viewport.page_rows();
-    if let (Mode::Popup, Some(movement)) = (mode, movement_for(key, page_rows)) {
+    if let (Mode::Popup | Mode::Confirmation | Mode::ExternalEditor, Some(movement)) =
+        (mode, movement_for(key, page_rows))
+    {
         viewport.scroll_popup(movement);
         return None;
     }
@@ -130,17 +152,20 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
     effect
 }
 
-/// What `key` asks of the browser in `mode`: while the filter is being edited, a typed character
-/// goes into it, and a popup takes no key but Esc, Ctrl-C, and `y` and `Y`, which copy. A letter
-/// with Ctrl is a key of its own, which does nothing unless it is bound, as Ctrl-C is. Raw mode
-/// delivers Ctrl-C as a key rather than a signal.
+/// What `key` asks of the browser in `mode`. A letter with Ctrl is a key of its own, which does
+/// nothing unless it is bound, as Ctrl-C is. Raw mode delivers Ctrl-C as a key rather than a
+/// signal.
 fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let boxed = matches!(
+        mode,
+        Mode::Popup | Mode::Confirmation | Mode::ExternalEditor | Mode::FieldType
+    );
     match key.code {
         KeyCode::Char('c') if control => return Some(Message::Interrupt),
         // Ctrl-G rather than a letter, which the filter editor would take as text. less and vim
-        // show what they know about the file on Ctrl-G.
-        KeyCode::Char('g') if control && mode != Mode::Popup => return Some(Message::ShowError),
+        // show what they know about the file on Ctrl-G. A box shows its own error.
+        KeyCode::Char('g') if control && !boxed => return Some(Message::ShowError),
         _ => {}
     }
     match mode {
@@ -148,31 +173,85 @@ fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
             KeyCode::Esc => Some(Message::ClosePopup),
             KeyCode::Char('y') if !control => Some(Message::Copy(Copied::Value)),
             KeyCode::Char('Y') if !control => Some(Message::Copy(Copied::Path)),
+            KeyCode::Char('e') if !control => Some(Message::EditValue),
+            KeyCode::Char('E') if !control => Some(Message::EditExternally),
+            KeyCode::Char('a') if !control => Some(Message::AddField),
+            KeyCode::Char('d') if !control => Some(Message::Delete),
             _ => None,
         },
+        Mode::Confirmation | Mode::ExternalEditor => confirmation_message_for(key, control),
         Mode::FilterEditor => filter_message_for(key, control),
+        Mode::ValueEditor => value_message_for(key, control),
+        Mode::FieldName => field_name_message_for(key, control),
+        Mode::FieldType => field_type_message_for(key, page_rows),
         Mode::Panes => pane_message_for(key, control, page_rows),
     }
 }
 
+fn field_name_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::SubmitFieldName),
+        KeyCode::Esc => Some(Message::CancelNewField),
+        _ => line_edit_for(key, control).map(Message::Edit),
+    }
+}
+
+fn field_type_message_for(key: KeyEvent, page_rows: usize) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::PickFieldType),
+        KeyCode::Esc => Some(Message::CancelNewField),
+        _ => movement_for(key, page_rows).map(Message::Move),
+    }
+}
+
 fn filter_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::RunFilter),
+        KeyCode::Esc => Some(Message::CancelFilter),
+        KeyCode::Up => Some(Message::Recall(Recall::Older)),
+        KeyCode::Down => Some(Message::Recall(Recall::Newer)),
+        _ => line_edit_for(key, control).map(Message::Edit),
+    }
+}
+
+fn value_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::SubmitValue),
+        KeyCode::Esc => Some(Message::CancelValue),
+        _ => line_edit_for(key, control).map(Message::Edit),
+    }
+}
+
+/// The edit of the line being typed that `key` asks for, in either editor.
+fn line_edit_for(key: KeyEvent, control: bool) -> Option<LineEdit> {
     let edit = match key.code {
-        KeyCode::Enter => return Some(Message::RunFilter),
-        KeyCode::Esc => return Some(Message::CancelFilter),
-        KeyCode::Up => return Some(Message::Recall(Recall::Older)),
-        KeyCode::Down => return Some(Message::Recall(Recall::Newer)),
-        KeyCode::Char('w') if control => Edit::DeleteWordBefore,
-        KeyCode::Char('u') if control => Edit::DeleteToStart,
-        KeyCode::Char(typed) if !control => Edit::Insert(typed),
-        KeyCode::Backspace => Edit::DeleteBefore,
-        KeyCode::Delete => Edit::DeleteAfter,
-        KeyCode::Left => Edit::Left,
-        KeyCode::Right => Edit::Right,
-        KeyCode::Home => Edit::Start,
-        KeyCode::End => Edit::End,
+        KeyCode::Char('w') if control => LineEdit::DeleteWordBefore,
+        KeyCode::Char('u') if control => LineEdit::DeleteToStart,
+        KeyCode::Char(typed) if !control => LineEdit::Insert(typed),
+        KeyCode::Backspace => LineEdit::DeleteBefore,
+        KeyCode::Delete => LineEdit::DeleteAfter,
+        KeyCode::Left => LineEdit::Left,
+        KeyCode::Right => LineEdit::Right,
+        KeyCode::Home => LineEdit::Start,
+        KeyCode::End => LineEdit::End,
         _ => return None,
     };
-    Some(Message::Edit(edit))
+    Some(edit)
+}
+
+/// What `key` asks of a confirmation: `y` writes, `R` deletes a document with everything under
+/// it, `e` edits again, and `n` or Esc discards. A text the external editor saved that did not
+/// read takes the same keys, and has nothing for `y` and `R` to write.
+fn confirmation_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Esc => Some(Message::Discard),
+        KeyCode::Char(_) if control => None,
+        KeyCode::Char('y') => Some(Message::Confirm),
+        KeyCode::Char('R') => Some(Message::ConfirmRecursive),
+        KeyCode::Char('e') => Some(Message::EditAgain),
+        KeyCode::Char('n') => Some(Message::Discard),
+        _ => None,
+    }
 }
 
 fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Message> {
@@ -188,6 +267,12 @@ fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Me
         KeyCode::Tab | KeyCode::BackTab => Message::SwitchPane,
         KeyCode::Char('/') => Message::EditFilter,
         KeyCode::Char('f') => Message::FilterOnValue,
+        KeyCode::Char('e') => Message::EditValue,
+        KeyCode::Char('E') => Message::EditExternally,
+        KeyCode::Char('d') => Message::Delete,
+        KeyCode::Char('a') => Message::AddField,
+        KeyCode::Char('n') => Message::NewDocument,
+        KeyCode::Char('D') => Message::DuplicateDocument,
         KeyCode::Char('y') => Message::Copy(Copied::Value),
         KeyCode::Char('Y') => Message::Copy(Copied::Path),
         KeyCode::Char('r') => Message::Reload,
@@ -329,6 +414,30 @@ impl Screen {
         )
     }
 
+    /// Runs the editor the environment names on `file`, which has the terminal until it exits,
+    /// then takes the terminal back. A variable that does not split into words is the outcome,
+    /// before the terminal is handed over.
+    fn hand_over(self, file: &EditorFile) -> FsqResult<(Self, FsqResult<EditorOutcome>)> {
+        let command = match EditorCommand::from_environment(|name| std::env::var(name).ok()) {
+            Ok(command) => command,
+            Err(error) => return Ok((self, Err(error))),
+        };
+        // A listener of SIGINT takes the place of its default action, ending the process, for the
+        // rest of the process, so that a Ctrl-C an editor leaves to the terminal does not end
+        // fsq. It has to listen before the screen leaves raw mode, where Ctrl-C becomes the
+        // signal.
+        #[cfg(unix)]
+        let _interrupts =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        #[cfg(windows)]
+        let _interrupts = tokio::signal::windows::ctrl_c()?;
+        // The editor takes the terminal as a shell hands it over: off the alternate screen, out
+        // of raw mode, and with no reader of crossterm's left to take its keys.
+        drop(self);
+        let outcome = tokio::task::block_in_place(|| command.edit(file));
+        Ok((Self::enter()?, outcome))
+    }
+
     fn restore() {
         // ratatui's restore leaves bracketed paste on. A terminal that cannot take this fails
         // that restore too, which reports the error.
@@ -356,12 +465,15 @@ impl Drop for Screen {
     }
 }
 
-/// The Firestore calls the browser waits for. A query replaces the query before it, and a
-/// listing the listing before it, since the browser only waits for the latest of each.
+/// The Firestore calls the browser waits for. A call replaces the call of its kind before it,
+/// since the browser only waits for the latest of each.
 #[derive(Default)]
 struct Calls {
     query: Option<Call<Vec<FirestoreDocument>>>,
     listing: Option<Call<Vec<FirestoreCollectionId>>>,
+    write: Option<Call<WriteOutcome>>,
+    recursive: Option<RecursiveCall>,
+    read: Option<Call<Option<FirestoreDocument>>>,
 }
 
 impl Calls {
@@ -379,9 +491,48 @@ impl Calls {
         }));
     }
 
+    fn write(&mut self, db: &FirestoreDb, write: DocumentWrite) {
+        let db = db.clone();
+        self.write = Some(Call::spawn(
+            write.request,
+            async move { write.send(&db).await },
+        ));
+    }
+
+    fn delete_recursively(&mut self, db: &FirestoreDb, delete: RecursiveDelete) {
+        let db = db.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (counts, progress) = mpsc::unbounded();
+        let stopped = Arc::clone(&stop);
+        let call = Call::spawn(delete.request, async move {
+            let count = |deleted| {
+                // Fails only once the browser dropped the receiver, and with it the call.
+                let _ = counts.unbounded_send(deleted);
+            };
+            Ok(delete.run(&db, &stopped, count).await)
+        });
+        self.recursive = Some(RecursiveCall {
+            call,
+            progress,
+            stop,
+        });
+    }
+
+    fn read_document(&mut self, db: &FirestoreDb, request: RequestId, document: String) {
+        let db = db.clone();
+        self.read = Some(Call::spawn(request, async move {
+            read_document(&db, &document).await
+        }));
+    }
+
     fn cancel(&mut self) {
         self.query = None;
         self.listing = None;
+        self.write = None;
+        self.read = None;
+        if let Some(recursive) = &self.recursive {
+            recursive.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The answer of the first pending call to end, which never comes while none is pending.
@@ -392,6 +543,13 @@ impl Calls {
             }
             (request, outcome) = Call::ended(&mut self.listing) => {
                 Message::SubcollectionsListed { request, outcome }
+            }
+            (request, outcome) = Call::ended(&mut self.write) => {
+                Message::Written { request, outcome }
+            }
+            message = RecursiveCall::answer(&mut self.recursive) => message,
+            (request, outcome) = Call::ended(&mut self.read) => {
+                Message::DocumentRead { request, outcome }
             }
         }
     }
@@ -416,19 +574,50 @@ impl<T: Send + 'static> Call<T> {
 }
 
 impl<T> Call<T> {
-    /// Waits for the call in `slot` to end and empties the slot. A call that panicked fails with
-    /// [`FsqError::CallPanicked`]. Never ends while the slot is empty.
+    /// Waits for the call in `slot` to end and empties the slot. Never ends while the slot is
+    /// empty.
     async fn ended(slot: &mut Option<Self>) -> (RequestId, FsqResult<T>) {
         let Some(call) = slot else {
             return std::future::pending().await;
         };
-        let joined = (&mut call.task).await;
+        let outcome = call.outcome().await;
         let request = call.request;
         *slot = None;
-        (
-            request,
-            joined.unwrap_or_else(|error| Err(FsqError::CallPanicked(error))),
-        )
+        (request, outcome)
+    }
+
+    /// Waits for the call to end. A call that panicked fails with [`FsqError::CallPanicked`].
+    async fn outcome(&mut self) -> FsqResult<T> {
+        (&mut self.task)
+            .await
+            .unwrap_or_else(|error| Err(FsqError::CallPanicked(error)))
+    }
+}
+
+/// A recursive delete the browser waits for, with the counts of documents it reports as it goes
+/// and the flag that stops it between two requests. Dropping it aborts the delete at once, even
+/// with a request in flight, whose deletes may still reach Firestore.
+struct RecursiveCall {
+    call: Call<RecursiveOutcome>,
+    progress: UnboundedReceiver<usize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RecursiveCall {
+    /// The next count the delete in `slot` reports, and once they are all taken, how it ended,
+    /// which empties the slot. Never ends while the slot is empty.
+    async fn answer(slot: &mut Option<Self>) -> Message {
+        let Some(recursive) = slot else {
+            return std::future::pending().await;
+        };
+        let request = recursive.call.request;
+        // The delete holds the sender until it ends, so the counts run out only then.
+        if let Some(deleted) = recursive.progress.next().await {
+            return Message::RecursiveProgress { request, deleted };
+        }
+        let outcome = recursive.call.outcome().await;
+        *slot = None;
+        Message::RecursivelyDeleted { request, outcome }
     }
 }
 
@@ -449,7 +638,7 @@ impl DocumentsQuery {
             .query()
             .await;
         match outcome {
-            Err(error) if self.filter.is_empty() && is_pipeline_refusal(&error) => {
+            Err(error) if self.filter.is_empty() && is_failed_precondition(&error) => {
                 Walk::new(db)
                     .first_documents(&self.collection, BROWSE_DOCUMENT_LIMIT)
                     .await
@@ -459,12 +648,101 @@ impl DocumentsQuery {
     }
 }
 
+impl DocumentWrite {
+    /// Sends the write. A precondition that does not hold is the outcome [`WriteOutcome::Stale`],
+    /// not a failure.
+    async fn send(self, db: &FirestoreDb) -> FsqResult<WriteOutcome> {
+        let name = DocumentName::split(&self.document);
+        let precondition = self.precondition;
+        let sent = match self.operation {
+            WriteOperation::Update { fields, mask } => {
+                let update = db.fluent().update();
+                let update = match mask {
+                    Some(mask) => update.fields([mask.to_string()]),
+                    None => update,
+                };
+                let document = FirestoreDocument {
+                    name: self.document.clone(),
+                    fields,
+                    create_time: None,
+                    update_time: None,
+                };
+                update
+                    .in_col(name.collection_id)
+                    .precondition(precondition)
+                    .document(document)
+                    .execute()
+                    .await
+                    .map(WriteOutcome::Written)
+            }
+            WriteOperation::Delete => db
+                .fluent()
+                .delete()
+                .from(name.collection_id)
+                .parent(name.parent)
+                .precondition(precondition)
+                .document_id(name.document_id)
+                .execute()
+                .await
+                .map(|()| WriteOutcome::Deleted),
+        };
+        match sent {
+            Err(error) if is_failed_precondition(&error) || is_existing_document(&error) => {
+                Ok(WriteOutcome::Stale)
+            }
+            sent => Ok(sent?),
+        }
+    }
+}
+
+/// The document named `document`, a full resource name, as stored now, `None` when it does not
+/// exist.
+async fn read_document(db: &FirestoreDb, document: &str) -> FsqResult<Option<FirestoreDocument>> {
+    let name = DocumentName::split(document);
+    Ok(db
+        .fluent()
+        .select()
+        .by_id_in(name.collection_id)
+        .parent(name.parent)
+        .one(name.document_id)
+        .await?)
+}
+
+/// The full resource name of a document, in the parts the firestore crate's calls take it in.
+struct DocumentName<'a> {
+    /// The documents path of the database, or the full resource name of the document the
+    /// collection is under.
+    parent: &'a str,
+    collection_id: &'a str,
+    document_id: &'a str,
+}
+
+impl<'a> DocumentName<'a> {
+    fn split(name: &'a str) -> Self {
+        let (collection, document_id) = name
+            .rsplit_once('/')
+            .expect("Firestore names a document <parent>/<collection ID>/<document ID>");
+        let (parent, collection_id) = collection
+            .rsplit_once('/')
+            .expect("Firestore names a document <parent>/<collection ID>/<document ID>");
+        Self {
+            parent,
+            collection_id,
+            document_id,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::fixtures::{books, browser_of, opened};
+    use crate::browse::fixtures::{books, browser_of, field_path, opened, save, stored, READ_AT};
+    #[cfg(feature = "ci-live")]
+    use crate::browse::fixtures::{live_collection, point_at};
     use crate::browse::state::{Load, Pane};
-    use crate::render::fixtures::{document, draft, dune};
+    use crate::browse::write::{Change, Confirmation, Edit};
+    use crate::render::fixtures::{document, draft, dune, value};
+    use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use ratatui::backend::TestBackend;
     use std::time::Duration;
 
@@ -625,7 +903,7 @@ mod tests {
         }
 
         assert_eq!(
-            browser.filter_editor().map(|editor| editor.text()),
+            browser.filter_editor().map(|editor| editor.line().text()),
             Some("gG r?qjlyYf")
         );
         assert_eq!(selected(&browser), 0);
@@ -724,7 +1002,7 @@ mod tests {
         press(&mut browser, &mut viewport, KeyCode::Char('f'));
 
         assert_eq!(
-            browser.filter_editor().map(|editor| editor.text()),
+            browser.filter_editor().map(|editor| editor.line().text()),
             Some("WHERE pages = 412")
         );
     }
@@ -738,7 +1016,7 @@ mod tests {
         let (mut browser, query) = opened("books", "");
         let mut calls = Calls {
             query: Some(Call::spawn(query.request, panicking_query())),
-            listing: None,
+            ..Calls::default()
         };
 
         let answer = tokio::time::timeout(Duration::from_secs(5), calls.answer())
@@ -753,5 +1031,581 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn e_d_y_n_and_esc_edit_delete_write_and_discard() {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        press(&mut browser, &mut viewport, KeyCode::Char('G'));
+        press(&mut browser, &mut viewport, KeyCode::Up);
+        press(&mut browser, &mut viewport, KeyCode::Char('e'));
+        assert_eq!(browser.mode(), Mode::ValueEditor);
+        press(&mut browser, &mut viewport, KeyCode::Char('!'));
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        assert_eq!(browser.mode(), Mode::Confirmation);
+        press(&mut browser, &mut viewport, KeyCode::Char('e'));
+        assert_eq!(browser.mode(), Mode::ValueEditor);
+        press(&mut browser, &mut viewport, KeyCode::Esc);
+        assert_eq!(browser.mode(), Mode::Panes);
+
+        for discard in [KeyCode::Char('n'), KeyCode::Esc] {
+            press(&mut browser, &mut viewport, KeyCode::Char('d'));
+            assert_eq!(browser.mode(), Mode::Confirmation);
+            assert_eq!(press(&mut browser, &mut viewport, discard), None);
+            assert_eq!(browser.mode(), Mode::Panes);
+        }
+        press(&mut browser, &mut viewport, KeyCode::Char('d'));
+        let written = press(&mut browser, &mut viewport, KeyCode::Char('y'));
+
+        assert!(matches!(written, Some(Effect::Write(_))), "{written:?}");
+    }
+
+    #[test]
+    fn e_on_a_number_edits_it_as_a_number_of_the_type_of_its_field() {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        let mut changes = Vec::new();
+        for (row, typed) in [(6, "500"), (8, "4")] {
+            press(&mut browser, &mut viewport, KeyCode::Char('g'));
+            for _ in 0..row {
+                press(&mut browser, &mut viewport, KeyCode::Down);
+            }
+            press(&mut browser, &mut viewport, KeyCode::Char('e'));
+            press_with(
+                &mut browser,
+                &mut viewport,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            );
+            for typed in typed.chars() {
+                press(&mut browser, &mut viewport, KeyCode::Char(typed));
+            }
+            press(&mut browser, &mut viewport, KeyCode::Enter);
+            changes.push(
+                browser
+                    .edit()
+                    .and_then(Edit::confirmation)
+                    .map(Confirmation::change)
+                    .cloned(),
+            );
+            press(&mut browser, &mut viewport, KeyCode::Char('n'));
+        }
+
+        assert_eq!(
+            changes,
+            [
+                Some(Change::Field {
+                    path: field_path(&["pages"]).mask().expect("a top-level field"),
+                    value: Some(value(ValueType::IntegerValue(500))),
+                }),
+                Some(Change::Field {
+                    path: field_path(&["rating"]).mask().expect("a top-level field"),
+                    value: Some(value(ValueType::DoubleValue(4.0))),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn e_in_the_popup_of_a_value_opens_the_editor_on_it() {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        for _ in 0..6 {
+            press(&mut browser, &mut viewport, KeyCode::Down);
+        }
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        assert_eq!(browser.mode(), Mode::Popup);
+
+        press(&mut browser, &mut viewport, KeyCode::Char('e'));
+
+        assert_eq!(browser.mode(), Mode::ValueEditor);
+        assert!(browser.popup().is_none());
+        assert_eq!(
+            browser
+                .edit()
+                .and_then(Edit::value_editor)
+                .map(|editor| editor.line().text()),
+            Some("412")
+        );
+    }
+
+    #[test]
+    fn d_in_the_popup_of_a_value_asks_to_delete_its_field() {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        for _ in 0..6 {
+            press(&mut browser, &mut viewport, KeyCode::Down);
+        }
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+
+        press(&mut browser, &mut viewport, KeyCode::Char('d'));
+
+        assert_eq!(browser.mode(), Mode::Confirmation);
+        assert!(browser.popup().is_none());
+        assert_eq!(
+            browser
+                .edit()
+                .and_then(Edit::confirmation)
+                .map(Confirmation::change),
+            Some(&Change::Field {
+                path: field_path(&["pages"]).mask().expect("a top-level field"),
+                value: None,
+            })
+        );
+    }
+
+    fn opens_the_editor(effect: Option<Effect>) -> bool {
+        matches!(effect, Some(Effect::OpenEditor(_)))
+    }
+
+    #[test]
+    fn shift_e_opens_the_external_editor_from_the_tree_and_the_popup_and_e_and_n_answer_its_error()
+    {
+        let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+
+        assert!(opens_the_editor(press(
+            &mut browser,
+            &mut viewport,
+            KeyCode::Char('E')
+        )));
+        save(&mut browser, "{");
+        assert_eq!(browser.mode(), Mode::ExternalEditor);
+        assert!(opens_the_editor(press(
+            &mut browser,
+            &mut viewport,
+            KeyCode::Char('e')
+        )));
+        save(&mut browser, "{");
+        press(&mut browser, &mut viewport, KeyCode::Char('n'));
+        assert_eq!(browser.mode(), Mode::Panes);
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        press(&mut browser, &mut viewport, KeyCode::Enter);
+        assert_eq!(browser.mode(), Mode::Popup);
+
+        let from_popup = press(&mut browser, &mut viewport, KeyCode::Char('E'));
+
+        assert!(opens_the_editor(from_popup));
+        assert!(browser.popup().is_none());
+    }
+
+    #[test]
+    fn esc_at_each_step_of_a_new_field_writes_nothing() {
+        let name = [KeyCode::Char('a')];
+        let field_type = [KeyCode::Char('a'), KeyCode::Char('n'), KeyCode::Enter];
+        let integer = [&field_type[..], &[KeyCode::Down, KeyCode::Enter]].concat();
+        let confirmation = [&integer[..], &[KeyCode::Char('7'), KeyCode::Enter]].concat();
+        let steps = [
+            (&name[..], Mode::FieldName),
+            (&field_type[..], Mode::FieldType),
+            (&integer[..], Mode::ValueEditor),
+            (&confirmation[..], Mode::Confirmation),
+        ];
+
+        for (keys, step) in steps {
+            let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+            press(&mut browser, &mut viewport, KeyCode::Tab);
+            let effects: Vec<_> = keys
+                .iter()
+                .map(|key| press(&mut browser, &mut viewport, *key))
+                .collect();
+            let reached = browser.mode();
+
+            let escaped = press(&mut browser, &mut viewport, KeyCode::Esc);
+
+            assert_eq!(reached, step);
+            assert!(effects.iter().all(Option::is_none), "{step:?}: {effects:?}");
+            assert_eq!(escaped, None, "{step:?}");
+            assert_eq!(browser.mode(), Mode::Panes, "{step:?}");
+            assert!(browser.edit().is_none() && browser.new_field().is_none());
+        }
+    }
+
+    #[test]
+    fn shift_r_at_the_delete_of_a_document_deletes_it_recursively_only_with_subcollections() {
+        for (collection_ids, recursive) in [(Vec::new(), false), (vec!["orders"], true)] {
+            let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
+            let Some(Effect::ListSubcollections { request, .. }) =
+                press(&mut browser, &mut viewport, KeyCode::Char('d'))
+            else {
+                panic!("no listing")
+            };
+            browser.update(Message::SubcollectionsListed {
+                request,
+                outcome: Ok(collection_ids
+                    .iter()
+                    .map(|id| id.parse().expect("a collection ID"))
+                    .collect()),
+            });
+
+            let effect = press_with(
+                &mut browser,
+                &mut viewport,
+                KeyCode::Char('R'),
+                KeyModifiers::SHIFT,
+            );
+
+            assert_eq!(
+                matches!(effect, Some(Effect::DeleteRecursively(_))),
+                recursive,
+                "{collection_ids:?}: {effect:?}"
+            );
+            assert_eq!(browser.mode(), Mode::Confirmation);
+        }
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_write_over_a_document_changed_since_it_was_read_is_stale_and_writes_nothing() {
+        use crate::browse::fixtures::field_path;
+        use crate::browse::write::{Change, Edit};
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("stale").await;
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let dune = |title: &str| FirestoreDocument {
+            name: name.clone(),
+            fields: [
+                ("title".to_string(), string(title)),
+                ("pages".to_string(), string("412")),
+            ]
+            .into(),
+            create_time: None,
+            update_time: None,
+        };
+        db.fluent()
+            .update()
+            .in_col(&collection)
+            .document(dune("Dune"))
+            .execute()
+            .await
+            .expect("the document is written");
+        let browsed = DocumentsQuery {
+            request: RequestId::default(),
+            collection: collection.parse().expect("a collection path"),
+            filter: FilterTail::default(),
+        };
+        let read = browsed.documents(&db).await.expect("the browser's read");
+        db.fluent()
+            .update()
+            .fields(["title"])
+            .in_col(&collection)
+            .document(dune("Dune Messiah"))
+            .execute()
+            .await
+            .expect("the document changes after the read");
+        let delete_pages = Change::Field {
+            path: field_path(&["pages"]).mask().expect("a top-level field"),
+            value: None,
+        };
+
+        let mut edit = Edit::confirming(&read[0], delete_pages);
+        let stale = edit.write(RequestId::default()).expect("a write");
+        let stale = stale.send(&db).await;
+        let unchanged = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("the document is deleted");
+
+        assert!(matches!(stale, Ok(WriteOutcome::Stale)), "{stale:?}");
+        let unchanged = unchanged.expect("a read").expect("the document");
+        assert!(unchanged.fields.contains_key("pages"));
+        assert_eq!(unchanged.fields.get("title"), Some(&string("Dune Messiah")));
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_new_document_with_the_id_of_one_that_exists_writes_nothing() {
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("exists").await;
+        let target = BrowseTarget {
+            collection: collection.parse().expect("a collection path"),
+            filter: FilterTail::default(),
+        };
+        let (mut browser, Effect::Query(query)) =
+            Browser::open(target, db.get_documents_path(), FilterHistory::default())
+        else {
+            panic!("no query")
+        };
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let stored = FirestoreDocument {
+            name: name.clone(),
+            fields: [("title".to_string(), string("Dune"))].into(),
+            create_time: None,
+            update_time: None,
+        };
+        db.fluent()
+            .update()
+            .in_col(&collection)
+            .document(stored)
+            .execute()
+            .await
+            .expect("the document is written");
+        let read = query.documents(&db).await;
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: read,
+        });
+        browser.update(Message::NewDocument);
+        let text = format!(r#"{{"__name__": "{collection}/dune", "title": "Dune Messiah"}}"#);
+        browser.update(Message::EditorClosed(Ok(EditorOutcome::Saved(text))));
+        let write = match browser.update(Message::Confirm) {
+            Some(Effect::Write(write)) => Some(write),
+            _ => None,
+        };
+
+        let outcome = match write {
+            Some(write) => Some(write.send(&db).await),
+            None => None,
+        };
+        let unchanged = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("the document is deleted");
+
+        assert!(
+            matches!(outcome, Some(Ok(WriteOutcome::Stale))),
+            "{outcome:?}"
+        );
+        let unchanged = unchanged.expect("a read").expect("the document");
+        assert_eq!(unchanged.fields.get("title"), Some(&string("Dune")));
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_write_over_a_document_deleted_since_it_was_read_is_stale_and_writes_nothing() {
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("deleted").await;
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let read = db
+            .fluent()
+            .update()
+            .in_col(&collection)
+            .document(FirestoreDocument {
+                name: name.clone(),
+                fields: [("title".to_string(), string("Dune"))].into(),
+                create_time: None,
+                update_time: None,
+            })
+            .execute()
+            .await
+            .expect("the document is written");
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("the document is deleted");
+        let retitle = Change::Field {
+            path: field_path(&["title"]).mask().expect("a top-level field"),
+            value: Some(string("Dune Messiah")),
+        };
+
+        let mut changes =
+            [retitle, Change::Document(None)].map(|change| Edit::confirming(&read, change));
+        let mut outcomes = Vec::new();
+        for edit in &mut changes {
+            let write = edit.write(RequestId::default()).expect("a write");
+            outcomes.push(write.send(&db).await);
+        }
+        let after = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("the document is deleted");
+
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, Ok(WriteOutcome::Stale))),
+            "{outcomes:?}"
+        );
+        assert!(matches!(after, Ok(None)), "{after:?}");
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_stale_field_delete_read_again_and_confirmed_deletes_that_field_alone() {
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("stale-then-written").await;
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let dune = |title: &str| FirestoreDocument {
+            name: name.clone(),
+            fields: [
+                ("title".to_string(), string(title)),
+                ("pages".to_string(), string("412")),
+            ]
+            .into(),
+            create_time: None,
+            update_time: None,
+        };
+        db.fluent()
+            .update()
+            .in_col(&collection)
+            .document(dune("Dune"))
+            .execute()
+            .await
+            .expect("the document is written");
+        let target = BrowseTarget {
+            collection: collection.parse().expect("a collection path"),
+            filter: FilterTail::default(),
+        };
+        let (mut browser, Effect::Query(query)) =
+            Browser::open(target, db.get_documents_path(), FilterHistory::default())
+        else {
+            panic!("no query")
+        };
+        let read = query.documents(&db).await;
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: read,
+        });
+        db.fluent()
+            .update()
+            .fields(["title"])
+            .in_col(&collection)
+            .document(dune("Dune Messiah"))
+            .execute()
+            .await
+            .expect("the document changes after the read");
+        browser.update(Message::Expand);
+        point_at(&mut browser, &field_path(&["pages"]));
+
+        browser.update(Message::Delete);
+        let Some(Effect::Write(stale)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let request = stale.request;
+        let outcome = stale.send(&db).await;
+        let Some(Effect::ReadDocument { request, document }) =
+            browser.update(Message::Written { request, outcome })
+        else {
+            panic!("no read")
+        };
+        let outcome = read_document(&db, &document).await;
+        browser.update(Message::DocumentRead { request, outcome });
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write over the document read again")
+        };
+        let request = write.request;
+        let outcome = write.send(&db).await;
+        browser.update(Message::Written { request, outcome });
+        let stored = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("the document is deleted");
+
+        let stored = stored.expect("a read").expect("the document");
+        assert_eq!(
+            stored.fields,
+            [("title".to_string(), string("Dune Messiah"))].into()
+        );
+        assert_eq!(browser.level().selected_document(), Some(&stored));
+    }
+
+    /// Sends the write `y` asks for at the confirmation on show, and gives the browser its answer.
+    #[cfg(feature = "ci-live")]
+    async fn confirm_live(browser: &mut Browser, db: &FirestoreDb) {
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let request = write.request;
+        let outcome = write.send(db).await;
+        browser.update(Message::Written { request, outcome });
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_create_a_replace_and_a_delete_write_what_their_confirmations_show() {
+        use crate::render::fixtures::string;
+
+        let (db, collection) = live_collection("written").await;
+        let name = format!("{}/{collection}/dune", db.get_documents_path());
+        let target = BrowseTarget {
+            collection: collection.parse().expect("a collection path"),
+            filter: FilterTail::default(),
+        };
+        let (mut browser, Effect::Query(query)) =
+            Browser::open(target, db.get_documents_path(), FilterHistory::default())
+        else {
+            panic!("no query")
+        };
+        let read = query.documents(&db).await;
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: read,
+        });
+
+        browser.update(Message::NewDocument);
+        let text =
+            format!(r#"{{"__name__": "{collection}/dune", "title": "Dune", "author": "Herbert"}}"#);
+        save(&mut browser, &text);
+        confirm_live(&mut browser, &db).await;
+        let created = read_document(&db, &name).await;
+        let created_on_show = browser.level().selected_document().cloned();
+        browser.update(Message::EditValue);
+        save(
+            &mut browser,
+            &format!(r#"{{"__name__": "{collection}/dune", "title": "Dune Messiah"}}"#),
+        );
+        confirm_live(&mut browser, &db).await;
+        let replaced = read_document(&db, &name).await;
+        let replaced_on_show = browser.level().selected_document().cloned();
+        let Some(Effect::ListSubcollections { request, document }) =
+            browser.update(Message::Delete)
+        else {
+            panic!("no listing")
+        };
+        let outcome = Walk::new(&db).collection_ids(Some(&document)).await;
+        browser.update(Message::SubcollectionsListed { request, outcome });
+        confirm_live(&mut browser, &db).await;
+        let deleted = read_document(&db, &name).await;
+        db.fluent()
+            .delete()
+            .from(&collection)
+            .document_id("dune")
+            .execute()
+            .await
+            .expect("nothing is left");
+
+        let created = created.expect("a read").expect("the document created");
+        assert_eq!(
+            created.fields,
+            [
+                ("title".to_string(), string("Dune")),
+                ("author".to_string(), string("Herbert"))
+            ]
+            .into()
+        );
+        assert_eq!(created_on_show, Some(created));
+        let replaced = replaced.expect("a read").expect("the document replaced");
+        assert_eq!(
+            replaced.fields,
+            [("title".to_string(), string("Dune Messiah"))].into()
+        );
+        assert_eq!(replaced_on_show, Some(replaced));
+        assert!(matches!(deleted, Ok(None)), "{deleted:?}");
+        assert_eq!(browser.level().documents().map(<[_]>::len), Some(0));
+        assert!(browser.edit().is_none());
     }
 }

@@ -3,7 +3,9 @@ use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::gcloud_sdk::prost_types::Timestamp;
 use firestore::timestamp_utils::from_timestamp;
-use firestore::{FirestoreDb, FirestoreJsonEncoding, FirestoreVector};
+use firestore::{
+    FirestoreDb, FirestoreDocument, FirestoreJsonEncoding, FirestoreJsonOptions, FirestoreVector,
+};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Write};
 
@@ -170,6 +172,28 @@ impl View<'_> {
             FirestoreJsonEncoding::Plain,
         )
         .expect("the plain encoding has no value it refuses")
+    }
+
+    /// A value as JSON in the tagged encoding `fsq export` writes, which reads back to the same
+    /// Firestore type.
+    pub fn tagged_json(&self, value: &Value) -> serde_json::Value {
+        FirestoreDb::serialize_value_to_json(
+            self.documents_path,
+            value,
+            FirestoreJsonEncoding::Tagged,
+        )
+        .expect("Firestore returns no expression value, the one kind the tagged encoding refuses")
+    }
+
+    /// A document as the JSON object `fsq export` writes: its `__name__` and its fields in the
+    /// tagged encoding.
+    pub fn tagged_document(&self, document: &FirestoreDocument) -> serde_json::Value {
+        FirestoreDb::serialize_doc_to_json(
+            self.documents_path,
+            document,
+            &FirestoreJsonOptions::new(),
+        )
+        .expect("Firestore returns no expression value, the one kind the tagged encoding refuses")
     }
 }
 

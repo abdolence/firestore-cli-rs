@@ -1,12 +1,21 @@
 use super::state::FilterTail;
+use super::tree::{MaskPath, NodePath};
+use super::write::Change;
+use crate::errors::{FsqError, FsqResult, GeoPointProblem, InvalidValueText, ValueTextProblem};
+use crate::render::View;
+use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
+use firestore::gcloud_sdk::google::firestore::v1::Value;
+use firestore::gcloud_sdk::google::r#type::LatLng;
+use firestore::timestamp_utils::to_timestamp;
+use firestore::FirestoreReference;
 use ratatui::buffer::CellWidth;
 use reedline::LineBuffer;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// A change to the filter being edited. The cursor moves and deletes by grapheme, and by word as
+/// A change to a line being edited. The cursor moves and deletes by grapheme, and by word as
 /// Unicode splits words, the way fsq's prompt edits a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Edit {
+pub enum LineEdit {
     Insert(char),
     DeleteBefore,
     DeleteAfter,
@@ -16,6 +25,77 @@ pub enum Edit {
     Right,
     Start,
     End,
+}
+
+/// A line of text being edited and the cursor in it.
+#[derive(Debug)]
+pub struct LineEditor(LineBuffer);
+
+impl LineEditor {
+    pub fn apply(&mut self, edit: LineEdit) {
+        let line = &mut self.0;
+        match edit {
+            LineEdit::Insert(typed) => line.insert_char(typed),
+            LineEdit::DeleteBefore => line.delete_left_grapheme(),
+            LineEdit::DeleteAfter => line.delete_right_grapheme(),
+            LineEdit::DeleteWordBefore => line.delete_word_left(),
+            LineEdit::DeleteToStart => line.clear_to_insertion_point(),
+            LineEdit::Left => line.move_left(),
+            LineEdit::Right => line.move_right(),
+            LineEdit::Start => line.move_to_start(),
+            LineEdit::End => line.move_to_end(),
+        }
+    }
+
+    /// Inserts `pasted` at the cursor as one line: a line break, a tab or another control
+    /// character becomes a space, except the line break that ends the paste, which a line copied
+    /// whole brings along.
+    pub fn paste(&mut self, pasted: &str) {
+        let pasted = pasted
+            .strip_suffix('\n')
+            .map_or(pasted, |line| line.strip_suffix('\r').unwrap_or(line));
+        let line = pasted.replace("\r\n", " ").replace(char::is_control, " ");
+        self.0.insert_str(&line);
+    }
+
+    pub fn text(&self) -> &str {
+        self.0.get_buffer()
+    }
+
+    /// The byte position of the cursor in [`Self::text`], at the start of a grapheme.
+    pub fn cursor(&self) -> usize {
+        self.0.insertion_point()
+    }
+
+    /// The part of the text that shows in `width` columns. It starts from `from`, the start of
+    /// the window in the frame before, scrolls only as far as keeps the cursor in view, and
+    /// scrolls back while the end of the text shows with room to spare.
+    pub fn window(&self, width: usize, from: usize) -> Window {
+        let stops = Stops::of(self.text());
+        let cursor = stops.at_or_after(self.cursor());
+        let mut start = stops.at_or_before(from).min(cursor);
+        while start < cursor && !stops.shows(start, cursor, width) {
+            start += 1;
+        }
+        while start > 0
+            && stops.end(start, width) == stops.last()
+            && stops.need(start - 1, stops.last()) <= width
+        {
+            start -= 1;
+        }
+        Window {
+            start: stops.byte(start),
+            end: stops.byte(stops.end(start, width)),
+            cursor_column: usize::from(start > 0) + stops.column(cursor) - stops.column(start),
+        }
+    }
+}
+
+impl From<&str> for LineEditor {
+    /// An editor of `text`, with the cursor at its end.
+    fn from(text: &str) -> Self {
+        Self(LineBuffer::from(text))
+    }
 }
 
 /// The most filters a [`FilterHistory`] keeps.
@@ -48,10 +128,10 @@ pub enum Recall {
     Newer,
 }
 
-/// The text of a filter being edited and the cursor in it.
+/// A filter being edited.
 #[derive(Debug)]
 pub struct FilterEditor {
-    line: LineBuffer,
+    line: LineEditor,
     /// `None` until a filter is recalled from the history.
     recalled: Option<Recalled>,
 }
@@ -79,7 +159,7 @@ impl FilterEditor {
         };
         let draft = match self.recalled.take() {
             Some(recalled) => recalled.draft,
-            None => self.text().to_string(),
+            None => self.line.text().to_string(),
         };
         let text = match back {
             Some(back) => {
@@ -89,60 +169,15 @@ impl FilterEditor {
             }
             None => draft,
         };
-        self.line = LineBuffer::from(text.as_str());
+        self.line = LineEditor::from(text.as_str());
     }
 
-    pub fn apply(&mut self, edit: Edit) {
-        match edit {
-            Edit::Insert(typed) => self.line.insert_char(typed),
-            Edit::DeleteBefore => self.line.delete_left_grapheme(),
-            Edit::DeleteAfter => self.line.delete_right_grapheme(),
-            Edit::DeleteWordBefore => self.line.delete_word_left(),
-            Edit::DeleteToStart => self.line.clear_to_insertion_point(),
-            Edit::Left => self.line.move_left(),
-            Edit::Right => self.line.move_right(),
-            Edit::Start => self.line.move_to_start(),
-            Edit::End => self.line.move_to_end(),
-        }
+    pub fn line(&self) -> &LineEditor {
+        &self.line
     }
 
-    /// Inserts `pasted` at the cursor as one line: a line break, a tab or another control
-    /// character becomes a space.
-    pub fn paste(&mut self, pasted: &str) {
-        let line = pasted.replace("\r\n", " ").replace(char::is_control, " ");
-        self.line.insert_str(&line);
-    }
-
-    pub fn text(&self) -> &str {
-        self.line.get_buffer()
-    }
-
-    /// The byte position of the cursor in [`Self::text`], at the start of a grapheme.
-    pub fn cursor(&self) -> usize {
-        self.line.insertion_point()
-    }
-
-    /// The part of the text that shows in `width` columns. It starts from `from`, the start of
-    /// the window in the frame before, scrolls only as far as keeps the cursor in view, and
-    /// scrolls back while the end of the text shows with room to spare.
-    pub fn window(&self, width: usize, from: usize) -> Window {
-        let stops = Stops::of(self.text());
-        let cursor = stops.at_or_after(self.cursor());
-        let mut start = stops.at_or_before(from).min(cursor);
-        while start < cursor && !stops.shows(start, cursor, width) {
-            start += 1;
-        }
-        while start > 0
-            && stops.end(start, width) == stops.last()
-            && stops.need(start - 1, stops.last()) <= width
-        {
-            start -= 1;
-        }
-        Window {
-            start: stops.byte(start),
-            end: stops.byte(stops.end(start, width)),
-            cursor_column: usize::from(start > 0) + stops.column(cursor) - stops.column(start),
-        }
+    pub fn line_mut(&mut self) -> &mut LineEditor {
+        &mut self.line
     }
 }
 
@@ -231,10 +266,193 @@ impl From<&FilterTail> for FilterEditor {
     /// An editor of `filter`, with the cursor at its end.
     fn from(filter: &FilterTail) -> Self {
         Self {
-            line: LineBuffer::from(filter.to_string().as_str()),
+            line: LineEditor::from(filter.to_string().as_str()),
             recalled: None,
         }
     }
+}
+
+/// The one-line editor of the value of a field. It keeps the type of the value: its text is what
+/// the tree shows of the value, and it reads back to a value of the same type.
+#[derive(Debug)]
+pub struct ValueEditor {
+    path: MaskPath,
+    kind: ScalarKind,
+    line: LineEditor,
+    error: Option<FsqError>,
+}
+
+impl ValueEditor {
+    /// An editor of `value` at `path`, with the cursor at the end of the text `view` shows of the
+    /// value. `None` for a value inside an array, which is written whole, and for a null, bytes, a
+    /// map, an array and a string over more than one line, which this editor does not edit.
+    pub fn new(path: &NodePath, value: &Value, view: &View<'_>) -> Option<Self> {
+        let path = path.mask()?;
+        let kind = ScalarKind::of(value, view.documents_path)?;
+        Some(Self {
+            path,
+            kind,
+            line: LineEditor::from(view.leaf_value(value).as_str()),
+            error: None,
+        })
+    }
+
+    /// An editor of a value of `kind` for the field at `path`, which the document does not have
+    /// yet, with no text.
+    pub fn empty(path: MaskPath, kind: ScalarKind) -> Self {
+        Self {
+            path,
+            kind,
+            line: LineEditor::from(""),
+            error: None,
+        }
+    }
+
+    pub fn path(&self) -> &MaskPath {
+        &self.path
+    }
+
+    pub fn line(&self) -> &LineEditor {
+        &self.line
+    }
+
+    pub fn line_mut(&mut self) -> &mut LineEditor {
+        &mut self.line
+    }
+
+    /// Why the text did not read as a value of the type of the field when it was last submitted,
+    /// an [`FsqError::InvalidValueText`].
+    pub fn error(&self) -> Option<&FsqError> {
+        self.error.as_ref()
+    }
+
+    /// The change the text stands for: the field set to the value the text reads as. `None` for a
+    /// text that does not read as a value of the type of the field, and [`Self::error`] says why
+    /// until the next submit.
+    pub fn submit(&mut self) -> Option<Change> {
+        match self.kind.value(self.line.text()) {
+            Ok(value) => {
+                self.error = None;
+                Some(Change::Field {
+                    path: self.path.clone(),
+                    value: Some(value),
+                })
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+}
+
+/// The types of value the one-line editor edits, each read back from the text the tree shows of
+/// it.
+#[derive(Debug)]
+pub enum ScalarKind {
+    /// A string without control characters, which the tree shows as it is.
+    String,
+    Integer,
+    Double,
+    Boolean,
+    Timestamp,
+    /// A reference, shown as the path of its document from the documents root at
+    /// `documents_path`, or as the full name of a document in another database.
+    Reference {
+        documents_path: String,
+    },
+    GeoPoint,
+}
+
+impl ScalarKind {
+    /// The kind of `value`, `None` for a value the one-line editor does not edit. A reference
+    /// reads back from a path below `documents_path`.
+    fn of(value: &Value, documents_path: &str) -> Option<Self> {
+        let kind = match value.value_type.as_ref()? {
+            ValueType::StringValue(text) if !text.contains(char::is_control) => Self::String,
+            ValueType::IntegerValue(_) => Self::Integer,
+            ValueType::DoubleValue(_) => Self::Double,
+            ValueType::BooleanValue(_) => Self::Boolean,
+            ValueType::TimestampValue(_) => Self::Timestamp,
+            ValueType::ReferenceValue(_) => Self::Reference {
+                documents_path: documents_path.to_string(),
+            },
+            ValueType::GeoPointValue(_) => Self::GeoPoint,
+            _ => return None,
+        };
+        Some(kind)
+    }
+
+    /// The value of this kind that `text` reads as.
+    fn value(&self, text: &str) -> FsqResult<Value> {
+        let value_type = self.value_type(text).map_err(|problem| {
+            FsqError::InvalidValueText(InvalidValueText {
+                text: text.to_string(),
+                problem,
+            })
+        })?;
+        Ok(Value {
+            value_type: Some(value_type),
+        })
+    }
+
+    /// The value of this kind that `text` reads as, without its error. Every kind but a string
+    /// reads the text without the spaces around it, which a pasted value often brings.
+    fn value_type(&self, text: &str) -> Result<ValueType, ValueTextProblem> {
+        let trimmed = text.trim();
+        let value_type = match self {
+            Self::String => ValueType::StringValue(text.to_string()),
+            Self::Integer => {
+                ValueType::IntegerValue(trimmed.parse().map_err(ValueTextProblem::Integer)?)
+            }
+            Self::Double => {
+                ValueType::DoubleValue(trimmed.parse().map_err(ValueTextProblem::Double)?)
+            }
+            Self::Boolean => {
+                ValueType::BooleanValue(trimmed.parse().map_err(ValueTextProblem::Boolean)?)
+            }
+            Self::Timestamp => {
+                let instant = trimmed.parse().map_err(ValueTextProblem::Timestamp)?;
+                ValueType::TimestampValue(to_timestamp(instant))
+            }
+            Self::Reference { documents_path } => {
+                ValueType::ReferenceValue(Self::reference_name(documents_path, trimmed))
+            }
+            Self::GeoPoint => {
+                ValueType::GeoPointValue(geo_point(trimmed).map_err(ValueTextProblem::GeoPoint)?)
+            }
+        };
+        Ok(value_type)
+    }
+
+    /// The full name of the document `text` names, read as the tree shows a reference: a path
+    /// from the documents root at `documents_path`, or the full name of a document in another
+    /// database, which `FirestoreDb::relative_document_name` leaves whole. Firestore refuses a
+    /// name that is not a document's itself.
+    fn reference_name(documents_path: &str, text: &str) -> String {
+        match FirestoreReference::new(text.to_string()).parse() {
+            Ok(parsed) if parsed.path().split('/').count().is_multiple_of(2) => text.to_string(),
+            _ => format!("{documents_path}/{text}"),
+        }
+    }
+}
+
+/// The geopoint `text` is as the tree shows one, `(latitude, longitude)` in degrees, read with or
+/// without the parentheses. Firestore refuses a coordinate out of range itself.
+fn geo_point(text: &str) -> Result<LatLng, GeoPointProblem> {
+    let pair = text.strip_prefix('(').unwrap_or(text);
+    let pair = pair.strip_suffix(')').unwrap_or(pair);
+    let (latitude, longitude) = pair.split_once(',').ok_or(GeoPointProblem::NotAPair)?;
+    Ok(LatLng {
+        latitude: latitude
+            .trim()
+            .parse()
+            .map_err(GeoPointProblem::Coordinate)?,
+        longitude: longitude
+            .trim()
+            .parse()
+            .map_err(GeoPointProblem::Coordinate)?,
+    })
 }
 
 /// The part of an editor's text that shows on its line. A `…` of one column stands for the text
@@ -253,15 +471,67 @@ pub struct Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browse::fixtures::{browser_of, field_path};
+    use crate::render::fixtures::{string, value, DOCUMENTS_PATH};
+    use firestore::gcloud_sdk::prost_types::Timestamp;
+
+    #[test]
+    fn every_scalar_reads_back_from_the_text_the_tree_shows_it_as() {
+        let browser = browser_of("books", "", Vec::new());
+        let view = browser.value_view();
+        let scalars = [
+            string("Dune"),
+            value(ValueType::IntegerValue(-412)),
+            value(ValueType::DoubleValue(0.1)),
+            value(ValueType::DoubleValue(f64::NEG_INFINITY)),
+            value(ValueType::DoubleValue(f64::NAN)),
+            value(ValueType::BooleanValue(false)),
+            value(ValueType::TimestampValue(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 120_000_000,
+            })),
+            value(ValueType::ReferenceValue(format!(
+                "{DOCUMENTS_PATH}/authors/herbert"
+            ))),
+            value(ValueType::ReferenceValue(
+                "projects/latestbit/databases/other-db/documents/authors/herbert".to_string(),
+            )),
+            value(ValueType::GeoPointValue(LatLng {
+                latitude: 51.5,
+                longitude: -0.12,
+            })),
+        ];
+
+        for scalar in scalars {
+            let mut editor =
+                ValueEditor::new(&field_path(&["value"]), &scalar, &view).expect("a scalar");
+
+            let read_back = match editor.submit() {
+                Some(Change::Field { value, .. }) => value,
+                other => panic!("{scalar:?} read back as {other:?}"),
+            };
+
+            let same = match (
+                &scalar.value_type,
+                read_back.as_ref().and_then(|read| read.value_type.as_ref()),
+            ) {
+                (Some(ValueType::DoubleValue(stored)), Some(ValueType::DoubleValue(read))) => {
+                    stored == read || stored.is_nan() && read.is_nan()
+                }
+                (stored, read) => stored.as_ref() == read,
+            };
+            assert!(same, "{scalar:?} read back as {read_back:?}");
+        }
+    }
 
     const LONG_FILTER: &str =
         "WHERE genre = 'Science fiction' AND pages BETWEEN 200 AND 900 ORDER BY rating DESC";
 
-    fn editor(text: &str) -> FilterEditor {
-        FilterEditor::from(&FilterTail::from(text))
+    fn editor(text: &str) -> LineEditor {
+        LineEditor::from(text)
     }
 
-    fn edited(text: &str, edits: &[Edit]) -> FilterEditor {
+    fn edited(text: &str, edits: &[LineEdit]) -> LineEditor {
         let mut editor = editor(text);
         for edit in edits {
             editor.apply(*edit);
@@ -269,7 +539,7 @@ mod tests {
         editor
     }
 
-    fn shown(editor: &FilterEditor, window: Window) -> &str {
+    fn shown(editor: &LineEditor, window: Window) -> &str {
         &editor.text()[window.start..window.end]
     }
 
@@ -298,17 +568,17 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_goes_in_at_the_cursor_as_one_line() {
-        let mut editor = edited("WHERE  ORDER BY title", &[Edit::Start]);
+    fn a_paste_goes_in_at_the_cursor_as_one_line_without_the_line_break_that_ends_it() {
+        let mut editor = edited("WHERE  ORDER BY title", &[LineEdit::Start]);
         for _ in 0.."WHERE ".len() {
-            editor.apply(Edit::Right);
+            editor.apply(LineEdit::Right);
         }
 
-        editor.paste("genre = 'sf'\r\nAND\tpages > 100\n");
+        editor.paste("genre = 'sf'\r\nAND\tpages > 100\r\n");
 
         assert_eq!(
             editor.text(),
-            "WHERE genre = 'sf' AND pages > 100  ORDER BY title"
+            "WHERE genre = 'sf' AND pages > 100 ORDER BY title"
         );
     }
 
@@ -339,19 +609,19 @@ mod tests {
         let mut editor = editor(LONG_FILTER);
         let at_end = editor.window(40, 0);
 
-        editor.apply(Edit::Left);
+        editor.apply(LineEdit::Left);
         let one_left = editor.window(40, at_end.start);
         assert_eq!(one_left.start, at_end.start);
         assert_eq!(one_left.cursor_column, at_end.cursor_column - 1);
 
-        editor.apply(Edit::Start);
+        editor.apply(LineEdit::Start);
         let at_start = editor.window(40, one_left.start);
         assert_eq!(at_start.start, 0);
         assert_eq!(at_start.cursor_column, 0);
         assert!(at_start.end < LONG_FILTER.len());
 
         for _ in 0..60 {
-            editor.apply(Edit::Right);
+            editor.apply(LineEdit::Right);
         }
         let moved = editor.window(40, at_start.start);
         assert!(moved.start > 0);
@@ -365,7 +635,7 @@ mod tests {
         let at_end = editor.window(40, 0);
 
         for _ in 0..50 {
-            editor.apply(Edit::DeleteBefore);
+            editor.apply(LineEdit::DeleteBefore);
         }
         let window = editor.window(40, at_end.start);
 

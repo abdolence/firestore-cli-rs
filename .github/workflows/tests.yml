@@ -36,8 +36,9 @@ jobs:
       - name: 'Set up Cloud SDK'
         uses: google-github-actions/setup-gcloud@v3
         if: github.ref == 'refs/heads/master'
+      # The live tests run only on master, so clippy compiles them on pull requests too.
       - name: 'Checking formatting and clippy'
-        run: cargo fmt -- --check && cargo clippy --all-targets -- -Dwarnings
+        run: cargo fmt -- --check && cargo clippy --all-targets -- -Dwarnings && cargo clippy --all-targets --features "ci-live" -- -Dwarnings
       - name: 'Run tests without access to GCP'
         run: cargo test
         if: github.ref != 'refs/heads/master'

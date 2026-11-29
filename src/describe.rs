@@ -1,6 +1,6 @@
 use crate::connection::Connection;
 use crate::errors::{
-    is_pipeline_refusal, FsqError, FsqResult, InvalidCollectionPath, InvalidSampleSize,
+    is_failed_precondition, FsqError, FsqResult, InvalidCollectionPath, InvalidSampleSize,
 };
 use crate::field_path::FieldPath;
 use crate::render::{type_name, Cell, Grid};
@@ -179,7 +179,7 @@ impl Description {
         let sampled = Self::sample_through_pipeline(connection, target).await;
         let documents = match sampled {
             Ok(documents) => documents,
-            Err(error) if is_pipeline_refusal(&error) => {
+            Err(error) if is_failed_precondition(&error) => {
                 Walk::new(db)
                     .first_documents(collection, size as usize)
                     .await?

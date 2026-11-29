@@ -2,21 +2,33 @@ use crate::render::counted;
 use crate::script::Input;
 use firestore::errors::FirestoreError;
 use firestore::gcloud_sdk::tonic::Code;
-use firestore::FirestoreCollectionId;
+use firestore::{FirestoreCollectionId, FirestoreInstant};
 use std::fmt::{Display, Formatter};
-use std::num::{NonZeroUsize, ParseIntError};
+use std::num::{NonZeroUsize, ParseFloatError, ParseIntError};
 use std::path::{Path, PathBuf};
+use std::str::{FromStr, ParseBoolError};
 use thiserror::Error;
 
 pub type FsqResult<T> = Result<T, FsqError>;
 
-/// Whether `error` is Firestore refusing to run a pipeline on this database, as a Standard edition
-/// database does with `FAILED_PRECONDITION`.
-pub fn is_pipeline_refusal(error: &FirestoreError) -> bool {
+/// Whether `error` is Firestore refusing a call with `FAILED_PRECONDITION`: a Standard edition
+/// database refuses a pipeline so, and any database a write whose update time precondition does
+/// not hold, because the document changed since it was read or no longer exists.
+pub fn is_failed_precondition(error: &FirestoreError) -> bool {
     matches!(
         error,
         FirestoreError::DatabaseError(refused)
             if refused.public.code == format!("{:?}", Code::FailedPrecondition)
+    )
+}
+
+/// Whether `error` is Firestore refusing a write that needs the document missing, because it
+/// exists. The firestore crate reports `ALREADY_EXISTS` as a data conflict.
+pub fn is_existing_document(error: &FirestoreError) -> bool {
+    matches!(
+        error,
+        FirestoreError::DataConflictError(conflict)
+            if conflict.public.code == format!("{:?}", Code::AlreadyExists)
     )
 }
 
@@ -76,6 +88,18 @@ pub enum FsqError {
     BrowseNeedsTerminal,
     #[error("a call to Firestore failed: {0}")]
     CallPanicked(#[source] tokio::task::JoinError),
+    #[error(transparent)]
+    NoUpdateTime(NoUpdateTime),
+    #[error(transparent)]
+    DeleteRefused(DeleteRefused),
+    #[error(transparent)]
+    InvalidValueText(InvalidValueText),
+    #[error(transparent)]
+    InvalidEditedText(InvalidEditedText),
+    #[error(transparent)]
+    InvalidFieldName(InvalidFieldName),
+    #[error(transparent)]
+    EditorFailed(EditorFailed),
     #[error(transparent)]
     InputsFailed(InputsFailed),
     #[error(transparent)]
@@ -271,6 +295,104 @@ pub struct InvalidIndexField {
 #[error("the pager `{command}` failed: {source}")]
 pub struct PagerFailed {
     pub command: String,
+    #[source]
+    pub source: std::io::Error,
+}
+
+/// A document read without its update time, which the precondition of a write to it needs.
+#[derive(Debug, Error)]
+#[error("{document} was read without its update time, so a write cannot check that it is unchanged; r reads the documents again")]
+pub struct NoUpdateTime {
+    pub document: String,
+}
+
+/// A document of a recursive delete that Firestore refused to delete.
+#[derive(Debug, Error)]
+#[error("deleting {document} failed with {code:?}: {message}")]
+pub struct DeleteRefused {
+    pub document: String,
+    pub code: Code,
+    pub message: String,
+}
+
+/// A text in the browser's value editor that does not read as a value of the type of its field.
+#[derive(Debug, Error)]
+#[error("`{text}` is not {problem}")]
+pub struct InvalidValueText {
+    pub text: String,
+    #[source]
+    pub problem: ValueTextProblem,
+}
+
+/// What a text is not, by the type it was read as, and why.
+#[derive(Debug, Error)]
+pub enum ValueTextProblem {
+    #[error("an integer: {0}")]
+    Integer(#[source] ParseIntError),
+    #[error("a double: {0}")]
+    Double(#[source] ParseFloatError),
+    #[error("a boolean: {0}")]
+    Boolean(#[source] ParseBoolError),
+    #[error("an RFC 3339 timestamp: {0}")]
+    Timestamp(#[source] <FirestoreInstant as FromStr>::Err),
+    #[error("a geopoint: {0}")]
+    GeoPoint(#[source] GeoPointProblem),
+}
+
+/// Why a text is not a geopoint.
+#[derive(Debug, Error)]
+pub enum GeoPointProblem {
+    #[error("write it as (latitude, longitude)")]
+    NotAPair,
+    #[error("a coordinate is not a number: {0}")]
+    Coordinate(#[source] ParseFloatError),
+}
+
+/// A text the external editor saved that the browser does not write.
+#[derive(Debug, Error)]
+pub enum InvalidEditedText {
+    #[error("not JSON: {0}")]
+    NotJson(#[source] serde_json::Error),
+    #[error("not a value in the tagged encoding: {0}")]
+    NotTagged(#[source] FirestoreError),
+    #[error(transparent)]
+    NotHexDump(#[from] InvalidHexDump),
+    #[error("`__name__` is {edited}, not {read}: an edit keeps the ID, and D copies a document under a new one")]
+    Renamed { read: String, edited: String },
+    #[error("`__name__` is {edited}, not {collection}/ and an ID: a new document goes in the collection on show, and {collection}/ alone gives it a new ID")]
+    OutsideCollection { collection: String, edited: String },
+}
+
+/// A name the browser does not give a field it adds.
+#[derive(Debug, Error)]
+pub enum InvalidFieldName {
+    #[error("a field needs a name")]
+    Empty,
+    #[error("`{field}` exists already")]
+    Taken { field: String },
+}
+
+/// A line of a hex dump that does not read as bytes.
+#[derive(Debug, Error)]
+#[error("line {line}: {problem}")]
+pub struct InvalidHexDump {
+    pub line: usize,
+    #[source]
+    pub problem: HexDumpProblem,
+}
+
+#[derive(Debug, Error)]
+pub enum HexDumpProblem {
+    #[error("`{0}` is not a hexadecimal digit")]
+    NotHexDigit(char),
+    #[error("the line has an odd number of hexadecimal digits, and a byte is two")]
+    OddDigits,
+}
+
+#[derive(Debug, Error)]
+#[error("the editor `{program}` did not run: {source}")]
+pub struct EditorFailed {
+    pub program: String,
     #[source]
     pub source: std::io::Error,
 }

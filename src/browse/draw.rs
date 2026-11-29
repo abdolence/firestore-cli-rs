@@ -2,6 +2,7 @@ mod footer;
 mod order;
 mod popup;
 
+use super::new_field::{NewField, NewFieldStep};
 use super::state::{Browser, Copied, Load, Movement, Pane, RequestId, BROWSE_DOCUMENT_LIMIT};
 use super::tree::{Fold, Listing, Row, Tree};
 use crate::render::{
@@ -40,6 +41,10 @@ const TREE_PANE_MIN_WIDTH_WITH_TYPES: u16 = 50;
 
 /// How many rows a pane keeps in view on either side of its cursor, where it has them.
 const BROWSE_SCROLL_PADDING: usize = 2;
+
+/// What the title of the tree of a document says after its ID, while the document is new since
+/// the documents were read, the second where the first does not fit beside the whole ID.
+const NEW_DOCUMENT_TITLE_NOTES: [&str; 2] = [" · new, may not match the filter", " · new"];
 
 /// Marks the selected row of both panes. It shows the selection of the pane without the focus,
 /// which has no bar, and shows without colour.
@@ -118,8 +123,9 @@ impl Wait {
 
 impl Browser {
     /// Draws the header with the collection and its filter, the documents and the tree of the
-    /// selected one side by side, the footer with the keys or the filter editor, under it the
-    /// error of a failed filter or listing, and over the panes the popup, if one is open.
+    /// selected one side by side, the footer with the keys or an editor, under it the error of a
+    /// failed filter or listing, and over the panes the popup, the confirmation of a change, or
+    /// the error of a text the external editor saved, if one is open.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let level = self.level();
         let pending_query = match level.load() {
@@ -152,9 +158,30 @@ impl Browser {
         self.draw_tree(frame, tree, viewport, listing_waited);
         self.draw_footer(frame, footer, viewport);
         frame.render_widget(Paragraph::new(error), error_area);
-        match self.popup() {
-            Some(popup) => self.draw_popup(frame, popup, body, viewport),
-            None => viewport.popup = None,
+        let confirming = self
+            .edit()
+            .and_then(|edit| Some((edit, edit.confirmation()?)));
+        let rejected = self.edit().and_then(|edit| {
+            let draft = edit.external_draft()?;
+            Some((edit, draft, draft.error()?))
+        });
+        let typing = match self.new_field().map(NewField::step) {
+            Some(NewFieldStep::Typing { path, selected }) => Some((path, *selected)),
+            Some(NewFieldStep::Naming { .. }) | None => None,
+        };
+        match (self.popup(), confirming, rejected, typing) {
+            (Some(popup), ..) => self.draw_popup(frame, popup, body, viewport),
+            (None, Some((edit, confirmation)), ..) => {
+                self.draw_confirmation(frame, edit, confirmation, body, viewport)
+            }
+            (None, None, Some((edit, draft, error)), _) => {
+                self.draw_rejected_text(frame, edit, draft, error, body, viewport)
+            }
+            (None, None, None, Some((path, selected))) => {
+                viewport.popup = None;
+                self.draw_type_list(frame, path, selected, body, viewport);
+            }
+            (None, None, None, None) => viewport.popup = None,
         }
     }
 
@@ -338,8 +365,22 @@ impl Browser {
         let rows = tree.rows(document);
         let cursor = tree.cursor();
         let title_width = usize::from(area.width).saturating_sub(4);
-        let title = format!(" {} ", cut_middle(document_id(document), title_width));
-        let mut block = self.pane_block(Pane::Tree, title.into());
+        let beside_id = title_width.saturating_sub(Span::from(document_id(document)).width());
+        let note = if level.is_new(document) {
+            NEW_DOCUMENT_TITLE_NOTES
+                .into_iter()
+                .find(|note| Span::from(*note).width() <= beside_id)
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        let id_width = title_width.saturating_sub(Span::from(note).width());
+        let title = Line::from(vec![
+            Span::from(format!(" {}", cut_middle(document_id(document), id_width))),
+            Span::from(note).yellow(),
+            Span::from(" "),
+        ]);
+        let mut block = self.pane_block(Pane::Tree, title);
         if let Some(row) = rows.get(cursor) {
             let path = self.row_path(row, document);
             block = block.title_bottom(format!(" {} ", cut_middle(&path, title_width)));
@@ -401,7 +442,7 @@ impl Browser {
 
     /// How fsq's renderer writes the values of this browser's documents: without colour, which
     /// the browser adds itself, and with names and references relative to the database.
-    fn value_view(&self) -> View<'_> {
+    pub(super) fn value_view(&self) -> View<'_> {
         View {
             theme: &PLAIN_THEME,
             format: OutputFormat::Table,
@@ -420,21 +461,28 @@ impl Browser {
         Block::bordered().title(title).border_style(border)
     }
 
-    /// The selected row of `pane`, besides its marker. In the focused pane it is a bar in the
-    /// terminal's own colours, reversed, without the hue, dim, italic and underline of its cells,
-    /// so that it reads the same across the row.
+    /// The selected row of `pane`, besides its marker: the [`CURSOR_BAR`] in the focused pane.
     fn cursor_style(&self, pane: Pane) -> Style {
         if self.focus() == pane {
-            Style::new()
-                .fg(Color::Reset)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::REVERSED)
-                .remove_modifier(Modifier::DIM | Modifier::ITALIC | Modifier::UNDERLINED)
+            CURSOR_BAR
         } else {
             Style::new()
         }
     }
 }
+
+/// The cursor of the list that has the keys: a bar in the terminal's own colours, reversed,
+/// without the hue, dim, italic and underline of its cells, so that it reads the same across the
+/// row.
+const CURSOR_BAR: Style = Style::new()
+    .fg(Color::Reset)
+    .bg(Color::Reset)
+    .add_modifier(Modifier::REVERSED)
+    .remove_modifier(
+        Modifier::DIM
+            .union(Modifier::ITALIC)
+            .union(Modifier::UNDERLINED),
+    );
 
 /// The first of `len` rows to draw in `height` lines, from `offset` in the frame before. It
 /// keeps [`BROWSE_SCROLL_PADDING`] rows on either side of the cursor where there are rows, and
@@ -728,10 +776,12 @@ fn value_style(value: &Value) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::editor::Edit;
-    use crate::browse::fixtures::{books, browser_of, opened};
+    use crate::browse::editor::{LineEdit, ValueEditor};
+    use crate::browse::external::{EditorOutcome, ExternalDraft};
+    use crate::browse::fixtures::{books, browser_of, opened, save, stored, READ_AT, WRITTEN_AT};
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
+    use crate::browse::write::{Edit, Halt, PartialDelete, RecursiveOutcome, WriteOutcome};
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -742,6 +792,7 @@ mod tests {
     use ratatui::style::{Color, Modifier};
     use ratatui::Terminal;
     use std::time::Duration;
+    use uuid::{Uuid, Version};
 
     const LONG_FILTER: &str = "WHERE genre = 'Science fiction' AND pages BETWEEN 200 AND 900 \
         AND language = 'English' AND in_print = true ORDER BY rating DESC, published DESC, title";
@@ -848,7 +899,7 @@ mod tests {
 
     fn edit_filter(browser: &mut Browser, text: &str) {
         browser.update(Message::EditFilter);
-        browser.update(Message::Edit(Edit::DeleteToStart));
+        browser.update(Message::Edit(LineEdit::DeleteToStart));
         browser.update(Message::Paste(text.to_string()));
     }
 
@@ -1103,7 +1154,7 @@ mod tests {
             let before_cursor: String = editor.chars().take(usize::from(cursor.x)).collect();
             assert!(before_cursor.ends_with("published DESC, title"), "{editor}");
 
-            browser.update(Message::Edit(Edit::Start));
+            browser.update(Message::Edit(LineEdit::Start));
             let at_start = screen.draw(&browser);
             assert!(
                 at_start[19].starts_with("/ WHERE genre"),
@@ -1164,7 +1215,7 @@ mod tests {
     #[test]
     fn question_mark_lists_the_keys_of_the_panes_and_of_the_editor() {
         let mut browser = browser_of("books", "", vec![dune()]);
-        let mut screen = TestScreen::new(120, 40);
+        let mut screen = TestScreen::new(120, 50);
 
         let help = screen.press(&mut browser, KeyCode::Char('?'));
 
@@ -1281,7 +1332,7 @@ mod tests {
         line_with(&in_editor, "run it again");
         screen.press(&mut browser, KeyCode::Esc);
         assert_eq!(
-            browser.filter_editor().map(|editor| editor.text()),
+            browser.filter_editor().map(|editor| editor.line().text()),
             Some("WHERE pagez > 100")
         );
 
@@ -1477,5 +1528,324 @@ mod tests {
             wide[2]
         );
         assert_eq!(in_documents_pane(&narrow[2]), "▌Zk3QmX9aB7cD2eF4gH57");
+    }
+
+    #[test]
+    fn a_confirmation_shows_the_paths_and_the_value_before_and_after_as_a_line_diff() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "title");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Char('e'));
+        browser.update(Message::Edit(LineEdit::DeleteToStart));
+        browser.update(Message::Paste("Dune Messiah".to_string()));
+
+        let shown = screen.press(&mut browser, KeyCode::Enter);
+
+        line_with(&shown, "┌ books/dune · title · string ");
+        assert!(line_with(&shown, "- Dune").contains("│"));
+        line_with(&shown, "+ Dune Messiah");
+        let hints = line_with(&shown, "y write");
+        assert!(
+            hints.contains("e edit") && hints.contains("n discard"),
+            "{hints}"
+        );
+    }
+
+    #[test]
+    fn a_change_the_text_of_the_popup_does_not_show_is_drawn_as_tagged_json() {
+        let held = document(
+            "held",
+            vec![
+                ("author", string("authors/herbert")),
+                ("title", string("Dune ")),
+            ],
+        );
+        let mut retyped = in_tree_at(vec![stored(held.clone(), READ_AT)], "author");
+        let mut trimmed = in_tree_at(vec![stored(held, READ_AT)], "title");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut retyped, KeyCode::Char('E'));
+        save(&mut retyped, r#"{"$ref": "authors/herbert"}"#);
+        screen.press(&mut trimmed, KeyCode::Char('e'));
+        screen.press(&mut trimmed, KeyCode::Backspace);
+
+        let reference = screen.draw(&retyped);
+        let trimmed = screen.press(&mut trimmed, KeyCode::Enter);
+
+        line_with(&reference, r#"- "authors/herbert""#);
+        line_with(&reference, r#"+   "$ref": "authors/herbert""#);
+        line_with(&trimmed, r#"- "Dune ""#);
+        line_with(&trimmed, r#"+ "Dune""#);
+    }
+
+    /// `browser`, at the confirmation of an edit of `pages` in `dune`, once the write found the
+    /// document changed and read it again as `read_again`.
+    fn stale_edit_of_pages(browser: &mut Browser, read_again: Option<FirestoreDocument>) {
+        browser.update(Message::EditValue);
+        browser.update(Message::Edit(LineEdit::Insert('0')));
+        browser.update(Message::SubmitValue);
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let Some(Effect::ReadDocument { request, .. }) = browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Stale),
+        }) else {
+            panic!("no read")
+        };
+        browser.update(Message::DocumentRead {
+            request,
+            outcome: Ok(read_again),
+        });
+    }
+
+    #[test]
+    fn the_note_of_a_stale_write_wraps_inside_the_confirmation_of_a_short_value() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
+        let mut screen = TestScreen::new(160, 30);
+        stale_edit_of_pages(&mut browser, Some(stored(dune(), WRITTEN_AT)));
+
+        let shown = screen.draw(&browser);
+
+        let note = "nothing was written: the document changed since it was read, and the diff is \
+                    against what it holds now";
+        assert!(!shown.iter().any(|line| line.contains(note)), "{shown:#?}");
+        let words: Vec<&str> = shown
+            .iter()
+            .flat_map(|line| line.split(['│', ' ']))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let note_words: Vec<&str> = note.split(' ').collect();
+        assert!(
+            words.windows(note_words.len()).any(|run| run == note_words),
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
+    fn a_field_edit_whose_document_was_deleted_meanwhile_offers_its_text_again_and_no_write() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
+        let mut screen = TestScreen::new(80, 24);
+        stale_edit_of_pages(&mut browser, None);
+
+        let shown = screen.draw(&browser);
+        let again = browser.update(Message::Confirm);
+
+        line_with(&shown, "the document no longer exists");
+        let hints = line_with(&shown, "n close");
+        assert!(hints.contains("e edit") && !hints.contains("y "), "{hints}");
+        assert_eq!(again, None);
+    }
+
+    #[test]
+    fn a_text_that_does_not_read_as_the_type_of_its_field_shows_its_error_under_the_editor() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "pages");
+        let mut screen = TestScreen::new(50, 20);
+        screen.press(&mut browser, KeyCode::Char('e'));
+        screen.press(&mut browser, KeyCode::Char('x'));
+
+        let lines = screen.press(&mut browser, KeyCode::Enter);
+
+        let error = browser
+            .edit()
+            .and_then(Edit::value_editor)
+            .and_then(ValueEditor::error)
+            .expect("the error of the text");
+        let shown = format!("error: {error}");
+        let editor = lines
+            .iter()
+            .position(|line| line.starts_with("pages = 412x"))
+            .unwrap_or_else(|| panic!("no editor in\n{}", lines.join("\n")));
+        assert_eq!(
+            lines[editor + 1..]
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            shown.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+
+    /// A browser of `dune` at the confirmation of its delete, once its listing found
+    /// `collection_ids`.
+    fn deleting_dune(collection_ids: &[&str]) -> Browser {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Delete)
+        else {
+            panic!("no listing")
+        };
+        browser.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(collection_ids
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+        browser
+    }
+
+    #[test]
+    fn the_confirmation_of_a_document_delete_names_its_subcollections_and_offers_r_for_them() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let mut screen = TestScreen::new(80, 60);
+        browser.update(Message::Delete);
+        let listing = screen.draw(&browser);
+
+        let listed = screen.draw(&deleting_dune(&["orders", "reviews"]));
+        let without = screen.draw(&deleting_dune(&[]));
+
+        line_with(&listing, "listing the subcollections");
+        assert!(!line_with(&listing, "n discard").contains("y delete"));
+        line_with(&listed, "┌ books/dune · delete ");
+        line_with(&listed, r#"-   "title": "Dune""#);
+        line_with(&listed, "y leaves the subcollections: orders, reviews");
+        line_with(
+            &listed,
+            "R deletes them too, with every document under them",
+        );
+        assert!(line_with(&listed, "y delete").contains("R delete all"));
+        line_with(&without, "no subcollections");
+        assert!(!line_with(&without, "y delete").contains("R delete all"));
+    }
+
+    #[test]
+    fn a_recursive_delete_shows_how_many_documents_it_has_deleted_and_how_it_stopped() {
+        let mut browser = deleting_dune(&["orders"]);
+        let mut screen = TestScreen::new(80, 30);
+        let Some(Effect::DeleteRecursively(delete)) = browser.update(Message::ConfirmRecursive)
+        else {
+            panic!("no recursive delete")
+        };
+        browser.update(Message::RecursiveProgress {
+            request: delete.request,
+            deleted: 500,
+        });
+
+        let deleting = screen.draw(&browser);
+        browser.update(Message::Interrupt);
+        let stopping = screen.draw(&browser);
+        browser.update(Message::RecursiveProgress {
+            request: delete.request,
+            deleted: 1000,
+        });
+        browser.update(Message::RecursivelyDeleted {
+            request: delete.request,
+            outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
+                deleted: 1000,
+                halt: Halt::Stopped,
+            })),
+        });
+        let stopped = screen.draw(&browser);
+
+        line_with(&deleting, "500 documents deleted so far");
+        line_with(&deleting, "Ctrl-C stop");
+        line_with(&stopping, "stopping after the request in flight");
+        line_with(&stopping, "Ctrl-C stop waiting");
+        line_with(&stopped, "stopped after deleting 1000 documents under it");
+        line_with(&stopped, "n close");
+    }
+
+    #[test]
+    fn a_text_the_external_editor_saved_that_does_not_read_shows_its_error_and_e_and_n() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "address");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Char('E'));
+        let saved = EditorOutcome::Saved("{\"city\": }".to_string());
+        browser.update(Message::EditorClosed(Ok(saved)));
+
+        let shown = screen.draw(&browser);
+
+        let error = browser
+            .edit()
+            .and_then(Edit::external_draft)
+            .and_then(ExternalDraft::error)
+            .expect("the error of the text");
+        line_with(&shown, "┌ books/dune · address ");
+        line_with(&shown, &format!("error: {error}"));
+        let hints = line_with(&shown, "e edit");
+        assert!(hints.contains("n discard"), "{hints}");
+    }
+
+    #[test]
+    fn a_new_field_asks_for_its_name_under_the_panes_then_lists_the_types_in_a_box() {
+        let mut browser = in_tree_at(vec![stored(dune(), READ_AT)], "address");
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Right);
+
+        let naming = screen.press(&mut browser, KeyCode::Char('a'));
+        let cursor = screen.cursor();
+        browser.update(Message::Paste("country".to_string()));
+        screen.press(&mut browser, KeyCode::Enter);
+        let typing = screen.press(&mut browser, KeyCode::Down);
+
+        let prompt = line_with(&naming, "new field address.name");
+        assert!(prompt.contains("Enter next"), "{prompt}");
+        assert_eq!(cursor.y, row_of(&naming, "new field address."));
+        line_with(&typing, "┌ address.country · type ");
+        assert!(line_with(&typing, "integer").contains("▌integer"));
+        line_with(&typing, " string ");
+        line_with(&typing, " bytes ");
+        line_with(&typing, "Enter pick");
+    }
+
+    #[test]
+    fn a_new_document_without_an_id_shows_a_uuid_v7_in_its_confirmation_and_no_value_before() {
+        for text in [
+            r#"{"__name__": "books/", "title": "Dune"}"#,
+            r#"{"__name__": "", "title": "Dune"}"#,
+            r#"{"title": "Dune"}"#,
+        ] {
+            let mut browser = browser_of("books", "", Vec::new());
+            let mut screen = TestScreen::new(80, 24);
+            screen.press(&mut browser, KeyCode::Char('n'));
+            save(&mut browser, text);
+
+            let shown = screen.draw(&browser);
+
+            let title = line_with(&shown, "┌ books/");
+            let id = title
+                .split("books/")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .unwrap_or_default();
+            assert!(title.contains(" · new "), "{title}");
+            assert_eq!(
+                Uuid::parse_str(id).ok().and_then(|id| id.get_version()),
+                Some(Version::SortRand),
+                "{title}"
+            );
+            line_with(&shown, r#"+   "title": "Dune""#);
+            assert!(!shown.iter().any(|line| line.contains("│- ")), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_document_once_written_is_marked_in_the_title_of_its_tree_until_read_again() {
+        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
+        let mut screen = TestScreen::new(80, 24);
+        screen.press(&mut browser, KeyCode::Char('n'));
+        save(
+            &mut browser,
+            r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
+        );
+        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
+            panic!("no write")
+        };
+        let created = stored(document("dune-2", vec![("title", string("Dune"))]), READ_AT);
+        browser.update(Message::Written {
+            request: write.request,
+            outcome: Ok(WriteOutcome::Written(created.clone())),
+        });
+
+        let written = screen.draw(&browser);
+        let Some(Effect::Query(reload)) = browser.update(Message::Reload) else {
+            panic!("no query")
+        };
+        browser.update(Message::DocumentsLoaded {
+            request: reload.request,
+            outcome: Ok(vec![stored(dune(), READ_AT), created]),
+        });
+        let read_again = screen.draw(&browser);
+
+        line_with(&written, "┌ dune-2 · new, may not match the filter ");
+        line_with(&read_again, "┌ dune-2 ");
+        assert!(!read_again.iter().any(|line| line.contains("may not match")));
     }
 }
