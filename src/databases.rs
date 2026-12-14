@@ -7,6 +7,7 @@ use firestore::{
     FirestoreDatabaseEdition, FirestoreDatabaseListing, FirestoreDatabaseType, FirestoreDb,
     FirestoreListedDatabase, FirestoreLocationId, ValueStruct,
 };
+use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 
 /// A database as a list shows it. The edition, type and location are information for the reader,
@@ -28,6 +29,11 @@ impl DatabaseRow {
     pub fn type_name(&self) -> Option<String> {
         self.database_type
             .map(|database_type| TypeName(database_type).to_string())
+    }
+
+    /// Orders rows by their IDs, which puts `(default)` first.
+    fn compare_ids(&self, other: &Self) -> Ordering {
+        self.id.as_str().cmp(other.id.as_str())
     }
 
     /// The location the database keeps its data in, such as `europe-west3` or `eur3`.
@@ -79,6 +85,17 @@ impl DatabaseListing {
         &self.rows
     }
 
+    /// The rows, and `kept` among them when Firestore did not list it, as it does not for a
+    /// database in a location it could not reach.
+    pub fn rows_including(&self, kept: Option<&DatabaseRow>) -> Vec<DatabaseRow> {
+        let mut rows = self.rows.clone();
+        if let Some(kept) = kept.filter(|kept| rows.iter().all(|row| row.id != kept.id)) {
+            rows.push(kept.clone());
+            rows.sort_by(DatabaseRow::compare_ids);
+        }
+        rows
+    }
+
     /// The resource names of the locations whose databases are missing from the rows.
     pub fn unreachable(&self) -> &[String] {
         &self.unreachable
@@ -96,7 +113,7 @@ impl From<FirestoreDatabaseListing> for DatabaseListing {
             .filter(|listed| listed.database_type != Some(FirestoreDatabaseType::DatastoreMode))
             .map(DatabaseRow::from)
             .collect();
-        rows.sort_by(|first, second| first.id.as_str().cmp(second.id.as_str()));
+        rows.sort_by(DatabaseRow::compare_ids);
         Self {
             rows,
             unreachable: listing.unreachable,

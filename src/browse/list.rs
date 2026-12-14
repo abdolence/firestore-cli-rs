@@ -76,11 +76,14 @@ impl<Row: Named> NarrowedList<Row> {
         self.left.as_ref()
     }
 
+    /// The rows read so far, which a reading that fails or stops leaves as they are. When there
+    /// are none, the row the user came from, so that there is a way back.
     fn rows(&self) -> &[Row] {
         match &self.reading {
-            Reading::Read => &self.rows,
-            Reading::Failed(_) => self.left.as_slice(),
-            Reading::Stopped | Reading::Pending(_) => &[],
+            Reading::Stopped | Reading::Failed(_) if self.rows.is_empty() => self.left.as_slice(),
+            Reading::Stopped | Reading::Pending(_) | Reading::Read | Reading::Failed(_) => {
+                &self.rows
+            }
         }
     }
 
@@ -433,6 +436,43 @@ mod tests {
 
         list.listed(request, Ok(names(&["authors", "books"])));
 
+        assert_eq!(list.selected(), 1);
+    }
+
+    #[test]
+    fn a_reading_that_failed_or_stopped_leaves_the_row_the_user_came_from_and_else_none() {
+        for left in [Some("books".to_string()), None] {
+            let held: Vec<&str> = left.as_deref().into_iter().collect();
+            let (mut failed, request) = NarrowedList::open(left.clone());
+            failed.listed(
+                request,
+                Err(firestore_error("Missing or insufficient permissions")),
+            );
+            let (mut stopped, _) = NarrowedList::open(left.clone());
+            stopped.update(Message::Interrupt);
+
+            assert_eq!(shown(&failed), held);
+            assert_eq!(shown(&stopped), held);
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_rows_read_until_the_new_ones_arrive_and_when_they_do_not() {
+        let mut list = listed(&["authors", "books"]);
+        list.update(Message::Move(Movement::Last));
+
+        let request = list.reload();
+        assert_eq!(shown(&list), ["authors", "books"]);
+        list.listed(
+            request,
+            Err(firestore_error("The database is not reachable from here")),
+        );
+        assert_eq!(shown(&list), ["authors", "books"]);
+
+        let request = list.reload();
+        list.update(Message::Interrupt);
+        assert_eq!(shown(&list), ["authors", "books"]);
+        assert!(!list.awaits(request));
         assert_eq!(list.selected(), 1);
     }
 }

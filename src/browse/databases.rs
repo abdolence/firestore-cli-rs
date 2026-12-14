@@ -53,6 +53,20 @@ impl Databases {
         (databases, Effect::ListDatabases { request })
     }
 
+    /// A list of the databases of `project`, for a browser whose database could not be opened,
+    /// and the listing that reads them.
+    pub fn missing(project: ProjectId, error: FsqError, history: FilterHistory) -> (Self, Effect) {
+        let (list, request) = NarrowedList::open(None);
+        let databases = Self {
+            project,
+            list,
+            opening: Opening::Failed(error),
+            unreachable: Vec::new(),
+            history,
+        };
+        (databases, Effect::ListDatabases { request })
+    }
+
     pub fn list(&self) -> &NarrowedList<DatabaseRow> {
         &self.list
     }
@@ -66,6 +80,7 @@ impl Databases {
             Message::Expand | Message::Open => return self.open_selected(),
             Message::Back => self.list.clear_narrowing(),
             Message::Reload if !self.is_connecting() => {
+                self.opening = Opening::Idle;
                 let request = self.list.reload();
                 return Some(Effect::ListDatabases { request });
             }
@@ -73,8 +88,9 @@ impl Databases {
                 if let Ok(listing) = &outcome {
                     self.unreachable = listing.unreachable().to_vec();
                 }
-                self.list
-                    .listed(request, outcome.map(|listing| listing.rows().to_vec()));
+                let kept = self.list.left();
+                let rows = outcome.map(|listing| listing.rows_including(kept));
+                self.list.listed(request, rows);
             }
             Message::DatabaseNotOpened { request, error } if self.awaits_client(request) => {
                 self.opening = Opening::Failed(error);
@@ -208,6 +224,20 @@ pub mod tests {
         databases
     }
 
+    /// Databases of a project whose database does not exist, that have listed `ids`.
+    fn listed_for_missing(ids: &[&str]) -> Databases {
+        let (mut databases, effect) = Databases::missing(
+            ProjectId::from("latestbit"),
+            firestore_error("The database no-such-database does not exist"),
+            FilterHistory::default(),
+        );
+        databases.update(Message::DatabasesListed {
+            request: request_of(effect),
+            outcome: Ok(listing(ids)),
+        });
+        databases
+    }
+
     fn shown(databases: &Databases) -> Vec<String> {
         databases
             .list()
@@ -231,16 +261,12 @@ pub mod tests {
     }
 
     #[test]
-    fn the_cursor_starts_on_the_current_database_and_else_on_the_first() {
+    fn the_cursor_starts_on_the_current_database() {
         assert_eq!(
             listed("orders", &["(default)", "orders", "stock"])
                 .list()
                 .selected(),
             1
-        );
-        assert_eq!(
-            listed("gone", &["(default)", "orders"]).list().selected(),
-            0
         );
     }
 
@@ -259,14 +285,11 @@ pub mod tests {
     }
 
     #[test]
-    fn nothing_opens_while_the_listing_is_pending_empty_or_stopped() {
+    fn nothing_opens_while_the_listing_is_pending_or_empty() {
         let (mut pending, _) = opening("orders");
-        let mut empty = listed("orders", &[]);
-        let mut stopped = listed("orders", &["orders"]);
-        stopped.update(Message::Reload);
-        stopped.update(Message::Interrupt);
+        let mut empty = listed_for_missing(&[]);
 
-        for databases in [&mut pending, &mut empty, &mut stopped] {
+        for databases in [&mut pending, &mut empty] {
             assert_eq!(databases.update(Message::Open), None);
         }
     }
@@ -338,5 +361,50 @@ pub mod tests {
         assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
         assert!(!databases.is_waiting());
         assert_eq!(databases.update(Message::Interrupt), Some(Effect::Quit));
+    }
+
+    #[test]
+    fn a_listing_stopped_before_it_answered_leaves_the_current_database_to_go_back_to() {
+        let (mut databases, _) = opening("orders");
+
+        assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
+
+        assert_eq!(shown(&databases), ["orders"]);
+        let (_, chosen) = opened(databases.update(Message::Open));
+        assert_eq!(chosen, database("orders"));
+    }
+
+    #[test]
+    fn a_listing_without_the_current_database_still_holds_it_in_the_order_of_the_ids() {
+        let databases = listed("middle", &["(default)", "orders"]);
+
+        assert_eq!(shown(&databases), ["(default)", "middle", "orders"]);
+        assert_eq!(databases.list().selected(), 1);
+    }
+
+    #[test]
+    fn a_reload_clears_the_error_of_an_opening_that_failed() {
+        let mut databases = listed("(default)", &["(default)", "orders"]);
+        let (request, _) = opened(databases.update(Message::Open));
+        databases.update(Message::DatabaseNotOpened {
+            request,
+            error: firestore_error("No credentials"),
+        });
+
+        databases.update(Message::Reload);
+
+        assert!(matches!(databases.opening(), Opening::Idle));
+    }
+
+    #[test]
+    fn a_database_that_does_not_exist_leaves_its_error_and_no_current_row() {
+        let mut databases = listed_for_missing(&["(default)", "orders"]);
+
+        assert!(matches!(databases.opening(), Opening::Failed(_)));
+        assert_eq!(databases.current(), None);
+        assert_eq!(shown(&databases), ["(default)", "orders"]);
+        assert_eq!(databases.list().selected(), 0);
+        let (_, chosen) = opened(databases.update(Message::Open));
+        assert_eq!(chosen, database("(default)"));
     }
 }

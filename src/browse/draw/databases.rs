@@ -235,7 +235,18 @@ mod tests {
 
     #[test]
     fn a_project_without_databases_says_so() {
-        let shown = screen(&databases(Some(Ok(listing(&[])))));
+        let (mut list, Effect::ListDatabases { request }) = Databases::missing(
+            ProjectId::from("latestbit"),
+            firestore_error("The database no-such-database does not exist"),
+            FilterHistory::default(),
+        ) else {
+            panic!("no listing")
+        };
+        list.update(Message::DatabasesListed {
+            request,
+            outcome: Ok(listing(&[])),
+        });
+        let shown = screen(&list);
 
         assert!(shown.contains("no databases"), "{shown}");
     }

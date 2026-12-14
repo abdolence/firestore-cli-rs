@@ -189,4 +189,19 @@ mod tests {
         assert!(collections.is_waiting());
         assert!(collections.list().awaits(request));
     }
+
+    #[test]
+    fn a_listing_that_failed_leaves_the_collection_left_as_the_only_row_and_it_opens() {
+        let (collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let mut collections = collections.coming_from("books".parse().expect("a collection ID"));
+        collections.update(Message::CollectionsListed {
+            request: request_of(effect),
+            outcome: Err(firestore_error("Missing or insufficient permissions")),
+        });
+
+        assert_eq!(
+            collections.update(Message::Open),
+            Some(Effect::OpenCollection(collection("books")))
+        );
+    }
 }
