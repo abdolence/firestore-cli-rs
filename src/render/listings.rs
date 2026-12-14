@@ -3,7 +3,6 @@ use crate::connection::DatabaseId;
 use crate::databases::{DatabaseRow, EditionName, TypeName};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
-use firestore::ValueStruct;
 use firestore::{
     FirestoreCollectionId, FirestoreFieldOverrideOutcome, FirestoreFieldTtlOutcome,
     FirestoreListedCompositeIndex, FirestoreListedField, FirestoreUnrecognisedIndexItem,
@@ -40,9 +39,8 @@ impl Grid {
                     .map(|edition| Cell::Text(EditionName(edition).to_string())),
                 row.database_type
                     .map(|database_type| Cell::Text(TypeName(database_type).to_string())),
-                row.location
-                    .as_ref()
-                    .map(|location| Cell::Text(location.value().clone())),
+                row.location_name()
+                    .map(|location| Cell::Text(location.to_string())),
                 Some(Cell::Value(is_current)),
             ]);
         }

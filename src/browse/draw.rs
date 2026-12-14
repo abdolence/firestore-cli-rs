@@ -1,4 +1,5 @@
 mod collections;
+mod databases;
 mod footer;
 mod order;
 mod popup;
@@ -61,6 +62,7 @@ static PLAIN_THEME: Theme = Theme::new(false);
 pub struct Viewport {
     documents: ListState,
     collections: ListState,
+    databases: ListState,
     tree: TableState,
     page_rows: usize,
     /// The byte of the filter being edited that its line starts at.

@@ -6,6 +6,8 @@ use super::write::{
     Change, DocumentWrite, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome,
     Step, WriteOutcome,
 };
+use crate::connection::DatabaseId;
+use crate::databases::DatabaseListing;
 use crate::describe::CollectionPath;
 use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
@@ -555,6 +557,16 @@ pub enum Message {
         request: RequestId,
         outcome: FsqResult<Vec<FirestoreCollectionId>>,
     },
+    /// The databases of the project, listed.
+    DatabasesListed {
+        request: RequestId,
+        outcome: FsqResult<DatabaseListing>,
+    },
+    /// Why the client for the database `request` asked to open could not be made.
+    DatabaseNotOpened {
+        request: RequestId,
+        error: FsqError,
+    },
     Written {
         request: RequestId,
         outcome: FsqResult<WriteOutcome>,
@@ -602,6 +614,19 @@ pub enum Effect {
     },
     /// Opens the collection chosen from the list of the root collections.
     OpenCollection(CollectionPath),
+    /// Lists the databases of the project, which the answer [`Message::DatabasesListed`] carries.
+    ListDatabases {
+        request: RequestId,
+    },
+    /// Opens the database chosen from the list of the databases, which answers with the list of
+    /// its collections, or with [`Message::DatabaseNotOpened`].
+    OpenDatabase {
+        request: RequestId,
+        database: DatabaseId,
+    },
+    /// Leaves the list of the root collections for the list of the databases, which stops every
+    /// call still pending.
+    BackToDatabases,
     /// Leaves the browser of a root collection for the list of the root collections, which stops
     /// every call still pending.
     BackToCollections,
@@ -767,6 +792,8 @@ impl Browser {
             Message::SubcollectionsListed { request, outcome } => {
                 self.current.tree.listed(request, outcome)
             }
+            // Only the list of the databases asks for these.
+            Message::DatabasesListed { .. } | Message::DatabaseNotOpened { .. } => {}
         }
         None
     }

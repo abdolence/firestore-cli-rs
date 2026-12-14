@@ -98,7 +98,9 @@ impl Collections {
                 Some(kept) => kept.stop_typing(),
                 None => {}
             }),
-            Message::CancelFilter | Message::Back => self.narrow(|narrowing| *narrowing = None),
+            Message::CancelFilter => self.narrow(|narrowing| *narrowing = None),
+            Message::Back if self.narrowing.is_some() => self.narrow(|narrowing| *narrowing = None),
+            Message::Back | Message::Collapse => return Some(Effect::BackToDatabases),
             Message::Reload => {
                 self.last_request = self.last_request.following();
                 self.listing = Listing::Pending(self.last_request);
@@ -529,6 +531,22 @@ mod tests {
         });
 
         assert_eq!(collections.selected(), 1);
+    }
+
+    #[test]
+    fn left_goes_up_to_the_databases_and_esc_does_once_no_narrowing_is_left_to_clear() {
+        let mut collections = listed(&["authors", "books"]);
+        assert_eq!(
+            collections.update(Message::Collapse),
+            Some(Effect::BackToDatabases)
+        );
+
+        narrow(&mut collections, "bo");
+        assert_eq!(collections.update(Message::CancelFilter), None);
+        assert_eq!(
+            collections.update(Message::Back),
+            Some(Effect::BackToDatabases)
+        );
     }
 
     #[test]

@@ -1,9 +1,8 @@
-use super::footer::{Hint, Hints, NARROWING_PROMPT};
+use super::footer::{draw_list_footer, Hint};
 use super::{
     pane_title, Viewport, Wait, WaitLabel, BROWSE_SCROLL_PADDING, CURSOR_BAR, SELECTION_MARKER,
 };
 use crate::browse::collections::Collections;
-use crate::browse::state::Mode;
 use crate::browse::tree::Listing;
 use crate::render::cut_middle;
 use firestore::FirestoreCollectionId;
@@ -118,8 +117,6 @@ impl Collections {
         }
     }
 
-    /// Draws the narrowing while it is typed, else the keys, after the text the list is narrowed
-    /// to when it is.
     fn draw_footer(
         &self,
         frame: &mut Frame,
@@ -127,11 +124,6 @@ impl Collections {
         viewport: &mut Viewport,
         shown: &[&FirestoreCollectionId],
     ) {
-        if let (Mode::Narrowing, Some(narrowing)) = (self.mode(), self.narrowing()) {
-            let cursor = narrowing.draw(frame, area, viewport);
-            frame.set_cursor_position(cursor);
-            return;
-        }
         let mut hints = vec![Hint::new("↑↓", "move", 1)];
         if !shown.is_empty() {
             hints.push(Hint::new("→", "open", 2));
@@ -139,29 +131,14 @@ impl Collections {
         if !self.collection_ids().is_empty() {
             hints.push(Hint::new("/", "narrow", 4));
         }
+        hints.push(Hint::new("←", "databases", 3));
         if self.narrowing().is_some() {
             hints.push(Hint::new("Esc", "clear", 5));
         }
         if self.is_waiting() {
             hints.push(Hint::new("Ctrl-C", "stop", 3));
         }
-        let pinned = Hints(vec![Hint::new("q", "quit", 0)]);
-        let [left, right] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
-                .spacing(2)
-                .areas(area);
-        let mut spans = Vec::new();
-        let mut room = usize::from(left.width);
-        if let Some(narrowing) = self.narrowing() {
-            let text = cut_middle(narrowing.text(), room / 3);
-            let narrowed = Span::from(format!("{NARROWING_PROMPT}{text}"));
-            let separator = Span::from(" · ").dim();
-            room = room.saturating_sub(narrowed.width() + separator.width());
-            spans.extend([narrowed, separator]);
-        }
-        spans.extend(Hints(hints).fitted(room).line().spans);
-        frame.render_widget(Line::from(spans), left);
-        frame.render_widget(pinned.line(), right);
+        draw_list_footer(frame, area, viewport, self.mode(), self.narrowing(), hints);
     }
 }
 
@@ -229,6 +206,7 @@ mod tests {
         assert!(shown.contains("collections 1/3"), "{shown}");
         assert!(shown.contains("▌authors"), "{shown}");
         assert!(shown.contains(" books"), "{shown}");
+        assert!(shown.contains("← databases"), "{shown}");
         assert!(shown.contains("q quit"), "{shown}");
 
         list.update(Message::Move(Movement::Down(1)));

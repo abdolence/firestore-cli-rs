@@ -5,7 +5,7 @@ use crate::connection::DatabaseId;
 use crate::errors::FsqResult;
 use firestore::{
     FirestoreDatabaseEdition, FirestoreDatabaseListing, FirestoreDatabaseType, FirestoreDb,
-    FirestoreListedDatabase, FirestoreLocationId,
+    FirestoreListedDatabase, FirestoreLocationId, ValueStruct,
 };
 use std::fmt::{Display, Formatter};
 
@@ -18,6 +18,15 @@ pub struct DatabaseRow {
     pub edition: Option<FirestoreDatabaseEdition>,
     pub database_type: Option<FirestoreDatabaseType>,
     pub location: Option<FirestoreLocationId>,
+}
+
+impl DatabaseRow {
+    /// The location the database keeps its data in, such as `europe-west3` or `eur3`.
+    pub fn location_name(&self) -> Option<&str> {
+        self.location
+            .as_ref()
+            .map(|location| location.value().as_str())
+    }
 }
 
 impl From<FirestoreListedDatabase> for DatabaseRow {

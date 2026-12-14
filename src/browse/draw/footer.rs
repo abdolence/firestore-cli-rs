@@ -317,6 +317,40 @@ impl FsqError {
     }
 }
 
+/// Draws the footer of a list of names: the narrowing while it is typed, else `hints`, after the
+/// text the list is narrowed to when it is.
+pub(super) fn draw_list_footer(
+    frame: &mut Frame,
+    area: Rect,
+    viewport: &mut Viewport,
+    mode: Mode,
+    narrowing: Option<&Narrowing>,
+    hints: Vec<Hint>,
+) {
+    if let (Mode::Narrowing, Some(narrowing)) = (mode, narrowing) {
+        let cursor = narrowing.draw(frame, area, viewport);
+        frame.set_cursor_position(cursor);
+        return;
+    }
+    let pinned = Hints(vec![Hint::new("q", "quit", 0)]);
+    let [left, right] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
+            .spacing(2)
+            .areas(area);
+    let mut spans = Vec::new();
+    let mut room = usize::from(left.width);
+    if let Some(narrowing) = narrowing {
+        let text = cut_middle(narrowing.text(), room / 3);
+        let narrowed = Span::from(format!("{NARROWING_PROMPT}{text}"));
+        let separator = Span::from(" · ").dim();
+        room = room.saturating_sub(narrowed.width() + separator.width());
+        spans.extend([narrowed, separator]);
+    }
+    spans.extend(Hints(hints).fitted(room).line().spans);
+    frame.render_widget(Line::from(spans), left);
+    frame.render_widget(pinned.line(), right);
+}
+
 /// A key and what it does, as the footer names it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Hint {

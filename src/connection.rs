@@ -157,6 +157,14 @@ impl Connection {
         })
     }
 
+    /// A client of `database` of `project`, which asks Firestore nothing: a database that does not
+    /// exist shows when it is first read.
+    pub async fn client(project: &ProjectId, database: &DatabaseId) -> FsqResult<FirestoreDb> {
+        let options = FirestoreDbOptions::new(project.0.clone())
+            .with_database_id(database.as_str().to_string());
+        Ok(FirestoreDb::with_options(options).await?)
+    }
+
     pub fn label(&self) -> String {
         format!("{}/{} ({})", self.project, self.database, self.edition)
     }
