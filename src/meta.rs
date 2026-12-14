@@ -79,8 +79,8 @@ pub const META_COMMANDS: &[MetaCommandHelp] = &[
         summary: "list a collection's field paths, types, % present and an example",
     },
     MetaCommandHelp {
-        usage: "\\browse <collection> [filter]",
-        summary: "browse a collection full screen, opening maps, arrays and subcollections; the filter is the end of a SELECT, such as WHERE genre = 'sf' LIMIT 20, and without a LIMIT the first 100 documents show",
+        usage: "\\browse [<collection> [filter]]",
+        summary: "browse a collection full screen, or without one the collections to choose from, opening maps, arrays and subcollections; the filter is the end of a SELECT, such as WHERE genre = 'sf' LIMIT 20, and without a LIMIT the first 100 documents show",
     },
     MetaCommandHelp {
         usage: "\\x [on|off|auto|full [N]]",
@@ -152,12 +152,6 @@ impl FromStr for MetaCommand {
                 let rest = rest.trim();
                 let (collection, filter) =
                     rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                if collection.is_empty() {
-                    return Err(FsqError::missing_meta_argument(
-                        "\\browse",
-                        "a collection path",
-                    ));
-                }
                 if let Some(flag) = filter.strip_prefix("--filter") {
                     if flag.is_empty() || flag.starts_with(|c: char| c.is_whitespace() || c == '=')
                     {
@@ -169,7 +163,9 @@ impl FromStr for MetaCommand {
                     }
                 }
                 Self::Browse(BrowseTarget {
-                    collection: collection.parse()?,
+                    collection: (!collection.is_empty())
+                        .then(|| collection.parse())
+                        .transpose()?,
                     filter: filter.into(),
                 })
             }
@@ -438,14 +434,14 @@ mod tests {
         assert_eq!(
             parsed("\\browse users/alice/orders WHERE genre = 'sf'  LIMIT 5 "),
             MetaCommand::Browse(BrowseTarget {
-                collection: "users/alice/orders".parse().expect("a collection path"),
+                collection: Some("users/alice/orders".parse().expect("a collection path")),
                 filter: "WHERE genre = 'sf'  LIMIT 5".into(),
             })
         );
         assert_eq!(
             parsed("\\browse books"),
             MetaCommand::Browse(BrowseTarget {
-                collection: "books".parse().expect("a collection path"),
+                collection: Some("books".parse().expect("a collection path")),
                 filter: FilterTail::default(),
             })
         );
@@ -471,14 +467,17 @@ mod tests {
     }
 
     #[test]
-    fn browse_without_a_collection_names_what_it_needs() {
-        assert!(matches!(
-            "\\browse ".parse::<MetaCommand>(),
-            Err(FsqError::MissingMetaArgument(MissingMetaArgument {
-                command: "\\browse",
-                ..
-            }))
-        ));
+    fn browse_without_a_collection_lists_the_collections_to_choose_from() {
+        for line in ["\\browse", "\\browse   "] {
+            assert_eq!(
+                parsed(line),
+                MetaCommand::Browse(BrowseTarget {
+                    collection: None,
+                    filter: FilterTail::default(),
+                }),
+                "{line}"
+            );
+        }
     }
 
     #[test]

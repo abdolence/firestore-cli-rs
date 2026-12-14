@@ -136,7 +136,7 @@ impl Browser {
                 hints.push(Hint::new("D", "copy", 1));
             }
         }
-        if self.has_parent() {
+        if self.can_go_back() {
             hints.push(Hint::new("Esc", "back", 7));
         }
         if self.failure().is_some() {
@@ -271,7 +271,7 @@ impl LineEditor {
 impl FsqError {
     /// This error wrapped at words to `width` columns, in at most [`BROWSE_ERROR_LINES`] lines,
     /// the last of which ends in `…` when more of the error remains.
-    fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
         let text = format!("error: {self}");
         let mut lines: Vec<String> = textwrap::wrap(&text, width.max(1))
             .into_iter()

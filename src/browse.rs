@@ -2,6 +2,7 @@
 //! left, the values of the selected one as a tree on the right, and the subcollections of each
 //! document one level further down.
 
+mod collections;
 mod draw;
 mod editor;
 mod external;
@@ -20,6 +21,7 @@ use crate::describe::CollectionPath;
 use crate::errors::{is_existing_document, is_failed_precondition, FsqError, FsqResult};
 use crate::render::ANIMATION_TICK;
 use crate::walk::Walk;
+use collections::Collections;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
@@ -35,7 +37,7 @@ use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument, Firestore
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
-use ratatui::{DefaultTerminal, Terminal};
+use ratatui::{DefaultTerminal, Frame, Terminal};
 pub use state::FilterTail;
 use state::{
     Browser, Copied, DocumentsQuery, Effect, Message, Mode, Movement, RequestId,
@@ -51,11 +53,14 @@ use write::{DocumentWrite, RecursiveDelete, RecursiveOutcome, WriteOperation, Wr
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct BrowseTarget {
-    #[arg(help = "Collection path, such as `books` or `users/alice/orders`")]
-    pub collection: CollectionPath,
+    #[arg(
+        help = "Collection path, such as `books` or `users/alice/orders`; without one, the collections of the database to choose from"
+    )]
+    pub collection: Option<CollectionPath>,
 
     #[arg(
         long,
+        requires = "collection",
         default_value_t,
         hide_default_value = true,
         help = "The end of a SELECT after its FROM, such as \"WHERE genre = 'sf' ORDER BY title LIMIT 20\"; without a LIMIT, the first 100 documents"
@@ -74,27 +79,149 @@ pub async fn run(
         return Err(FsqError::BrowseNeedsTerminal);
     }
     let db = &connection.db;
-    let (mut browser, first_query) =
-        Browser::open(target, db.get_documents_path(), std::mem::take(history));
+    let documents_path = db.get_documents_path();
+    let history_so_far = std::mem::take(history);
+    let (mut page, first_effect) = match target.collection {
+        Some(collection) => {
+            let (browser, query) =
+                Browser::open(collection, target.filter, documents_path, history_so_far);
+            (
+                Page::Browsing {
+                    browser: Box::new(browser),
+                    list: None,
+                },
+                query,
+            )
+        }
+        None => {
+            let (list, listing) = Collections::open(documents_path, history_so_far);
+            (Page::Choosing(list), listing)
+        }
+    };
     let browsed = BROWSER_TASK
-        .scope((), browse(db, &mut browser, first_query))
+        .scope((), browse(db, &mut page, first_effect))
         .await;
-    *history = browser.into_history();
+    *history = page.into_history();
     browsed
 }
 
-/// Draws after every key, message and resize, and every [`ANIMATION_TICK`] while the browser waits
+/// The level of the browser that shows: the list of the root collections, or the browser of one
+/// collection. Going up from a root collection returns to the list, and choosing from the list
+/// opens a collection, so the list is the level above the collections.
+enum Page {
+    Choosing(Collections),
+    Browsing {
+        browser: Box<Browser>,
+        /// The list the collection was chosen from, which going up from it returns to as it was
+        /// left. `None` when the collection was named, and the list is read when going up.
+        list: Option<Collections>,
+    },
+}
+
+impl Page {
+    fn update(&mut self, message: Message) -> Option<Effect> {
+        match self {
+            Self::Choosing(list) => list.update(message),
+            Self::Browsing { browser, .. } => browser.update(message),
+        }
+    }
+
+    fn is_waiting(&self) -> bool {
+        match self {
+            Self::Choosing(list) => list.is_waiting(),
+            Self::Browsing { browser, .. } => browser.is_waiting(),
+        }
+    }
+
+    fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+        match self {
+            Self::Choosing(list) => {
+                let message = message_for(key, Mode::Panes, viewport.page_rows())?;
+                list.update(message)
+            }
+            Self::Browsing { browser, .. } => pressed(browser, viewport, key),
+        }
+    }
+
+    /// Opens `collection`, chosen from the list this page shows, and returns the query that reads
+    /// its first documents.
+    fn open_collection(&mut self, collection: CollectionPath) -> Option<Effect> {
+        let Self::Choosing(list) = self else {
+            return None;
+        };
+        let mut list = std::mem::take(list);
+        let history = list.take_history();
+        let (browser, query) = Browser::open(
+            collection,
+            FilterTail::default(),
+            list.documents_path(),
+            history,
+        );
+        *self = Self::Browsing {
+            browser: Box::new(browser),
+            list: Some(list),
+        };
+        Some(query)
+    }
+
+    /// Goes up from the browser of a root collection to the list of the root collections, and
+    /// returns the listing that reads it unless the browser was opened from it.
+    fn back_to_collections(&mut self) -> Option<Effect> {
+        let Self::Browsing { browser, list } = self else {
+            return None;
+        };
+        let history = browser.take_history();
+        let (list, listing) = match list.take() {
+            Some(list) => (list.recalling(history), None),
+            None => {
+                let (list, listing) = Collections::open(browser.documents_path(), history);
+                (list, Some(listing))
+            }
+        };
+        *self = Self::Choosing(list);
+        listing
+    }
+
+    fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
+        match self {
+            Self::Choosing(list) => list.draw(frame, viewport, now),
+            Self::Browsing { browser, .. } => browser.draw(frame, viewport, now),
+        }
+    }
+
+    /// The filters that ran, for the next browser.
+    fn into_history(self) -> FilterHistory {
+        match self {
+            Self::Choosing(list) => list.into_history(),
+            Self::Browsing { browser, .. } => browser.into_history(),
+        }
+    }
+}
+
+/// Draws after every key, message and resize, and every [`ANIMATION_TICK`] while the page waits
 /// for Firestore. In between it sleeps.
-async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) -> FsqResult<()> {
+async fn browse(db: &FirestoreDb, page: &mut Page, first_effect: Effect) -> FsqResult<()> {
     let mut calls = Calls::default();
     let mut screen = Screen::enter()?;
     let mut viewport = Viewport::default();
-    let mut effect = Some(first_query);
+    let mut effect = Some(first_effect);
     loop {
         match effect {
             Some(Effect::Query(query)) => calls.query(db, query),
             Some(Effect::ListSubcollections { request, document }) => {
-                calls.list_subcollections(db, request, document)
+                calls.list_collections(db, request, Some(document))
+            }
+            Some(Effect::ListRootCollections { request }) => {
+                calls.list_collections(db, request, None)
+            }
+            Some(Effect::OpenCollection(collection)) => {
+                effect = page.open_collection(collection);
+                continue;
+            }
+            Some(Effect::BackToCollections) => {
+                calls.cancel();
+                effect = page.back_to_collections();
+                continue;
             }
             Some(Effect::Write(write)) => calls.write(db, write),
             Some(Effect::DeleteRecursively(delete)) => calls.delete_recursively(db, delete),
@@ -104,7 +231,7 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
             Some(Effect::OpenEditor(file)) => {
                 let outcome;
                 (screen, outcome) = screen.hand_over(&file)?;
-                effect = browser.update(Message::EditorClosed(outcome));
+                effect = page.update(Message::EditorClosed(outcome));
                 continue;
             }
             Some(Effect::Copy { text, .. }) => screen.copy(&text)?,
@@ -113,21 +240,21 @@ async fn browse(db: &FirestoreDb, browser: &mut Browser, first_query: Effect) ->
             Some(Effect::Quit) => return Ok(()),
             None => {}
         }
-        screen.draw(browser, &mut viewport)?;
+        screen.draw(page, &mut viewport)?;
         effect = loop {
             tokio::select! {
-                answer = calls.answer() => break browser.update(answer),
+                answer = calls.answer() => break page.update(answer),
                 event = screen.next_event() => {
                     match event? {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
-                            break pressed(browser, &mut viewport, key);
+                            break page.pressed(&mut viewport, key);
                         }
-                        Event::Paste(text) => break browser.update(Message::Paste(text)),
+                        Event::Paste(text) => break page.update(Message::Paste(text)),
                         Event::Resize(..) => break None,
                         _ => {}
                     }
                 }
-                () = tokio::time::sleep(ANIMATION_TICK), if browser.is_waiting() => break None,
+                () = tokio::time::sleep(ANIMATION_TICK), if page.is_waiting() => break None,
             }
         };
     }
@@ -390,13 +517,13 @@ impl Screen {
             .unwrap_or_else(|| Err(std::io::ErrorKind::UnexpectedEof.into()))
     }
 
-    fn draw(&mut self, browser: &Browser, viewport: &mut Viewport) -> std::io::Result<()> {
+    fn draw(&mut self, page: &Page, viewport: &mut Viewport) -> std::io::Result<()> {
         if SCREEN_OVERWRITTEN.swap(false, Ordering::SeqCst) {
             self.terminal.clear()?;
         }
         let now = Instant::now();
         self.terminal.draw(|frame| {
-            browser.draw(frame, viewport, now);
+            page.draw(frame, viewport, now);
             if !self.colour {
                 draw::drop_hues(frame.buffer_mut());
             }
@@ -484,10 +611,12 @@ impl Calls {
         }));
     }
 
-    fn list_subcollections(&mut self, db: &FirestoreDb, request: RequestId, document: String) {
+    /// Lists the collections under the document `parent`, a full resource name, or under the root
+    /// when there is none.
+    fn list_collections(&mut self, db: &FirestoreDb, request: RequestId, parent: Option<String>) {
         let db = db.clone();
         self.listing = Some(Call::spawn(request, async move {
-            Walk::new(&db).collection_ids(Some(&document)).await
+            Walk::new(&db).collection_ids(parent.as_deref()).await
         }));
     }
 
@@ -741,6 +870,7 @@ mod tests {
     use crate::browse::fixtures::{live_collection, point_at};
     use crate::browse::state::{Load, Pane};
     use crate::browse::write::{Change, Confirmation, Edit};
+    use crate::render::fixtures::DOCUMENTS_PATH;
     use crate::render::fixtures::{document, draft, dune, value};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use ratatui::backend::TestBackend;
@@ -857,15 +987,141 @@ mod tests {
         });
         press(&mut browser, &mut viewport, KeyCode::Char('G'));
         press(&mut browser, &mut viewport, KeyCode::Right);
-        assert!(browser.has_parent());
+        assert!(browser.can_go_back());
         assert_eq!(browser.focus(), Pane::Documents);
 
         let up = press(&mut browser, &mut viewport, KeyCode::Left);
 
         assert_eq!(up, Some(Effect::Cancel));
-        assert!(!browser.has_parent());
         assert_eq!(selected(&browser), 1);
-        assert_eq!(press(&mut browser, &mut viewport, KeyCode::Left), None);
+        press(&mut browser, &mut viewport, KeyCode::Tab);
+        assert_eq!(browser.focus(), Pane::Documents);
+        assert_eq!(
+            press(&mut browser, &mut viewport, KeyCode::Left),
+            Some(Effect::BackToCollections)
+        );
+    }
+
+    fn parsed_target(arguments: &[&str]) -> Result<BrowseTarget, clap::Error> {
+        let arguments = [&["browse"], arguments].concat();
+        match crate::args::CliArgs::parse_command(&arguments)? {
+            Some(crate::args::CliCommand::Browse(target)) => Ok(target),
+            other => panic!("not a browse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_collection_is_optional_but_the_filter_needs_one() {
+        assert_eq!(parsed_target(&[]).expect("a target").collection, None);
+        assert_eq!(
+            parsed_target(&["books", "--filter", "LIMIT 5"])
+                .expect("a target")
+                .collection,
+            Some("books".parse().expect("a collection path"))
+        );
+        assert!(parsed_target(&["--filter", "LIMIT 5"]).is_err());
+    }
+
+    /// A page of the list of the collections `ids`, listed, with the cursor on the first.
+    fn listing_of(ids: &[&str]) -> Page {
+        let (mut list, Effect::ListRootCollections { request }) =
+            Collections::open(DOCUMENTS_PATH, FilterHistory::default())
+        else {
+            panic!("no listing")
+        };
+        list.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(ids
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+        Page::Choosing(list)
+    }
+
+    fn choose(page: &mut Page, id: &str) {
+        let Some(effect) = page.update(Message::Open) else {
+            panic!("nothing opens")
+        };
+        assert_eq!(
+            effect,
+            Effect::OpenCollection(id.parse().expect("a collection path"))
+        );
+        let Some(Effect::Query(query)) = page.open_collection(id.parse().expect("a path")) else {
+            panic!("no query")
+        };
+        assert_eq!(query.collection.to_string(), id);
+    }
+
+    #[test]
+    fn going_up_from_a_chosen_collection_returns_to_the_list_where_it_was_left() {
+        let mut page = listing_of(&["authors", "books", "orders"]);
+        page.update(Message::Move(Movement::Down(1)));
+        choose(&mut page, "books");
+        assert!(matches!(page, Page::Browsing { .. }));
+
+        assert_eq!(
+            page.update(Message::Collapse),
+            Some(Effect::BackToCollections)
+        );
+        assert_eq!(page.back_to_collections(), None);
+
+        assert!(matches!(page, Page::Choosing(_)));
+        assert_eq!(
+            page.update(Message::Open),
+            Some(Effect::OpenCollection("books".parse().expect("a path")))
+        );
+    }
+
+    #[test]
+    fn going_up_from_a_named_collection_lists_the_root_collections() {
+        let (browser, _) = opened("books", "");
+        let mut page = Page::Browsing {
+            browser: Box::new(browser),
+            list: None,
+        };
+
+        assert_eq!(
+            page.update(Message::Collapse),
+            Some(Effect::BackToCollections)
+        );
+        let listing = page.back_to_collections();
+
+        assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
+        assert!(page.is_waiting());
+    }
+
+    #[test]
+    fn the_filters_that_ran_are_recalled_by_the_next_collection_opened_from_the_list() {
+        let mut page = listing_of(&["books", "orders"]);
+        choose(&mut page, "books");
+        let Page::Browsing { browser, .. } = &mut page else {
+            panic!("no browser")
+        };
+        browser.update(Message::EditFilter);
+        browser.update(Message::Paste("WHERE pages > 100".to_string()));
+        let Some(Effect::Query(query)) = browser.update(Message::RunFilter) else {
+            panic!("no query")
+        };
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: Ok(vec![]),
+        });
+        page.update(Message::Collapse);
+        page.back_to_collections();
+        page.update(Message::Move(Movement::Down(1)));
+
+        choose(&mut page, "orders");
+        let Page::Browsing { browser, .. } = &mut page else {
+            panic!("no browser")
+        };
+        browser.update(Message::EditFilter);
+        browser.update(Message::Recall(Recall::Older));
+
+        assert_eq!(
+            browser.filter_editor().map(|editor| editor.line().text()),
+            Some("WHERE pages > 100")
+        );
     }
 
     #[test]
@@ -1324,13 +1580,12 @@ mod tests {
         use crate::render::fixtures::string;
 
         let (db, collection) = live_collection("exists").await;
-        let target = BrowseTarget {
-            collection: collection.parse().expect("a collection path"),
-            filter: FilterTail::default(),
-        };
-        let (mut browser, Effect::Query(query)) =
-            Browser::open(target, db.get_documents_path(), FilterHistory::default())
-        else {
+        let (mut browser, Effect::Query(query)) = Browser::open(
+            collection.parse().expect("a collection path"),
+            FilterTail::default(),
+            db.get_documents_path(),
+            FilterHistory::default(),
+        ) else {
             panic!("no query")
         };
         let name = format!("{}/{collection}/dune", db.get_documents_path());
@@ -1462,13 +1717,12 @@ mod tests {
             .execute()
             .await
             .expect("the document is written");
-        let target = BrowseTarget {
-            collection: collection.parse().expect("a collection path"),
-            filter: FilterTail::default(),
-        };
-        let (mut browser, Effect::Query(query)) =
-            Browser::open(target, db.get_documents_path(), FilterHistory::default())
-        else {
+        let (mut browser, Effect::Query(query)) = Browser::open(
+            collection.parse().expect("a collection path"),
+            FilterTail::default(),
+            db.get_documents_path(),
+            FilterHistory::default(),
+        ) else {
             panic!("no query")
         };
         let read = query.documents(&db).await;
@@ -1541,13 +1795,12 @@ mod tests {
 
         let (db, collection) = live_collection("written").await;
         let name = format!("{}/{collection}/dune", db.get_documents_path());
-        let target = BrowseTarget {
-            collection: collection.parse().expect("a collection path"),
-            filter: FilterTail::default(),
-        };
-        let (mut browser, Effect::Query(query)) =
-            Browser::open(target, db.get_documents_path(), FilterHistory::default())
-        else {
+        let (mut browser, Effect::Query(query)) = Browser::open(
+            collection.parse().expect("a collection path"),
+            FilterTail::default(),
+            db.get_documents_path(),
+            FilterHistory::default(),
+        ) else {
             panic!("no query")
         };
         let read = query.documents(&db).await;

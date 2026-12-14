@@ -1,3 +1,4 @@
+mod collections;
 mod footer;
 mod order;
 mod popup;
@@ -59,6 +60,7 @@ static PLAIN_THEME: Theme = Theme::new(false);
 #[derive(Debug, Default)]
 pub struct Viewport {
     documents: ListState,
+    collections: ListState,
     tree: TableState,
     page_rows: usize,
     /// The byte of the filter being edited that its line starts at.
@@ -778,15 +780,15 @@ mod tests {
     use super::*;
     use crate::browse::editor::{LineEdit, ValueEditor};
     use crate::browse::external::{EditorOutcome, ExternalDraft};
-    use crate::browse::fixtures::{books, browser_of, opened, save, stored, READ_AT, WRITTEN_AT};
+    use crate::browse::fixtures::{
+        books, browser_of, firestore_error, opened, save, stored, READ_AT, WRITTEN_AT,
+    };
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
     use crate::browse::write::{Edit, Halt, PartialDelete, RecursiveOutcome, WriteOutcome};
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use firestore::errors::FirestoreError;
-    use firestore::gcloud_sdk::tonic::{Code, Status};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
     use ratatui::style::{Color, Modifier};
@@ -908,10 +910,6 @@ mod tests {
             .iter()
             .find(|line| line.contains(text))
             .unwrap_or_else(|| panic!("no `{text}` in\n{}", lines.join("\n")))
-    }
-
-    fn firestore_error(message: &str) -> FsqError {
-        FirestoreError::from(Status::new(Code::InvalidArgument, message)).into()
     }
 
     #[test]
