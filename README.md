@@ -297,9 +297,12 @@ The main keys are below, and `?` in the browser lists them all:
   from. `fsq browse` starts at the collection list of the database `-d` names;
 * when that database does not exist, such as with a mistyped `-d` or a project without `(default)`, `fsq browse` starts
   at the list of databases instead, with Firestore's error under the keys, to choose one that exists. No row is the
-  current one then;
-* databases in Datastore mode are left out. Every other database is listed, whatever its edition or type, and the
-  edition and type only inform: a database that cannot be opened shows Firestore's error;
+  current one then. A collection and a filter named on the command line, as in
+  `fsq browse books -d typo --filter "WHERE pages > 100"`, open in the database chosen, and Firestore's error shows if
+  the database or the query fails. Only `fsq browse` does this: the REPL and the other commands fail with Firestore's
+  error when their database does not exist, and so does `\c` with one;
+* databases in Datastore mode are left out, except the current one. Every other database is listed, whatever its
+  edition or type, and the edition and type only inform: a database that cannot be opened shows Firestore's error;
 * `/` narrows the list to the databases whose ID contains what is typed, as it does the list of collections;
 * when Firestore could not reach a location, the list holds the databases of the others, the title says `incomplete`
   and the unreachable locations show under the keys;

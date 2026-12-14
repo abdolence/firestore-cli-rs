@@ -58,7 +58,7 @@ pub enum CliCommand {
     )]
     Describe(DescribeTarget),
     #[command(
-        about = "Browse the documents of a collection full screen, or the collections of the database to choose from when none is named: open maps, arrays and subcollections, and filter with the end of a SELECT"
+        about = "Browse the documents of a collection full screen, or the collections of the database to choose from when none is named: open maps, arrays and subcollections, and filter with the end of a SELECT. A database that does not exist opens the databases of the project to choose from"
     )]
     Browse(BrowseTarget),
     #[command(
