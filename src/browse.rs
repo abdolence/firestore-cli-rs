@@ -1372,7 +1372,6 @@ mod tests {
         );
     }
 
-    /// The text of a frame of `page` drawn at `now`.
     fn text_of(page: &Page, viewport: &mut Viewport, now: Instant) -> String {
         let mut terminal = Terminal::new(TestBackend::new(70, 12)).expect("a test terminal");
         terminal
