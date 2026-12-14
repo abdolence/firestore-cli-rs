@@ -117,7 +117,9 @@ async fn run(args: CliArgs) -> FsqResult<()> {
                 Reached::Connected(connection) => {
                     browse::run(&connection, target, &mut history).await
                 }
-                Reached::Missing(missing) => browse::run_missing(missing, &mut history).await,
+                Reached::Missing(missing) => {
+                    browse::run_missing(missing, target, &mut history).await
+                }
             }
         }
         CliCommand::Codegen(codegen_args) => {

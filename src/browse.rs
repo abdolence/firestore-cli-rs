@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use write::{DocumentWrite, RecursiveDelete, RecursiveOutcome, WriteOperation, WriteOutcome};
 
-#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct BrowseTarget {
     #[arg(
         help = "Collection path, such as `books` or `users/alice/orders`; without one, the collections of the database to choose from"
@@ -113,16 +113,20 @@ pub async fn run(
 }
 
 /// Browses the databases of the project of `missing`, to choose one that exists, with the error
-/// Firestore gave for `missing` shown. Fails as [`run`] does.
-pub async fn run_missing(missing: MissingDatabase, history: &mut FilterHistory) -> FsqResult<()> {
+/// Firestore gave for `missing` shown. The database chosen opens `target`. Fails as [`run`] does.
+pub async fn run_missing(
+    missing: MissingDatabase,
+    target: BrowseTarget,
+    history: &mut FilterHistory,
+) -> FsqResult<()> {
     require_terminal()?;
-    let (databases, listing) = Databases::missing(missing.project.clone(), missing.error);
+    let (databases, listing) = Databases::missing(missing.project.clone(), missing.error, target);
     let on = Origin {
         project: &missing.project,
         database: &missing.database,
         db: missing.db,
     };
-    drive(on, Page::Databases(databases), listing, history).await
+    drive(on, Page::Databases(Box::new(databases)), listing, history).await
 }
 
 fn require_terminal() -> FsqResult<()> {
@@ -158,7 +162,7 @@ async fn drive(
 /// one, or the documents of one collection. Going up returns to the level above, and choosing from
 /// a list opens the level below.
 enum Page {
-    Databases(Databases),
+    Databases(Box<Databases>),
     Collections(Collections),
     Browsing {
         browser: Box<Browser>,
@@ -269,17 +273,19 @@ impl Page {
             return None;
         }
         let (databases, listing) = Databases::open(project, current);
-        *self = Self::Databases(databases);
+        *self = Self::Databases(Box::new(databases));
         viewport.end_waits();
         Some(listing)
     }
 
-    /// Opens the list of the root collections of the database under `documents_path`. `None`
+    /// Opens what the page was asked to open in the database under `documents_path`: the
+    /// collection of the target of the databases, else the list of the root collections. `None`
     /// when this page does not wait for the client the call `request` made.
     fn open_database(
         &mut self,
         documents_path: &str,
         request: RequestId,
+        history: &mut FilterHistory,
         viewport: &mut Viewport,
     ) -> Option<Effect> {
         let Self::Databases(databases) = self else {
@@ -288,10 +294,25 @@ impl Page {
         if !databases.awaits_client(request) {
             return None;
         }
-        let (list, listing) = Collections::open(documents_path);
-        *self = Self::Collections(list);
+        let BrowseTarget { collection, filter } = databases.target().clone();
+        let (page, first_effect) = match collection {
+            Some(collection) => {
+                let (browser, query) =
+                    Browser::open(collection, filter, documents_path, std::mem::take(history));
+                let browsing = Self::Browsing {
+                    browser: Box::new(browser),
+                    list: None,
+                };
+                (browsing, query)
+            }
+            None => {
+                let (list, listing) = Collections::open(documents_path);
+                (Self::Collections(list), listing)
+            }
+        };
+        *self = page;
         viewport.end_waits();
-        Some(listing)
+        Some(first_effect)
     }
 
     fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
@@ -336,7 +357,8 @@ async fn browse(
             }
             Some(Effect::ListDatabases { request }) => calls.list_databases(&db, request),
             Some(Effect::OpenDatabase { request, database }) if database == current => {
-                effect = page.open_database(db.get_documents_path(), request, &mut viewport);
+                effect =
+                    page.open_database(db.get_documents_path(), request, history, &mut viewport);
                 continue;
             }
             Some(Effect::OpenDatabase { request, database }) => {
@@ -380,7 +402,7 @@ async fn browse(
                     Answer::Message(message) => page.update(message),
                     Answer::Connected { request, outcome: Ok((opened, client)) } => {
                         let listing =
-                            page.open_database(client.get_documents_path(), request, &mut viewport);
+                            page.open_database(client.get_documents_path(), request, history, &mut viewport);
                         if listing.is_some() {
                             db = client;
                             current = opened;
@@ -1072,7 +1094,9 @@ impl<'a> DocumentName<'a> {
 mod tests {
     use super::*;
     use crate::browse::databases::tests::listing;
-    use crate::browse::fixtures::{books, browser_of, field_path, opened, save, stored, READ_AT};
+    use crate::browse::fixtures::{
+        books, browser_of, field_path, firestore_error, opened, save, stored, READ_AT,
+    };
     #[cfg(feature = "ci-live")]
     use crate::browse::fixtures::{live_collection, point_at};
     use crate::browse::state::{Load, Pane};
@@ -1567,12 +1591,18 @@ mod tests {
             page.open_database(
                 ORDERS_DOCUMENTS,
                 request.following(),
+                &mut FilterHistory::default(),
                 &mut Viewport::default()
             ),
             None
         );
         assert!(matches!(page, Page::Databases(_)));
-        let listing = page.open_database(ORDERS_DOCUMENTS, request, &mut Viewport::default());
+        let listing = page.open_database(
+            ORDERS_DOCUMENTS,
+            request,
+            &mut FilterHistory::default(),
+            &mut Viewport::default(),
+        );
 
         assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
         let Page::Collections(list) = &page else {
@@ -1616,6 +1646,42 @@ mod tests {
     }
 
     #[test]
+    fn a_database_chosen_after_a_missing_one_opens_the_collection_asked_for_with_its_filter() {
+        let (mut databases, Effect::ListDatabases { request }) = Databases::missing(
+            ProjectId::from("latestbit"),
+            firestore_error("The database no-such-db does not exist"),
+            BrowseTarget {
+                collection: Some("books".parse().expect("a path")),
+                filter: FilterTail::from("WHERE pages > 100"),
+            },
+        ) else {
+            panic!("no listing")
+        };
+        databases.update(Message::DatabasesListed {
+            request,
+            outcome: Ok(listing(&["(default)"])),
+        });
+        let mut page = Page::Databases(Box::new(databases));
+        let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
+            panic!("no database opened")
+        };
+
+        let query = page.open_database(
+            DOCUMENTS_PATH,
+            request,
+            &mut FilterHistory::default(),
+            &mut Viewport::default(),
+        );
+
+        let Some(Effect::Query(query)) = query else {
+            panic!("no query: {query:?}")
+        };
+        assert_eq!(query.collection.to_string(), "books");
+        assert_eq!(query.filter.to_string(), "WHERE pages > 100");
+        assert!(matches!(page, Page::Browsing { list: None, .. }));
+    }
+
+    #[test]
     fn the_filters_that_ran_survive_a_visit_to_the_databases() {
         let mut history = FilterHistory::default();
         let mut page = listing_of(&["books"]);
@@ -1643,9 +1709,12 @@ mod tests {
         let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
             panic!("no database opened")
         };
-        let Some(Effect::ListRootCollections { request }) =
-            page.open_database(DOCUMENTS_PATH, request, &mut Viewport::default())
-        else {
+        let Some(Effect::ListRootCollections { request }) = page.open_database(
+            DOCUMENTS_PATH,
+            request,
+            &mut history,
+            &mut Viewport::default(),
+        ) else {
             panic!("no listing")
         };
         page.update(Message::CollectionsListed {

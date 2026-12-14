@@ -125,6 +125,7 @@ mod tests {
     use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::{Effect, Message, Movement};
+    use crate::browse::BrowseTarget;
     use crate::connection::ProjectId;
     use crate::databases::DatabaseListing;
     use crate::errors::FsqResult;
@@ -221,6 +222,7 @@ mod tests {
         let (mut list, Effect::ListDatabases { request }) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
+            BrowseTarget::default(),
         ) else {
             panic!("no listing")
         };

@@ -2,6 +2,7 @@
 
 use super::list::{ListPopup, Named, NarrowedList, Reading};
 use super::state::{Effect, Message, Mode, RequestId};
+use super::BrowseTarget;
 use crate::connection::{DatabaseId, ProjectId};
 use crate::databases::DatabaseRow;
 use crate::errors::FsqError;
@@ -31,6 +32,8 @@ pub struct Databases {
     opening: Opening,
     /// The locations Firestore could not list databases from, as the last listing reported them.
     unreachable: Vec<String>,
+    /// What the browser was asked to open, which opens on the database chosen from here.
+    target: BrowseTarget,
 }
 
 impl Databases {
@@ -41,19 +44,21 @@ impl Databases {
             list,
             opening: Opening::Idle,
             unreachable: Vec::new(),
+            target: BrowseTarget::default(),
         };
         (databases, Effect::ListDatabases { request })
     }
 
     /// A list of the databases of `project`, for a browser whose database could not be opened,
-    /// and the listing that reads them.
-    pub fn missing(project: ProjectId, error: FsqError) -> (Self, Effect) {
+    /// and the listing that reads them. The database chosen from it opens `target`.
+    pub fn missing(project: ProjectId, error: FsqError, target: BrowseTarget) -> (Self, Effect) {
         let (list, request) = NarrowedList::open(None);
         let databases = Self {
             project,
             list,
             opening: Opening::Failed(error),
             unreachable: Vec::new(),
+            target,
         };
         (databases, Effect::ListDatabases { request })
     }
@@ -129,6 +134,10 @@ impl Databases {
 
     pub fn opening(&self) -> &Opening {
         &self.opening
+    }
+
+    pub fn target(&self) -> &BrowseTarget {
+        &self.target
     }
 
     pub fn project(&self) -> &ProjectId {
@@ -214,6 +223,7 @@ pub mod tests {
         let (mut databases, effect) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
+            BrowseTarget::default(),
         );
         databases.update(Message::DatabasesListed {
             request: request_of(effect),
@@ -397,6 +407,7 @@ pub mod tests {
         let (mut databases, _) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
+            BrowseTarget::default(),
         );
         assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
         assert!(matches!(databases.opening(), Opening::Failed(_)));
