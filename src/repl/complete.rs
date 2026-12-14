@@ -6,6 +6,9 @@ use reedline::{Completer, Span, Suggestion};
 
 const COLLECTION_KEYWORDS: &[&str] = &["FROM", "JOIN", "INTO", "UPDATE", "COLLECTION"];
 
+/// The meta-commands whose first argument is an ID taken as it is, which may hold `(` or `,`.
+const ID_COMMANDS: &[&str] = &["\\C", "\\D", "\\BROWSE"];
+
 pub struct SqlCompleter {
     vocabulary: SharedVocabulary,
 }
@@ -62,12 +65,29 @@ impl SqlCompleter {
     }
 }
 
+/// Whether the word after `before` is the first argument of a command in [`ID_COMMANDS`].
+fn is_id_argument(before: &str) -> bool {
+    let mut words = before.split_whitespace();
+    matches!(
+        (words.next(), words.next()),
+        (Some(command), None) if ID_COMMANDS.contains(&command.to_ascii_uppercase().as_str())
+    )
+}
+
 impl Completer for SqlCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
         let line = &line[..pos];
-        let start = line
-            .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=' | '<' | '>'))
+        let after_space = line
+            .rfind(char::is_whitespace)
             .map_or(0, |position| position + 1);
+        let start = if is_id_argument(&line[..after_space]) {
+            after_space
+        } else {
+            line.rfind(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=' | '<' | '>')
+            })
+            .map_or(0, |position| position + 1)
+        };
         let word = &line[start..];
         let prefix = word.trim_start_matches('`').to_ascii_lowercase();
         self.candidates(line, start)
@@ -136,6 +156,7 @@ mod tests {
     fn connect_completes_the_database_id_as_it_is() {
         assert_eq!(completions("\\c "), vec!["(default)", "orders-eu"]);
         assert_eq!(completions("\\c or"), vec!["orders-eu"]);
+        assert_eq!(completions("\\c (d"), vec!["(default)"]);
     }
 
     #[test]
