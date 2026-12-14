@@ -6,7 +6,6 @@ edition = "2021"
 rust-version = "1.100"
 license = "Apache-2.0"
 description = "fsq, a command line client for Google Firestore: a SQL REPL with tables, query plans and index statements, and a scripting mode with JSON output"
-homepage = "https://github.com/abdolence/firestore-cli-rs"
 repository = "https://github.com/abdolence/firestore-cli-rs"
 readme = "README.md"
 keywords = ["firestore", "google", "sql", "repl", "cli"]
