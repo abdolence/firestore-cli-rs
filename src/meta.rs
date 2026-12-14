@@ -24,6 +24,8 @@ pub enum MetaCommand {
     /// `\x full N`: row `N` of the last result in the expanded view, counting from 1.
     ExpandedRow(NonZeroUsize),
     Connect(DatabaseId),
+    /// `\c` without a database: lists the databases of the project.
+    ListDatabases,
     /// Without an argument, toggles.
     Timing(Option<Switch>),
     /// Without an argument, toggles.
@@ -79,16 +81,16 @@ pub const META_COMMANDS: &[MetaCommandHelp] = &[
         summary: "list a collection's field paths, types, % present and an example",
     },
     MetaCommandHelp {
-        usage: "\\browse <collection> [filter]",
-        summary: "browse a collection full screen, opening maps, arrays and subcollections; the filter is the end of a SELECT, such as WHERE genre = 'sf' LIMIT 20, and without a LIMIT the first 100 documents show",
+        usage: "\\browse [<collection> [filter]]",
+        summary: "browse a collection full screen, or without one the collections to choose from, opening maps, arrays and subcollections; the filter is the end of a SELECT, such as WHERE genre = 'sf' LIMIT 20, and without a LIMIT the first 100 documents show",
     },
     MetaCommandHelp {
         usage: "\\x [on|off|auto|full [N]]",
         summary: "expanded view, one block per document; auto when a table is too wide; full shows every field with its type and whole value, and full N shows row N of the last result",
     },
     MetaCommandHelp {
-        usage: "\\c <database>",
-        summary: "connect to another database of the project",
+        usage: "\\c [<database>]",
+        summary: "connect to another database of the project, or without one list its databases",
     },
     MetaCommandHelp {
         usage: "\\timing [on|off]",
@@ -152,12 +154,6 @@ impl FromStr for MetaCommand {
                 let rest = rest.trim();
                 let (collection, filter) =
                     rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                if collection.is_empty() {
-                    return Err(FsqError::missing_meta_argument(
-                        "\\browse",
-                        "a collection path",
-                    ));
-                }
                 if let Some(flag) = filter.strip_prefix("--filter") {
                     if flag.is_empty() || flag.starts_with(|c: char| c.is_whitespace() || c == '=')
                     {
@@ -169,7 +165,9 @@ impl FromStr for MetaCommand {
                     }
                 }
                 Self::Browse(BrowseTarget {
-                    collection: collection.parse()?,
+                    collection: (!collection.is_empty())
+                        .then(|| collection.parse())
+                        .transpose()?,
                     filter: filter.into(),
                 })
             }
@@ -188,7 +186,7 @@ impl FromStr for MetaCommand {
             },
             "\\c" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
                 [database] => Self::Connect(DatabaseId::from(*database)),
-                [] => return Err(FsqError::missing_meta_argument("\\c", "a database ID")),
+                [] => Self::ListDatabases,
                 [_, extra, ..] => {
                     return Err(FsqError::invalid_meta_argument(
                         "\\c",
@@ -294,7 +292,7 @@ mod tests {
     use crate::browse::FilterTail;
     use crate::codegen::tests::binding;
     use crate::describe::SampleSize;
-    use crate::errors::{InvalidMetaArgument, MissingMetaArgument};
+    use crate::errors::InvalidMetaArgument;
 
     fn parsed(line: &str) -> MetaCommand {
         line.parse().expect(line)
@@ -335,6 +333,8 @@ mod tests {
             parsed("\\c firestore-rs-enterprise"),
             MetaCommand::Connect(DatabaseId::from("firestore-rs-enterprise"))
         );
+        assert_eq!(parsed("\\c"), MetaCommand::ListDatabases);
+        assert_eq!(parsed("\\c  "), MetaCommand::ListDatabases);
         assert_eq!(
             parsed("\\d users/alice/orders --sample 20"),
             MetaCommand::Describe(DescribeTarget {
@@ -421,13 +421,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            "\\c".parse::<MetaCommand>(),
-            Err(FsqError::MissingMetaArgument(MissingMetaArgument {
-                command: "\\c",
-                ..
-            }))
-        ));
-        assert!(matches!(
             "\\frobnicate".parse::<MetaCommand>(),
             Err(FsqError::UnknownMetaCommand(UnknownMetaCommand { command })) if command == "\\frobnicate"
         ));
@@ -438,14 +431,14 @@ mod tests {
         assert_eq!(
             parsed("\\browse users/alice/orders WHERE genre = 'sf'  LIMIT 5 "),
             MetaCommand::Browse(BrowseTarget {
-                collection: "users/alice/orders".parse().expect("a collection path"),
+                collection: Some("users/alice/orders".parse().expect("a collection path")),
                 filter: "WHERE genre = 'sf'  LIMIT 5".into(),
             })
         );
         assert_eq!(
             parsed("\\browse books"),
             MetaCommand::Browse(BrowseTarget {
-                collection: "books".parse().expect("a collection path"),
+                collection: Some("books".parse().expect("a collection path")),
                 filter: FilterTail::default(),
             })
         );
@@ -471,14 +464,17 @@ mod tests {
     }
 
     #[test]
-    fn browse_without_a_collection_names_what_it_needs() {
-        assert!(matches!(
-            "\\browse ".parse::<MetaCommand>(),
-            Err(FsqError::MissingMetaArgument(MissingMetaArgument {
-                command: "\\browse",
-                ..
-            }))
-        ));
+    fn browse_without_a_collection_lists_the_collections_to_choose_from() {
+        for line in ["\\browse", "\\browse   "] {
+            assert_eq!(
+                parsed(line),
+                MetaCommand::Browse(BrowseTarget {
+                    collection: None,
+                    filter: FilterTail::default(),
+                }),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,7 @@
+mod collections;
+mod databases;
 mod footer;
+mod list;
 mod order;
 mod popup;
 
@@ -59,6 +62,8 @@ static PLAIN_THEME: Theme = Theme::new(false);
 #[derive(Debug, Default)]
 pub struct Viewport {
     documents: ListState,
+    collections: ListViewport,
+    databases: ListViewport,
     tree: TableState,
     page_rows: usize,
     /// The byte of the filter being edited that its line starts at.
@@ -71,7 +76,35 @@ pub struct Viewport {
     pub(super) copied: Option<Copied>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ListLevel {
+    Collections,
+    Databases,
+}
+
+#[derive(Debug, Default)]
+struct ListViewport {
+    selection: ListState,
+    wait: Option<Wait>,
+}
+
 impl Viewport {
+    fn list(&mut self, level: ListLevel) -> &mut ListViewport {
+        match level {
+            ListLevel::Collections => &mut self.collections,
+            ListLevel::Databases => &mut self.databases,
+        }
+    }
+
+    /// Forgets every wait on Firestore. Request IDs restart for each page, so a wait that outlived
+    /// its page would pass for the wait of the next page that holds the same ID.
+    pub fn end_waits(&mut self) {
+        self.query_wait = None;
+        self.listing_wait = None;
+        self.collections.wait = None;
+        self.databases.wait = None;
+    }
+
     /// The rows of the focused pane, or of the popup, in the last frame drawn, at least one.
     pub fn page_rows(&self) -> usize {
         self.page_rows.max(1)
@@ -778,15 +811,15 @@ mod tests {
     use super::*;
     use crate::browse::editor::{LineEdit, ValueEditor};
     use crate::browse::external::{EditorOutcome, ExternalDraft};
-    use crate::browse::fixtures::{books, browser_of, opened, save, stored, READ_AT, WRITTEN_AT};
+    use crate::browse::fixtures::{
+        books, browser_of, firestore_error, opened, save, stored, READ_AT, WRITTEN_AT,
+    };
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement, RequestId};
     use crate::browse::write::{Edit, Halt, PartialDelete, RecursiveOutcome, WriteOutcome};
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use firestore::errors::FirestoreError;
-    use firestore::gcloud_sdk::tonic::{Code, Status};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Position;
     use ratatui::style::{Color, Modifier};
@@ -908,10 +941,6 @@ mod tests {
             .iter()
             .find(|line| line.contains(text))
             .unwrap_or_else(|| panic!("no `{text}` in\n{}", lines.join("\n")))
-    }
-
-    fn firestore_error(message: &str) -> FsqError {
-        FirestoreError::from(Status::new(Code::InvalidArgument, message)).into()
     }
 
     #[test]
@@ -1093,7 +1122,7 @@ mod tests {
         };
         let error = firestore_error("Missing or insufficient permissions to list collections");
         let shown = format!("error: {error}");
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Err(error),
         });
@@ -1343,7 +1372,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Err(firestore_error(&long)),
         });
@@ -1671,7 +1700,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(collection_ids
                 .iter()

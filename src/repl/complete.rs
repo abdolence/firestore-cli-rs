@@ -2,9 +2,12 @@ use super::SQL_KEYWORDS;
 use crate::meta::META_COMMANDS;
 use crate::session::SharedVocabulary;
 use firestore::FirestoreSqlFieldName;
-use reedline::{Completer, Span, Suggestion};
+use reedline::{Completer, CompletionResult, Span, Suggestion};
 
 const COLLECTION_KEYWORDS: &[&str] = &["FROM", "JOIN", "INTO", "UPDATE", "COLLECTION"];
+
+/// The meta-commands whose first argument is an ID taken as it is, which may hold `(` or `,`.
+const ID_COMMANDS: &[&str] = &["\\C", "\\D", "\\BROWSE"];
 
 pub struct SqlCompleter {
     vocabulary: SharedVocabulary,
@@ -36,6 +39,9 @@ impl SqlCompleter {
         if matches!(previous.as_str(), "\\D" | "\\BROWSE") {
             return vocabulary.collections.iter().cloned().collect();
         }
+        if previous == "\\C" {
+            return vocabulary.databases.iter().cloned().collect();
+        }
         // After the ON of a join a field belongs; after that of CREATE INDEX a collection does.
         let creates_index =
             previous == "ON" && line.trim_start().to_ascii_uppercase().starts_with("CREATE");
@@ -59,15 +65,39 @@ impl SqlCompleter {
     }
 }
 
+/// Whether the word after `before` is the first argument of a command in [`ID_COMMANDS`].
+fn is_id_argument(before: &str) -> bool {
+    let mut words = before.split_whitespace();
+    matches!(
+        (words.next(), words.next()),
+        (Some(command), None) if ID_COMMANDS.contains(&command.to_ascii_uppercase().as_str())
+    )
+}
+
+/// The byte offset just after the last character of `line` that `is_separator` accepts, or 0 when
+/// there is none. A separator may take several bytes, such as a no-break space.
+fn after_last(line: &str, is_separator: impl Fn(char) -> bool) -> usize {
+    line.char_indices()
+        .rev()
+        .find(|&(_, c)| is_separator(c))
+        .map_or(0, |(position, c)| position + c.len_utf8())
+}
+
 impl Completer for SqlCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let line = &line[..pos];
-        let start = line
-            .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=' | '<' | '>'))
-            .map_or(0, |position| position + 1);
+        let after_space = after_last(line, char::is_whitespace);
+        let start = if is_id_argument(&line[..after_space]) {
+            after_space
+        } else {
+            after_last(line, |c| {
+                c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=' | '<' | '>')
+            })
+        };
         let word = &line[start..];
         let prefix = word.trim_start_matches('`').to_ascii_lowercase();
-        self.candidates(line, start)
+        let suggestions: Vec<Suggestion> = self
+            .candidates(line, start)
             .into_iter()
             .filter(|candidate| {
                 candidate
@@ -85,7 +115,8 @@ impl Completer for SqlCompleter {
                 append_whitespace: true,
                 match_indices: None,
             })
-            .collect()
+            .collect();
+        CompletionResult::fresh(suggestions)
     }
 }
 
@@ -98,12 +129,14 @@ mod tests {
     fn completions(line: &str) -> Vec<String> {
         let vocabulary = Vocabulary {
             collections: ["books", "order-lines"].map(String::from).into(),
+            databases: ["(default)", "orders-eu"].map(String::from).into(),
             fields: ["rating", "title"].map(String::from).into(),
         };
         SqlCompleter::new(Arc::new(Mutex::new(vocabulary)))
             .complete(line, line.len())
-            .into_iter()
-            .map(|suggestion| suggestion.value)
+            .suggestions()
+            .iter()
+            .map(|suggestion| suggestion.value.clone())
             .collect()
     }
 
@@ -126,6 +159,20 @@ mod tests {
         assert_eq!(completions("\\browse bo"), vec!["books"]);
         assert_eq!(completions("\\browse ord"), vec!["order-lines"]);
         assert_eq!(completions("\\browse books ORD"), vec!["ORDER"]);
+    }
+
+    #[test]
+    fn connect_completes_the_database_id_as_it_is() {
+        assert_eq!(completions("\\c "), vec!["(default)", "orders-eu"]);
+        assert_eq!(completions("\\c or"), vec!["orders-eu"]);
+        assert_eq!(completions("\\c (d"), vec!["(default)"]);
+    }
+
+    #[test]
+    fn a_word_after_whitespace_of_several_bytes_completes_as_after_a_space() {
+        assert_eq!(completions("\\c\u{a0}or"), vec!["orders-eu"]);
+        assert_eq!(completions("SELECT * FROM\u{a0}bo"), vec!["books"]);
+        assert_eq!(completions("SELECT (\u{a0}ti"), vec!["title"]);
     }
 
     #[test]

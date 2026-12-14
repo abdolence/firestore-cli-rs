@@ -6,7 +6,8 @@ use super::write::{
     Change, DocumentWrite, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome,
     Step, WriteOutcome,
 };
-use super::BrowseTarget;
+use crate::connection::DatabaseId;
+use crate::databases::DatabaseListing;
 use crate::describe::CollectionPath;
 use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
@@ -136,7 +137,7 @@ impl Display for FilterTail {
 pub struct RequestId(u64);
 
 impl RequestId {
-    fn following(self) -> Self {
+    pub fn following(self) -> Self {
         Self(self.0 + 1)
     }
 }
@@ -392,6 +393,8 @@ impl Movement {
 pub enum Mode {
     Panes,
     FilterEditor,
+    /// The one-line editor of the text a list narrows to, over the list.
+    Narrowing,
     /// The one-line editor of a value, over the filter editor when that is open too.
     ValueEditor,
     /// A change shown before it is written, waiting for `y`, `e` or `n`.
@@ -468,7 +471,8 @@ pub enum Message {
     /// back to the documents. In the documents pane it goes back up as [`Message::Back`] does.
     Collapse,
     SwitchPane,
-    /// Goes back up to the collection the current one was opened from.
+    /// Goes back up to the collection the current one was opened from. In a list of names it
+    /// drops the narrowing.
     Back,
     /// Reads the documents of the current level again, with the filter they were read with.
     Reload,
@@ -476,12 +480,17 @@ pub enum Message {
     ShowError,
     ShowHelp,
     ClosePopup,
+    /// Opens the filter editor. In a list of names it opens the editor of the text the list
+    /// narrows to, with the text it holds.
     EditFilter,
     Edit(LineEdit),
     /// Text pasted at once, which goes into the line being typed as one line. With no line being
     /// typed it is dropped.
     Paste(String),
+    /// Runs the filter being edited. In a list of names it closes the editor and keeps the
+    /// narrowing, unless its text is empty.
     RunFilter,
+    /// Closes the filter editor. In a list of names it drops the narrowing.
     CancelFilter,
     /// Copies the value under the tree cursor, or in the value popup, or its path.
     Copy(Copied),
@@ -544,9 +553,20 @@ pub enum Message {
         request: RequestId,
         outcome: FsqResult<Vec<FirestoreDocument>>,
     },
-    SubcollectionsListed {
+    /// The collections under a document, or under the root of the database.
+    CollectionsListed {
         request: RequestId,
         outcome: FsqResult<Vec<FirestoreCollectionId>>,
+    },
+    /// The databases of the project, listed.
+    DatabasesListed {
+        request: RequestId,
+        outcome: FsqResult<DatabaseListing>,
+    },
+    /// Why the client for the database `request` asked to open could not be made.
+    DatabaseNotOpened {
+        request: RequestId,
+        error: FsqError,
     },
     Written {
         request: RequestId,
@@ -588,6 +608,28 @@ pub enum Effect {
         request: RequestId,
         document: String,
     },
+    /// Lists the collections under the root of the database.
+    ListRootCollections {
+        request: RequestId,
+    },
+    /// Opens the collection chosen from the list of the root collections.
+    OpenCollection(CollectionPath),
+    /// Lists the databases of the project, which the answer [`Message::DatabasesListed`] carries.
+    ListDatabases {
+        request: RequestId,
+    },
+    /// Opens the database chosen from the list of the databases, which answers with the list of
+    /// its collections, or with [`Message::DatabaseNotOpened`].
+    OpenDatabase {
+        request: RequestId,
+        database: DatabaseId,
+    },
+    /// Leaves the list of the root collections for the list of the databases, which stops every
+    /// call still pending.
+    BackToDatabases,
+    /// Leaves the browser of a root collection for the list of the root collections, which stops
+    /// every call still pending.
+    BackToCollections,
     /// Puts `text`, the value or the path `copied` names, on the terminal's clipboard.
     Copy {
         copied: Copied,
@@ -621,15 +663,16 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// A browser of `target`, which recalls the filters of `history`, and the query that reads
-    /// its first documents.
+    /// A browser of `collection` read with `filter`, which recalls the filters of `history`, and
+    /// the query that reads its first documents.
     pub fn open(
-        target: BrowseTarget,
+        collection: CollectionPath,
+        filter: FilterTail,
         documents_path: &str,
         history: FilterHistory,
     ) -> (Self, Effect) {
         let request = RequestId::default().following();
-        let current = Level::loading(target.collection, target.filter, request);
+        let current = Level::loading(collection, filter, request);
         let query = current.query(request, current.filter.clone());
         let browser = Self {
             current,
@@ -746,9 +789,11 @@ impl Browser {
             Message::Interrupt => return self.interrupt(),
             Message::Quit => return Some(Effect::Quit),
             Message::DocumentsLoaded { request, outcome } => self.loaded(request, outcome),
-            Message::SubcollectionsListed { request, outcome } => {
+            Message::CollectionsListed { request, outcome } => {
                 self.current.tree.listed(request, outcome)
             }
+            // Only the list of the databases asks for these.
+            Message::DatabasesListed { .. } | Message::DatabaseNotOpened { .. } => {}
         }
         None
     }
@@ -869,10 +914,19 @@ impl Browser {
         None
     }
 
-    /// Returns to the level the current one was opened from, as it was left. Whatever the
+    /// Returns to the level the current one was opened from, as it was left. From a root
+    /// collection it asks the caller for the list of the root collections instead. Whatever the
     /// current level still waits for is of no use any more.
     fn back(&mut self) -> Option<Effect> {
-        self.current = self.parents.pop()?;
+        let Some(parent) = self.parents.pop() else {
+            return self
+                .current
+                .path
+                .parent()
+                .is_none()
+                .then_some(Effect::BackToCollections);
+        };
+        self.current = parent;
         self.focus = Pane::Tree;
         Some(Effect::Cancel)
     }
@@ -1316,12 +1370,20 @@ impl Browser {
         self.filter_editor.as_ref()
     }
 
-    pub fn has_parent(&self) -> bool {
-        !self.parents.is_empty()
+    /// Whether going back leads anywhere: to the collection the current one was opened from, or
+    /// from a root collection to the list of the root collections.
+    pub fn can_go_back(&self) -> bool {
+        !self.parents.is_empty() || self.current.path.parent().is_none()
     }
 
     pub fn documents_path(&self) -> &str {
         &self.documents_path
+    }
+
+    /// Takes the filters this browser and the ones before it ran, for the next browser, and leaves
+    /// this one none to recall.
+    pub fn take_history(&mut self) -> FilterHistory {
+        std::mem::take(&mut self.history)
     }
 
     /// The filters this browser and the ones before it ran, for the next browser.
@@ -1562,7 +1624,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec![orders()]),
         });
@@ -1640,7 +1702,29 @@ mod tests {
         assert_eq!(back, Some(Effect::Cancel));
         assert_eq!(browser.level().path().to_string(), "books");
         assert_eq!(selected_id(&browser), Some("dune"));
-        assert!(!browser.has_parent());
+    }
+
+    #[test]
+    fn going_back_from_a_root_collection_asks_for_the_list_of_collections() {
+        let mut browser = browser();
+
+        assert!(browser.can_go_back());
+        assert_eq!(
+            browser.update(Message::Back),
+            Some(Effect::BackToCollections)
+        );
+    }
+
+    #[test]
+    fn going_back_from_a_collection_in_a_document_has_nowhere_to_go() {
+        let (mut browser, _) = Browser::open(
+            "users/alice/orders".parse().expect("a collection path"),
+            FilterTail::default(),
+            DOCUMENTS_PATH,
+            FilterHistory::default(),
+        );
+
+        assert!(!browser.can_go_back());
         assert_eq!(browser.update(Message::Back), None);
     }
 
@@ -1973,12 +2057,12 @@ mod tests {
     fn the_next_browser_recalls_the_filters_of_the_one_before() {
         let mut first = browser();
         answered(&mut first, "WHERE pages > 100", Ok(vec![dune()]));
-        let target = BrowseTarget {
-            collection: "books".parse().expect("a collection path"),
-            filter: FilterTail::default(),
-        };
-
-        let (mut next, _) = Browser::open(target, DOCUMENTS_PATH, first.into_history());
+        let (mut next, _) = Browser::open(
+            "books".parse().expect("a collection path"),
+            FilterTail::default(),
+            DOCUMENTS_PATH,
+            first.into_history(),
+        );
         next.update(Message::EditFilter);
 
         assert_eq!(recalled(&mut next, &[Recall::Older]), ["WHERE pages > 100"]);
@@ -2327,7 +2411,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec![orders()]),
         });
@@ -2471,7 +2555,7 @@ mod tests {
             panic!("no listing: {listing:?}")
         };
         assert_eq!(browser.update(Message::Confirm), None);
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec![orders()]),
         });

@@ -4,9 +4,12 @@ use super::editor::FilterHistory;
 use super::external::EditorOutcome;
 use super::state::{Browser, DocumentsQuery, Effect, Message, Movement};
 use super::tree::{NodePath, Row};
-use super::{BrowseTarget, FilterTail};
+use super::FilterTail;
+use crate::errors::FsqError;
 use crate::render::fixtures::{document, string, DOCUMENTS_PATH};
+use firestore::errors::FirestoreError;
 use firestore::gcloud_sdk::prost_types::Timestamp;
+use firestore::gcloud_sdk::tonic::{Code, Status};
 use firestore::timestamp_utils::from_timestamp;
 use firestore::{FirestoreDocument, FirestoreWritePrecondition};
 
@@ -32,14 +35,21 @@ pub fn unchanged_since(update_time: Timestamp) -> FirestoreWritePrecondition {
     FirestoreWritePrecondition::UpdateTime(from_timestamp(update_time).expect("a valid instant"))
 }
 
+/// The error of a Firestore call that Firestore refused with `message`.
+pub fn firestore_error(message: &str) -> FsqError {
+    FirestoreError::from(Status::new(Code::InvalidArgument, message)).into()
+}
+
 /// A browser of `collection` read with `filter`, before its first documents, and the query that
 /// reads them.
 pub fn opened(collection: &str, filter: &str) -> (Browser, DocumentsQuery) {
-    let target = BrowseTarget {
-        collection: collection.parse().expect("a collection path"),
-        filter: FilterTail::from(filter),
-    };
-    match Browser::open(target, DOCUMENTS_PATH, FilterHistory::default()) {
+    let opened = Browser::open(
+        collection.parse().expect("a collection path"),
+        FilterTail::from(filter),
+        DOCUMENTS_PATH,
+        FilterHistory::default(),
+    );
+    match opened {
         (browser, Effect::Query(query)) => (browser, query),
         (_, other) => panic!("no query: {other:?}"),
     }

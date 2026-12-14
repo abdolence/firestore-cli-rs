@@ -3,10 +3,9 @@ name = "firestore-cli"
 version = "0.3.0"
 authors = ["Abdulla Abdurakhmanov <me@abdolence.dev>"]
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "fsq, a command line client for Google Firestore: a SQL REPL with tables, query plans and index statements, and a scripting mode with JSON output"
-homepage = "https://github.com/abdolence/firestore-cli-rs"
 repository = "https://github.com/abdolence/firestore-cli-rs"
 readme = "README.md"
 keywords = ["firestore", "google", "sql", "repl", "cli"]
@@ -18,7 +17,7 @@ name = "fsq"
 path = "src/main.rs"
 
 [dependencies]
-firestore = { version = "0.66", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto", "sql", "admin", "json-conversion", "codegen"] }
+firestore = { version = "0.69", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto", "sql", "admin", "json-conversion", "codegen"] }
 clap = { version = "4.6", features = ["derive"] }
 # custom_styling measures cells by their visible width, so that coloured values line up.
 comfy-table = { version = "8", features = ["custom_styling"] }
@@ -32,8 +31,7 @@ indicatif = "0.18"
 nu-ansi-term = "0.50"
 # The crossterm backend of 0.30 uses crossterm 0.29, the version reedline uses.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-# reedline 0.50 and later need Rust 1.95.
-reedline = "0.49"
+reedline = "0.53"
 # preserve_order keeps the columns of a JSON row in the order of the table's columns.
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,6 @@
 use super::Viewport;
 use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
+use crate::browse::narrowing::Narrowing;
 use crate::browse::new_field::{NewField, NewFieldStep};
 use crate::browse::state::{
     Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, Pane, BROWSE_DOCUMENT_LIMIT,
@@ -19,6 +20,9 @@ use std::borrow::Cow;
 const BROWSE_ERROR_LINES: usize = 4;
 
 const FILTER_PROMPT: &str = "/ ";
+
+/// What the narrowing shows while its text is empty.
+const NARROWING_PLACEHOLDER: &str = "part of a name";
 
 /// What the filter editor shows while it is empty.
 const FILTER_PLACEHOLDER: &str = "WHERE … ORDER BY … LIMIT …";
@@ -136,7 +140,7 @@ impl Browser {
                 hints.push(Hint::new("D", "copy", 1));
             }
         }
-        if self.has_parent() {
+        if self.can_go_back() {
             hints.push(Hint::new("Esc", "back", 7));
         }
         if self.failure().is_some() {
@@ -206,6 +210,23 @@ impl FilterEditor {
     }
 }
 
+impl Narrowing {
+    /// Draws the text of the narrowing after its prompt, and the keys that end the edit on the
+    /// right. Returns where the cursor goes.
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, viewport: &mut Viewport) -> Position {
+        let hints = Hints(vec![
+            Hint::new("Enter", "keep", 2),
+            Hint::new("Esc", "clear", 1),
+        ]);
+        let decorations = Decorations {
+            prompt: FILTER_PROMPT,
+            placeholder: Some(NARROWING_PLACEHOLDER),
+            ghost: None,
+        };
+        self.line().draw(frame, area, viewport, decorations, hints)
+    }
+}
+
 /// What the line of an editor shows around its text.
 struct Decorations<'a> {
     prompt: &'a str,
@@ -271,7 +292,7 @@ impl LineEditor {
 impl FsqError {
     /// This error wrapped at words to `width` columns, in at most [`BROWSE_ERROR_LINES`] lines,
     /// the last of which ends in `…` when more of the error remains.
-    fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
         let text = format!("error: {self}");
         let mut lines: Vec<String> = textwrap::wrap(&text, width.max(1))
             .into_iter()
@@ -291,6 +312,39 @@ impl FsqError {
             .map(|line| Line::from(line).red())
             .collect()
     }
+}
+
+/// Draws the footer of a list of names: the narrowing while it is typed, else `hints`, after the
+/// text the list is narrowed to when it is.
+pub(super) fn draw_list_footer(
+    frame: &mut Frame,
+    area: Rect,
+    viewport: &mut Viewport,
+    narrowing: Option<&Narrowing>,
+    hints: Vec<Hint>,
+) {
+    if let Some(typing) = narrowing.filter(|narrowing| narrowing.is_typing()) {
+        let cursor = typing.draw(frame, area, viewport);
+        frame.set_cursor_position(cursor);
+        return;
+    }
+    let pinned = Hints(vec![Hint::new("?", "help", 0), Hint::new("q", "quit", 0)]);
+    let [left, right] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
+            .spacing(2)
+            .areas(area);
+    let mut spans = Vec::new();
+    let mut room = usize::from(left.width);
+    if let Some(narrowing) = narrowing {
+        let text = cut_middle(narrowing.text(), room / 3);
+        let narrowed = Span::from(format!("{FILTER_PROMPT}{text}"));
+        let separator = Span::from(" · ").dim();
+        room = room.saturating_sub(narrowed.width() + separator.width());
+        spans.extend([narrowed, separator]);
+    }
+    spans.extend(Hints(hints).fitted(room).line().spans);
+    frame.render_widget(Line::from(spans), left);
+    frame.render_widget(pinned.line(), right);
 }
 
 /// A key and what it does, as the footer names it.

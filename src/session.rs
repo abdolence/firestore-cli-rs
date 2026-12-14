@@ -6,6 +6,7 @@ use crate::browse::FilterHistory;
 use crate::codegen::CodegenOptions;
 use crate::collection_tree::{CollectionTree, CollectionTreeTarget};
 use crate::connection::{Connection, EditionStatus, PipelineProbe};
+use crate::databases::DatabaseListing;
 use crate::describe::{DescribeTarget, Description};
 use crate::errors::{FsqError, FsqResult};
 use crate::meta::{meta_help, MetaCommand, Switch};
@@ -43,14 +44,21 @@ pub enum Flow {
     Quit,
 }
 
-/// The names the REPL completes: the collections listed so far and the fields seen in results.
+/// The names the REPL completes: the collections and databases listed so far and the fields seen in
+/// results.
 #[derive(Debug, Default)]
 pub struct Vocabulary {
     pub collections: BTreeSet<String>,
+    pub databases: BTreeSet<String>,
     pub fields: BTreeSet<String>,
 }
 
 impl Vocabulary {
+    fn remember_databases(&mut self, listing: &DatabaseListing) {
+        self.databases
+            .extend(listing.rows().iter().map(|row| row.id.to_string()));
+    }
+
     fn remember_collections(&mut self, collection_ids: &[FirestoreCollectionId]) {
         self.collections
             .extend(collection_ids.iter().map(ToString::to_string));
@@ -134,6 +142,7 @@ impl Session {
             MetaCommand::Help => self
                 .output
                 .print(&meta_help(&self.theme, self.output.width()))?,
+            MetaCommand::ListDatabases => self.list_databases().await?,
             MetaCommand::ListCollections(None) => self.run_statement("SHOW COLLECTIONS").await?,
             MetaCommand::ListCollections(Some(target)) => self.list_collection_tree(target).await?,
             MetaCommand::Describe(target) => self.describe(&target).await?,
@@ -157,8 +166,10 @@ impl Session {
                 self.connection = connected?;
                 self.stop_loading_collections().await;
                 self.greet()?;
+                // The databases belong to the project, which stays.
                 if let Ok(mut vocabulary) = self.vocabulary.lock() {
-                    *vocabulary = Vocabulary::default();
+                    vocabulary.collections.clear();
+                    vocabulary.fields.clear();
                 }
                 if self.interaction == Interaction::Repl {
                     self.start_loading_collections();
@@ -231,6 +242,36 @@ impl Session {
             None => options.offline(sql)?,
         };
         self.output.print(&snippet)
+    }
+
+    async fn list_databases(&self) -> FsqResult<()> {
+        let started = Instant::now();
+        let listing = self
+            .waiting(
+                "listing databases",
+                DatabaseListing::read(&self.connection.db),
+            )
+            .await??;
+        self.remember_databases(&listing);
+        if !listing.unreachable().is_empty() {
+            self.output.notice(
+                &self
+                    .theme
+                    .warning
+                    .apply_to(format!(
+                        "The list is incomplete: Firestore could not reach {}.",
+                        listing.unreachable().join(", ")
+                    ))
+                    .to_string(),
+            )?;
+        }
+        let grid = Grid::databases(listing.rows(), &self.connection.database);
+        let footer = Footer {
+            counted: counted(grid.len(), "database", "databases"),
+            elapsed: started.elapsed(),
+            notes: Vec::new(),
+        };
+        self.print_grids(&[("", &grid)], &footer)
     }
 
     async fn list_collection_tree(&self, target: CollectionTreeTarget) -> FsqResult<()> {
@@ -306,6 +347,24 @@ impl Session {
         }));
     }
 
+    /// Lists the databases of the project for completion in the background, as
+    /// [`Self::start_loading_collections`] lists the collections. A refused listing leaves `\c`
+    /// without names to complete.
+    pub fn start_loading_databases(&self) {
+        let db = self.connection.db.clone();
+        let vocabulary = self.vocabulary.clone();
+        tokio::spawn(async move {
+            match DatabaseListing::read(&db).await {
+                Ok(listing) => {
+                    if let Ok(mut vocabulary) = vocabulary.lock() {
+                        vocabulary.remember_databases(&listing);
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "no databases listed for completion"),
+            }
+        });
+    }
+
     /// Ends the listing that [`Self::start_loading_collections`] started and waits until it has
     /// stopped touching the vocabulary, so that a listing of the previous database cannot land
     /// in the vocabulary of the next one.
@@ -313,6 +372,12 @@ impl Session {
         if let Some(loading) = self.collections_loading.take() {
             loading.abort();
             let _ = loading.await;
+        }
+    }
+
+    fn remember_databases(&self, listing: &DatabaseListing) {
+        if let Ok(mut vocabulary) = self.vocabulary.lock() {
+            vocabulary.remember_databases(listing);
         }
     }
 

@@ -1,4 +1,8 @@
 use super::{Cell, Grid};
+use crate::connection::DatabaseId;
+use crate::databases::DatabaseRow;
+use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
+use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{
     FirestoreCollectionId, FirestoreFieldOverrideOutcome, FirestoreFieldTtlOutcome,
     FirestoreListedCompositeIndex, FirestoreListedField, FirestoreUnrecognisedIndexItem,
@@ -18,6 +22,25 @@ impl Grid {
                 row.push(Some(Cell::Text(format!("{parent}/{collection_id}"))));
             }
             grid.push_row(row);
+        }
+        grid
+    }
+
+    /// The databases `\c` lists. A row holds nothing where the listing reported nothing.
+    pub fn databases(rows: &[DatabaseRow], current: &DatabaseId) -> Self {
+        let mut grid = Grid::new(["database", "edition", "type", "location", "current"]);
+        for row in rows {
+            let is_current = Value {
+                value_type: Some(ValueType::BooleanValue(row.id == *current)),
+            };
+            grid.push_row(vec![
+                Some(Cell::Text(row.id.to_string())),
+                row.edition_name().map(Cell::Text),
+                row.type_name().map(Cell::Text),
+                row.location_name()
+                    .map(|location| Cell::Text(location.to_string())),
+                Some(Cell::Value(is_current)),
+            ]);
         }
         grid
     }
@@ -117,8 +140,9 @@ mod tests {
     use super::*;
     use crate::render::{ExpandedMode, OutputFormat, Theme, View};
     use firestore::{
-        FirestoreCompositeIndex, FirestoreIndexDensity, FirestoreIndexField,
-        FirestoreIndexFieldMode, FirestoreIndexQueryScope, FirestoreIndexState,
+        FirestoreCompositeIndex, FirestoreDatabaseEdition, FirestoreDatabaseType,
+        FirestoreIndexDensity, FirestoreIndexField, FirestoreIndexFieldMode,
+        FirestoreIndexQueryScope, FirestoreIndexState, FirestoreLocationId,
         FirestoreQueryDirection,
     };
 
@@ -131,6 +155,35 @@ mod tests {
             documents_path: "",
         }
         .grid(grid)
+    }
+
+    #[test]
+    fn databases_show_their_edition_type_and_location_and_mark_the_current_one() {
+        let rows = [
+            DatabaseRow {
+                id: DatabaseId::from("(default)"),
+                edition: Some(FirestoreDatabaseEdition::Standard),
+                database_type: Some(FirestoreDatabaseType::FirestoreNative),
+                location: Some(FirestoreLocationId::new("eur3".to_string())),
+            },
+            DatabaseRow {
+                id: DatabaseId::from("orders"),
+                edition: Some(FirestoreDatabaseEdition::Enterprise),
+                database_type: None,
+                location: None,
+            },
+        ];
+
+        assert_eq!(
+            table(&Grid::databases(&rows, &DatabaseId::from("orders"))),
+            r#"╭───────────┬────────────┬────────┬──────────┬─────────╮
+│ database  ┆ edition    ┆ type   ┆ location ┆ current │
+╞═══════════╪════════════╪════════╪══════════╪═════════╡
+│ (default) ┆ standard   ┆ native ┆ eur3     ┆ false   │
+│ orders    ┆ enterprise ┆        ┆          ┆ true    │
+╰───────────┴────────────┴────────┴──────────┴─────────╯
+"#
+        );
     }
 
     #[test]

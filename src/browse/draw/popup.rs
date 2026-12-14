@@ -2,6 +2,7 @@ use super::footer::{Hint, Hints};
 use super::{PopupScroll, Viewport, CURSOR_BAR, SELECTION_MARKER};
 use crate::browse::external::ExternalDraft;
 use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
+use crate::browse::list::ListPopup;
 use crate::browse::new_field::FieldType;
 use crate::browse::state::{Browser, EditorChoice, Popup};
 use crate::browse::tree::{Listing, MaskPath};
@@ -62,7 +63,7 @@ impl Browser {
                     PopupText::Text(error.unwrap_or_default()),
                 )
             }
-            Popup::Help => (PopupTitle::named("keys"), PopupText::Help),
+            Popup::Help => (PopupTitle::named("keys"), PopupText::Help(HELP_SECTIONS)),
         };
         let mut hints = Vec::new();
         if let Popup::Value { .. } = popup {
@@ -299,6 +300,37 @@ impl Browser {
             None => self.level().path().to_string(),
         }
     }
+}
+
+/// Draws the keys of a list, or the whole errors of what failed, over `body`.
+pub(super) fn draw_list_popup(
+    frame: &mut Frame,
+    body: Rect,
+    viewport: &mut Viewport,
+    popup: ListPopup,
+    errors: &[&FsqError],
+) {
+    let (title, text) = match popup {
+        ListPopup::Help => (
+            PopupTitle::named("keys"),
+            PopupText::Help(LIST_HELP_SECTIONS),
+        ),
+        ListPopup::Error => {
+            let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+            (
+                PopupTitle::named("error"),
+                PopupText::Text(errors.join("\n\n")),
+            )
+        }
+    };
+    draw_box(
+        frame,
+        body,
+        viewport,
+        title,
+        text,
+        vec![Hint::new("Esc", "close", 3)],
+    );
 }
 
 /// Draws a box over `body`, the area of the panes, as wide as its text, its title and its
@@ -561,8 +593,8 @@ enum PopupText<'a> {
     Text(String),
     /// Bytes in hexadecimal, after the offset of the first byte of each line.
     Hex(&'a [u8]),
-    /// Every key of the browser, by where it works.
-    Help,
+    /// Every key, by where it works.
+    Help(&'static [HelpSection]),
     Marked(Vec<MarkedLine>),
 }
 
@@ -606,9 +638,9 @@ impl<'a> PopupText<'a> {
                 .max()
                 .unwrap_or_default(),
             Self::Hex(bytes) => hex_line_width(bytes.len().min(HEX_BYTES_PER_LINE)),
-            Self::Help => {
-                let action_column = help_action_column();
-                help_keys()
+            Self::Help(sections) => {
+                let action_column = help_action_column(sections);
+                help_keys(sections)
                     .map(|key| action_column + Span::from(key.action).width())
                     .max()
                     .unwrap_or_default()
@@ -677,12 +709,12 @@ impl<'a> PopupText<'a> {
                     wrapped
                 })
                 .collect(),
-            Self::Help => {
-                let action_column = help_action_column();
+            Self::Help(sections) => {
+                let action_column = help_action_column(sections);
                 let indent = " ".repeat(action_column);
                 let options = textwrap::Options::new(width).subsequent_indent(&indent);
                 let mut lines = Vec::new();
-                for (position, section) in HELP_SECTIONS.iter().enumerate() {
+                for (position, section) in sections.iter().enumerate() {
                     if position > 0 {
                         lines.push(Line::default());
                     }
@@ -727,7 +759,7 @@ fn hex_line_width(count: usize) -> usize {
 }
 
 /// The keys of one place of the browser, and what each does there.
-struct HelpSection {
+pub(super) struct HelpSection {
     title: &'static str,
     keys: &'static [HelpKey],
 }
@@ -742,6 +774,100 @@ const HELP_INDENT: usize = 2;
 /// The widest the help gets, so that its longer lines wrap rather than run across a wide
 /// terminal.
 const HELP_MAX_WIDTH: usize = 80;
+
+const LIST_HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "Lists of databases and collections",
+        keys: &[
+            HelpKey {
+                keys: "↑ ↓  k j",
+                action: "move the cursor",
+            },
+            HelpKey {
+                keys: "PgUp PgDn",
+                action: "move a page",
+            },
+            HelpKey {
+                keys: "Ctrl-U Ctrl-D",
+                action: "move half a page",
+            },
+            HelpKey {
+                keys: "g G  Home End",
+                action: "go to the first or the last row",
+            },
+            HelpKey {
+                keys: "→ l  Enter",
+                action: "open the database or the collection under the cursor",
+            },
+            HelpKey {
+                keys: "← h",
+                action: "from the collections, go up to the databases; the databases are the top",
+            },
+            HelpKey {
+                keys: "Esc  Backspace",
+                action: "drop the narrowing, else as ← h",
+            },
+            HelpKey {
+                keys: "/",
+                action: "narrow the list to the names that contain what is typed, in either case",
+            },
+            HelpKey {
+                keys: "r",
+                action: "list again, keeping the rows until the new ones arrive",
+            },
+            HelpKey {
+                keys: "Ctrl-G",
+                action: "show the whole error of a listing or of an opening that failed",
+            },
+            HelpKey {
+                keys: "?",
+                action: "show these keys",
+            },
+            HelpKey {
+                keys: "Ctrl-C",
+                action: "stop waiting for Firestore, else close the popup, else drop the narrowing being typed, else quit",
+            },
+            HelpKey {
+                keys: "q",
+                action: "quit",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Narrowing",
+        keys: &[
+            HelpKey {
+                keys: "↑ ↓",
+                action: "move through the matches",
+            },
+            HelpKey {
+                keys: "Enter",
+                action: "keep the narrowing and give the keys back to the list",
+            },
+            HelpKey {
+                keys: "Esc",
+                action: "drop the narrowing",
+            },
+            HelpKey {
+                keys: "other keys",
+                action: "edit the text as in the filter editor",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Popup",
+        keys: &[
+            HelpKey {
+                keys: "↑ ↓  k j",
+                action: "scroll a line",
+            },
+            HelpKey {
+                keys: "Esc",
+                action: "close the popup",
+            },
+        ],
+    },
+];
 
 const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection {
@@ -997,13 +1123,13 @@ const HELP_SECTIONS: &[HelpSection] = &[
     },
 ];
 
-fn help_keys() -> impl Iterator<Item = &'static HelpKey> {
-    HELP_SECTIONS.iter().flat_map(|section| section.keys)
+fn help_keys(sections: &'static [HelpSection]) -> impl Iterator<Item = &'static HelpKey> {
+    sections.iter().flat_map(|section| section.keys)
 }
 
 /// The column the actions of the help start at, two after the longest keys.
-fn help_action_column() -> usize {
-    let keys = help_keys()
+fn help_action_column(sections: &'static [HelpSection]) -> usize {
+    let keys = help_keys(sections)
         .map(|key| Span::from(key.keys).width())
         .max()
         .unwrap_or_default();

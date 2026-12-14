@@ -1,8 +1,10 @@
+use crate::databases::EditionName;
 use crate::errors::{is_failed_precondition, FsqError, FsqResult};
 use firestore::errors::FirestoreError;
 use firestore::{
-    FirestoreDatabaseEdition, FirestoreDb, FirestoreDbOptions, FirestoreLiteralsSource,
-    FirestorePipeline, FirestorePipelineSource, FirestoreResult, FIREBASE_DEFAULT_DATABASE_ID,
+    FirestoreDatabaseEdition, FirestoreDatabaseId, FirestoreDb, FirestoreDbOptions,
+    FirestoreLiteralsSource, FirestorePipeline, FirestorePipelineSource, FirestoreResult,
+    ValueStruct, FIREBASE_DEFAULT_DATABASE_ID,
 };
 use std::fmt::{Display, Formatter};
 use tracing::debug;
@@ -43,6 +45,12 @@ impl From<&str> for DatabaseId {
     }
 }
 
+impl From<FirestoreDatabaseId> for DatabaseId {
+    fn from(id: FirestoreDatabaseId) -> Self {
+        Self(id.into_value())
+    }
+}
+
 impl Display for DatabaseId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -71,13 +79,7 @@ impl EditionStatus {
 impl Display for EditionStatus {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Known(FirestoreDatabaseEdition::Standard) => f.write_str("standard"),
-            Self::Known(FirestoreDatabaseEdition::Enterprise) => f.write_str("enterprise"),
-            Self::Known(FirestoreDatabaseEdition::Unknown(raw)) => {
-                write!(f, "edition unknown (raw {raw})")
-            }
-            // The crate may add editions that this version of fsq has no name for.
-            Self::Known(_) => f.write_str("edition unknown"),
+            Self::Known(edition) => EditionName(*edition).fmt(f),
             Self::Unreadable(_) => f.write_str("edition unknown"),
         }
     }
@@ -131,10 +133,39 @@ pub struct Connection {
     pub pipelines: PipelineProbe,
 }
 
+pub enum Reached {
+    Connected(Connection),
+    Missing(MissingDatabase),
+}
+
+impl Reached {
+    pub fn into_connection(self) -> FsqResult<Connection> {
+        match self {
+            Self::Connected(connection) => Ok(connection),
+            Self::Missing(missing) => Err(missing.error),
+        }
+    }
+}
+
+/// A database that Firestore says does not exist. Its client still lists the databases of the
+/// project, which the browser opens on to choose another.
+pub struct MissingDatabase {
+    pub db: FirestoreDb,
+    pub project: ProjectId,
+    pub database: DatabaseId,
+    pub error: FsqError,
+}
+
 impl Connection {
     /// Connects to `database` of `project`, or of the project the firestore crate detects from the
     /// environment when none is given.
     pub async fn open(project: Option<ProjectId>, database: DatabaseId) -> FsqResult<Self> {
+        Self::reach(project, database).await?.into_connection()
+    }
+
+    /// Connects as [`Self::open`] does, except that a database that does not exist is a result
+    /// and no failure.
+    pub async fn reach(project: Option<ProjectId>, database: DatabaseId) -> FsqResult<Reached> {
         let options = match project {
             Some(project) => FirestoreDbOptions::new(project.0),
             None => FirestoreDbOptions::for_default_project_id()
@@ -144,15 +175,33 @@ impl Connection {
         .with_database_id(database.as_str().to_string());
         let project = ProjectId(options.google_project_id.clone());
         let db = FirestoreDb::with_options(options).await?;
-        let edition = EditionStatus::of(db.read_database_edition().await)?;
+        let edition = match EditionStatus::of(db.read_database_edition().await) {
+            Ok(edition) => edition,
+            Err(error) => {
+                return Ok(Reached::Missing(MissingDatabase {
+                    db,
+                    project,
+                    database,
+                    error,
+                }))
+            }
+        };
         let pipelines = PipelineProbe::run(&db).await;
-        Ok(Self {
+        Ok(Reached::Connected(Self {
             db,
             project,
             database,
             edition,
             pipelines,
-        })
+        }))
+    }
+
+    /// A client of `database` of `project`, which asks Firestore nothing: a database that does not
+    /// exist shows when it is first read.
+    pub async fn client(project: &ProjectId, database: &DatabaseId) -> FsqResult<FirestoreDb> {
+        let options = FirestoreDbOptions::new(project.0.clone())
+            .with_database_id(database.as_str().to_string());
+        Ok(FirestoreDb::with_options(options).await?)
     }
 
     pub fn label(&self) -> String {
@@ -200,5 +249,33 @@ mod tests {
             PipelineProbe::of(answered(Code::Unavailable)),
             PipelineProbe::Failed
         );
+    }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_database_that_does_not_exist_is_missing_and_its_client_lists_the_databases() {
+        use crate::databases::DatabaseListing;
+
+        let project = std::env::var("GCP_PROJECT").expect("GCP_PROJECT");
+        let existing =
+            std::env::var("GCP_ENTERPRISE_DATABASE_ID").expect("GCP_ENTERPRISE_DATABASE_ID");
+
+        let reached = Connection::reach(
+            Some(ProjectId::from(project.as_str())),
+            DatabaseId::from("fsq-live-no-such-database"),
+        )
+        .await
+        .expect("a client");
+
+        let Reached::Missing(missing) = reached else {
+            panic!("a database that does not exist connected")
+        };
+        let listing = DatabaseListing::read(&missing.db)
+            .await
+            .expect("the databases of the project");
+        assert!(listing
+            .rows()
+            .iter()
+            .any(|row| row.id == DatabaseId::from(existing.as_str())));
     }
 }
