@@ -74,19 +74,25 @@ fn is_id_argument(before: &str) -> bool {
     )
 }
 
+/// The byte offset just after the last character of `line` that `is_separator` accepts, or 0 when
+/// there is none. A separator may take several bytes, such as a no-break space.
+fn after_last(line: &str, is_separator: impl Fn(char) -> bool) -> usize {
+    line.char_indices()
+        .rev()
+        .find(|&(_, c)| is_separator(c))
+        .map_or(0, |(position, c)| position + c.len_utf8())
+}
+
 impl Completer for SqlCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let line = &line[..pos];
-        let after_space = line
-            .rfind(char::is_whitespace)
-            .map_or(0, |position| position + 1);
+        let after_space = after_last(line, char::is_whitespace);
         let start = if is_id_argument(&line[..after_space]) {
             after_space
         } else {
-            line.rfind(|c: char| {
+            after_last(line, |c| {
                 c.is_whitespace() || matches!(c, ',' | '(' | ')' | '=' | '<' | '>')
             })
-            .map_or(0, |position| position + 1)
         };
         let word = &line[start..];
         let prefix = word.trim_start_matches('`').to_ascii_lowercase();
@@ -160,6 +166,13 @@ mod tests {
         assert_eq!(completions("\\c "), vec!["(default)", "orders-eu"]);
         assert_eq!(completions("\\c or"), vec!["orders-eu"]);
         assert_eq!(completions("\\c (d"), vec!["(default)"]);
+    }
+
+    #[test]
+    fn a_word_after_whitespace_of_several_bytes_completes_as_after_a_space() {
+        assert_eq!(completions("\\c\u{a0}or"), vec!["orders-eu"]);
+        assert_eq!(completions("SELECT * FROM\u{a0}bo"), vec!["books"]);
+        assert_eq!(completions("SELECT (\u{a0}ti"), vec!["title"]);
     }
 
     #[test]
