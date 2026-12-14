@@ -1,7 +1,7 @@
 //! The list of the databases of the project, the level above the list of collections.
 
 use super::editor::FilterHistory;
-use super::list::{Named, NarrowedList, Reading};
+use super::list::{ListPopup, Named, NarrowedList, Reading};
 use super::state::{Effect, Message, Mode, RequestId};
 use crate::connection::{DatabaseId, ProjectId};
 use crate::databases::DatabaseRow;
@@ -95,6 +95,7 @@ impl Databases {
             Message::DatabaseNotOpened { request, error } if self.awaits_client(request) => {
                 self.opening = Opening::Failed(error);
             }
+            Message::ShowError if !self.errors().is_empty() => self.list.show(ListPopup::Error),
             Message::Interrupt => {
                 let connecting = self.is_connecting();
                 self.opening = Opening::Idle;
@@ -122,6 +123,15 @@ impl Databases {
             Reading::Read => &self.unreachable,
             Reading::Stopped | Reading::Pending(_) | Reading::Failed(_) => &[],
         }
+    }
+
+    /// What failed: the listing, then the opening.
+    pub fn errors(&self) -> Vec<&FsqError> {
+        let opening = match &self.opening {
+            Opening::Failed(error) => Some(error),
+            Opening::Idle | Opening::Connecting { .. } => None,
+        };
+        self.list.error().into_iter().chain(opening).collect()
     }
 
     pub fn opening(&self) -> &Opening {
@@ -406,5 +416,21 @@ pub mod tests {
         assert_eq!(databases.list().selected(), 0);
         let (_, chosen) = opened(databases.update(Message::Open));
         assert_eq!(chosen, database("(default)"));
+    }
+
+    #[test]
+    fn ctrl_g_shows_the_error_of_a_failed_listing_or_opening_and_does_nothing_without_one() {
+        let mut databases = listed("(default)", &["(default)", "orders"]);
+        databases.update(Message::ShowError);
+        assert_eq!(databases.mode(), Mode::Panes);
+
+        let (request, _) = opened(databases.update(Message::Open));
+        databases.update(Message::DatabaseNotOpened {
+            request,
+            error: firestore_error("No credentials"),
+        });
+        databases.update(Message::ShowError);
+
+        assert_eq!(databases.mode(), Mode::Popup);
     }
 }

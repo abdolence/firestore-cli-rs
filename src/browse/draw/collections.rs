@@ -109,6 +109,8 @@ mod tests {
         assert!(shown.contains("▌authors"), "{shown}");
         assert!(shown.contains(" books"), "{shown}");
         assert!(shown.contains("← databases"), "{shown}");
+        assert!(shown.contains("r reload"), "{shown}");
+        assert!(shown.contains("? help"), "{shown}");
         assert!(shown.contains("q quit"), "{shown}");
 
         list.update(Message::Move(Movement::Down(1)));
@@ -131,6 +133,28 @@ mod tests {
         assert!(screen.contains("failed"), "{screen}");
         assert!(screen.contains("insufficient permissions"), "{screen}");
         assert!(screen.contains("r reads again"), "{screen}");
+        assert!(screen.contains("Ctrl-G error"), "{screen}");
+    }
+
+    #[test]
+    fn the_keys_popup_shows_what_the_list_takes_and_ctrl_g_shows_the_whole_error() {
+        let mut list = collections(Some(Err(firestore_error(
+            "Missing or insufficient permissions to list the collections",
+        ))));
+
+        list.update(Message::ShowHelp);
+        let keys = screen(&list);
+        assert!(keys.contains("move the cursor"), "{keys}");
+        assert!(keys.contains("Esc close"), "{keys}");
+
+        list.update(Message::ClosePopup);
+        list.update(Message::ShowError);
+        let error = screen(&list);
+        assert!(
+            error.contains("permissions to list the collections"),
+            "{error}"
+        );
+        assert!(error.contains("Esc close"), "{error}");
     }
 
     #[test]

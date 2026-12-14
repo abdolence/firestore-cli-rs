@@ -2,7 +2,7 @@
 //! collection.
 
 use super::editor::FilterHistory;
-use super::list::{Named, NarrowedList};
+use super::list::{ListPopup, Named, NarrowedList};
 use super::state::{Effect, Message, Mode};
 use crate::describe::CollectionPath;
 use firestore::FirestoreCollectionId;
@@ -60,6 +60,7 @@ impl Collections {
                 return Some(Effect::ListRootCollections { request });
             }
             Message::CollectionsListed { request, outcome } => self.list.listed(request, outcome),
+            Message::ShowError if self.list.error().is_some() => self.list.show(ListPopup::Error),
             other => return self.list.update(other),
         }
         None
@@ -203,5 +204,21 @@ mod tests {
             collections.update(Message::Open),
             Some(Effect::OpenCollection(collection("books")))
         );
+    }
+
+    #[test]
+    fn ctrl_g_shows_the_error_of_a_failed_listing_and_does_nothing_without_one() {
+        let mut collections = listed(&["books"]);
+        collections.update(Message::ShowError);
+        assert_eq!(collections.mode(), Mode::Panes);
+
+        let request = request_of(collections.update(Message::Reload).expect("a listing"));
+        collections.update(Message::CollectionsListed {
+            request,
+            outcome: Err(firestore_error("Missing or insufficient permissions")),
+        });
+        collections.update(Message::ShowError);
+
+        assert_eq!(collections.mode(), Mode::Popup);
     }
 }

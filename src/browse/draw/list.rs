@@ -1,4 +1,5 @@
 use super::footer::{draw_list_footer, Hint};
+use super::popup::draw_list_popup;
 use super::{
     pane_title, ListLevel, Viewport, Wait, WaitLabel, BROWSE_SCROLL_PADDING, CURSOR_BAR,
     SELECTION_MARKER,
@@ -7,7 +8,7 @@ use crate::browse::list::{Named, NarrowedList, Reading};
 use crate::browse::state::RequestId;
 use crate::errors::FsqError;
 use crate::render::cut_middle;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, HighlightSpacing, List, ListItem, Paragraph, Wrap};
@@ -51,7 +52,7 @@ impl<Row: Named> ListPane<'_, Row> {
             _ => None,
         };
         let waited = Wait::track(
-            &mut viewport.listing_wait,
+            &mut viewport.list(self.level).wait,
             pending.map(|(request, _)| request),
             now,
         );
@@ -120,7 +121,7 @@ impl<Row: Named> ListPane<'_, Row> {
                 let room = usize::from(block.inner(body).width)
                     .saturating_sub(Span::from(SELECTION_MARKER).width());
                 let items = (self.items)(&shown, room);
-                let selection = viewport.list_state(self.level);
+                let selection = &mut viewport.list(self.level).selection;
                 selection.select(Some(list.selected()));
                 frame.render_stateful_widget(
                     List::new(items)
@@ -135,13 +136,12 @@ impl<Row: Named> ListPane<'_, Row> {
             }
         }
 
-        self.draw_footer(
-            frame,
-            footer,
-            viewport,
-            !shown.is_empty(),
-            pending.is_some(),
-        );
+        match list.popup() {
+            Some(popup) => draw_list_popup(frame, body, viewport, popup, &self.errors),
+            None => viewport.popup = None,
+        }
+        let hints = self.footer_hints(!shown.is_empty(), pending.is_some());
+        draw_list_footer(frame, footer, viewport, list.narrowing(), hints);
         frame.render_widget(Paragraph::new(problems), problem_area);
     }
 
@@ -163,14 +163,7 @@ impl<Row: Named> ListPane<'_, Row> {
         }
     }
 
-    fn draw_footer(
-        self,
-        frame: &mut Frame,
-        area: Rect,
-        viewport: &mut Viewport,
-        has_rows: bool,
-        waiting: bool,
-    ) {
+    fn footer_hints(&self, has_rows: bool, waiting: bool) -> Vec<Hint> {
         let list = self.list;
         let mut hints = vec![Hint::new("↑↓", "move", 1)];
         if has_rows {
@@ -179,14 +172,18 @@ impl<Row: Named> ListPane<'_, Row> {
         if list.total() > 0 {
             hints.push(Hint::new("/", "narrow", 4));
         }
-        hints.extend(self.hints);
+        hints.push(Hint::new("r", "reload", 1));
+        hints.extend(self.hints.iter().copied());
         if list.narrowing().is_some() {
             hints.push(Hint::new("Esc", "clear", 5));
         }
-        if waiting {
-            hints.push(Hint::new("Ctrl-C", "stop", 3));
+        if !self.errors.is_empty() {
+            hints.push(Hint::new("Ctrl-G", "error", 5));
         }
-        draw_list_footer(frame, area, viewport, list.narrowing(), hints);
+        if waiting {
+            hints.push(Hint::new("Ctrl-C", "stop", 6));
+        }
+        hints
     }
 }
 

@@ -62,8 +62,8 @@ static PLAIN_THEME: Theme = Theme::new(false);
 #[derive(Debug, Default)]
 pub struct Viewport {
     documents: ListState,
-    collections: ListState,
-    databases: ListState,
+    collections: ListViewport,
+    databases: ListViewport,
     tree: TableState,
     page_rows: usize,
     /// The byte of the filter being edited that its line starts at.
@@ -83,11 +83,27 @@ enum ListLevel {
     Databases,
 }
 
+/// What a list keeps from one frame to the next.
+#[derive(Debug, Default)]
+struct ListViewport {
+    selection: ListState,
+    wait: Option<Wait>,
+}
+
 impl Viewport {
-    fn list_state(&mut self, level: ListLevel) -> &mut ListState {
+    /// What the list at `level` keeps. Request counters of the lists all start at 1, so a wait
+    /// that outlived its list would pass for the wait of another one: reaching a list ends the
+    /// wait of the other.
+    fn list(&mut self, level: ListLevel) -> &mut ListViewport {
         match level {
-            ListLevel::Collections => &mut self.collections,
-            ListLevel::Databases => &mut self.databases,
+            ListLevel::Collections => {
+                self.databases.wait = None;
+                &mut self.collections
+            }
+            ListLevel::Databases => {
+                self.collections.wait = None;
+                &mut self.databases
+            }
         }
     }
 

@@ -22,6 +22,15 @@ pub enum Reading {
     Failed(FsqError),
 }
 
+/// A box over the list that takes every key until Esc or Ctrl-C closes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListPopup {
+    /// The keys of the list.
+    Help,
+    /// The whole error of what failed.
+    Error,
+}
+
 /// Rows read from Firestore, narrowed to the names that contain a text when one is typed, with a
 /// cursor on one of them.
 #[derive(Debug)]
@@ -36,6 +45,7 @@ pub struct NarrowedList<Row> {
     /// only row when they cannot be read.
     left: Option<Row>,
     landed: bool,
+    popup: Option<ListPopup>,
 }
 
 impl<Row> Default for NarrowedList<Row> {
@@ -49,6 +59,7 @@ impl<Row> Default for NarrowedList<Row> {
             narrowing: None,
             left: None,
             landed: false,
+            popup: None,
         }
     }
 }
@@ -112,12 +123,22 @@ impl<Row: Named> NarrowedList<Row> {
         self.shown().get(self.selected).copied()
     }
 
-    /// What the keys go to: the text of the narrowing while it is typed, else the list.
+    /// What the keys go to: the popup while one is open, the text of the narrowing while it is
+    /// typed, else the list.
     pub fn mode(&self) -> Mode {
-        match &self.narrowing {
-            Some(narrowing) if narrowing.is_typing() => Mode::Narrowing,
-            Some(_) | None => Mode::Panes,
+        match (&self.popup, &self.narrowing) {
+            (Some(_), _) => Mode::Popup,
+            (None, Some(narrowing)) if narrowing.is_typing() => Mode::Narrowing,
+            (None, Some(_) | None) => Mode::Panes,
         }
+    }
+
+    pub fn popup(&self) -> Option<ListPopup> {
+        self.popup
+    }
+
+    pub fn show(&mut self, popup: ListPopup) {
+        self.popup = Some(popup);
     }
 
     pub fn narrowing(&self) -> Option<&Narrowing> {
@@ -126,6 +147,14 @@ impl<Row: Named> NarrowedList<Row> {
 
     pub fn reading(&self) -> &Reading {
         &self.reading
+    }
+
+    /// The error of the last reading, when it failed.
+    pub fn error(&self) -> Option<&FsqError> {
+        match &self.reading {
+            Reading::Failed(error) => Some(error),
+            Reading::Stopped | Reading::Pending(_) | Reading::Read => None,
+        }
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -210,6 +239,8 @@ impl<Row: Named> NarrowedList<Row> {
                 None => {}
             }),
             Message::CancelFilter => self.clear_narrowing(),
+            Message::ShowHelp => self.show(ListPopup::Help),
+            Message::ClosePopup => self.popup = None,
             Message::Interrupt => return self.interrupt(false),
             Message::Quit => return Some(Effect::Quit),
             _ => {}
@@ -218,7 +249,8 @@ impl<Row: Named> NarrowedList<Row> {
     }
 
     /// Ctrl-C stops waiting for the reading, or for what the caller also waits for when
-    /// `waiting_otherwise`, else drops the narrowing being typed, else quits.
+    /// `waiting_otherwise`, else closes the popup, else drops the narrowing being typed, else
+    /// quits.
     pub fn interrupt(&mut self, waiting_otherwise: bool) -> Option<Effect> {
         let was_waiting = self.is_waiting();
         if was_waiting {
@@ -226,6 +258,9 @@ impl<Row: Named> NarrowedList<Row> {
         }
         if was_waiting || waiting_otherwise {
             return Some(Effect::Cancel);
+        }
+        if self.popup.take().is_some() {
+            return None;
         }
         if self.mode() == Mode::Narrowing {
             self.clear_narrowing();
@@ -474,5 +509,20 @@ mod tests {
         assert_eq!(shown(&list), ["authors", "books"]);
         assert!(!list.awaits(request));
         assert_eq!(list.selected(), 1);
+    }
+
+    #[test]
+    fn the_keys_popup_takes_every_key_until_esc_or_ctrl_c_closes_it() {
+        let mut list = listed(&["books"]);
+
+        list.update(Message::ShowHelp);
+        assert_eq!(list.mode(), Mode::Popup);
+        list.update(Message::ClosePopup);
+        assert_eq!(list.mode(), Mode::Panes);
+
+        list.update(Message::ShowHelp);
+        assert_eq!(list.update(Message::Interrupt), None);
+        assert_eq!(list.mode(), Mode::Panes);
+        assert_eq!(list.update(Message::Interrupt), Some(Effect::Quit));
     }
 }

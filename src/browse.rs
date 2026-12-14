@@ -190,11 +190,11 @@ impl Page {
     fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
         match self {
             Self::Databases(databases) => {
-                let message = message_for(key, databases.mode(), viewport.page_rows())?;
+                let message = list_message_for(viewport, databases.mode(), key)?;
                 databases.update(message)
             }
             Self::Collections(collections) => {
-                let message = message_for(key, collections.mode(), viewport.page_rows())?;
+                let message = list_message_for(viewport, collections.mode(), key)?;
                 collections.update(message)
             }
             Self::Browsing { browser, .. } => pressed(browser, viewport, key),
@@ -374,6 +374,17 @@ async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqRes
             }
         };
     }
+}
+
+/// What `key` asks of a list in `mode`: while its popup is open, a move scrolls the popup and asks
+/// nothing of the list.
+fn list_message_for(viewport: &mut Viewport, mode: Mode, key: KeyEvent) -> Option<Message> {
+    let page_rows = viewport.page_rows();
+    if let (Mode::Popup, Some(movement)) = (mode, movement_for(key, page_rows)) {
+        viewport.scroll_popup(movement);
+        return None;
+    }
+    message_for(key, mode, page_rows)
 }
 
 /// Takes `key`: while a box is open over the panes, a move scrolls its text, and any other key
@@ -1276,6 +1287,23 @@ mod tests {
             &mut Viewport::default(),
             KeyEvent::new(code, KeyModifiers::NONE),
         )
+    }
+
+    #[test]
+    fn in_the_list_question_mark_shows_the_keys_and_esc_closes_them() {
+        let mut page = listing_of(&["books"]);
+
+        assert_eq!(list_key(&mut page, KeyCode::Char('?')), None);
+        let Page::Collections(collections) = &page else {
+            panic!("no list")
+        };
+        assert_eq!(collections.mode(), Mode::Popup);
+
+        list_key(&mut page, KeyCode::Esc);
+        let Page::Collections(collections) = &page else {
+            panic!("no list")
+        };
+        assert_eq!(collections.mode(), Mode::Panes);
     }
 
     fn shown_by(page: &Page) -> Vec<String> {

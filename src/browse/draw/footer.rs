@@ -328,7 +328,7 @@ pub(super) fn draw_list_footer(
         frame.set_cursor_position(cursor);
         return;
     }
-    let pinned = Hints(vec![Hint::new("q", "quit", 0)]);
+    let pinned = Hints(vec![Hint::new("?", "help", 0), Hint::new("q", "quit", 0)]);
     let [left, right] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
             .spacing(2)
