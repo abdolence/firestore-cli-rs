@@ -2,7 +2,7 @@ use super::SQL_KEYWORDS;
 use crate::meta::META_COMMANDS;
 use crate::session::SharedVocabulary;
 use firestore::FirestoreSqlFieldName;
-use reedline::{Completer, Span, Suggestion};
+use reedline::{Completer, CompletionResult, Span, Suggestion};
 
 const COLLECTION_KEYWORDS: &[&str] = &["FROM", "JOIN", "INTO", "UPDATE", "COLLECTION"];
 
@@ -75,7 +75,7 @@ fn is_id_argument(before: &str) -> bool {
 }
 
 impl Completer for SqlCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let line = &line[..pos];
         let after_space = line
             .rfind(char::is_whitespace)
@@ -90,7 +90,8 @@ impl Completer for SqlCompleter {
         };
         let word = &line[start..];
         let prefix = word.trim_start_matches('`').to_ascii_lowercase();
-        self.candidates(line, start)
+        let suggestions: Vec<Suggestion> = self
+            .candidates(line, start)
             .into_iter()
             .filter(|candidate| {
                 candidate
@@ -108,7 +109,8 @@ impl Completer for SqlCompleter {
                 append_whitespace: true,
                 match_indices: None,
             })
-            .collect()
+            .collect();
+        CompletionResult::fresh(suggestions)
     }
 }
 
@@ -126,8 +128,9 @@ mod tests {
         };
         SqlCompleter::new(Arc::new(Mutex::new(vocabulary)))
             .complete(line, line.len())
-            .into_iter()
-            .map(|suggestion| suggestion.value)
+            .suggestions()
+            .iter()
+            .map(|suggestion| suggestion.value.clone())
             .collect()
     }
 
