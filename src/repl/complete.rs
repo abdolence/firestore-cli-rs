@@ -36,6 +36,9 @@ impl SqlCompleter {
         if matches!(previous.as_str(), "\\D" | "\\BROWSE") {
             return vocabulary.collections.iter().cloned().collect();
         }
+        if previous == "\\C" {
+            return vocabulary.databases.iter().cloned().collect();
+        }
         // After the ON of a join a field belongs; after that of CREATE INDEX a collection does.
         let creates_index =
             previous == "ON" && line.trim_start().to_ascii_uppercase().starts_with("CREATE");
@@ -98,6 +101,7 @@ mod tests {
     fn completions(line: &str) -> Vec<String> {
         let vocabulary = Vocabulary {
             collections: ["books", "order-lines"].map(String::from).into(),
+            databases: ["(default)", "orders-eu"].map(String::from).into(),
             fields: ["rating", "title"].map(String::from).into(),
         };
         SqlCompleter::new(Arc::new(Mutex::new(vocabulary)))
@@ -126,6 +130,12 @@ mod tests {
         assert_eq!(completions("\\browse bo"), vec!["books"]);
         assert_eq!(completions("\\browse ord"), vec!["order-lines"]);
         assert_eq!(completions("\\browse books ORD"), vec!["ORDER"]);
+    }
+
+    #[test]
+    fn connect_completes_the_database_id_as_it_is() {
+        assert_eq!(completions("\\c "), vec!["(default)", "orders-eu"]);
+        assert_eq!(completions("\\c or"), vec!["orders-eu"]);
     }
 
     #[test]

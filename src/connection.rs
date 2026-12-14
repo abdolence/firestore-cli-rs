@@ -1,8 +1,10 @@
+use crate::databases::EditionName;
 use crate::errors::{is_failed_precondition, FsqError, FsqResult};
 use firestore::errors::FirestoreError;
 use firestore::{
-    FirestoreDatabaseEdition, FirestoreDb, FirestoreDbOptions, FirestoreLiteralsSource,
-    FirestorePipeline, FirestorePipelineSource, FirestoreResult, FIREBASE_DEFAULT_DATABASE_ID,
+    FirestoreDatabaseEdition, FirestoreDatabaseId, FirestoreDb, FirestoreDbOptions,
+    FirestoreLiteralsSource, FirestorePipeline, FirestorePipelineSource, FirestoreResult,
+    ValueStruct, FIREBASE_DEFAULT_DATABASE_ID,
 };
 use std::fmt::{Display, Formatter};
 use tracing::debug;
@@ -43,6 +45,12 @@ impl From<&str> for DatabaseId {
     }
 }
 
+impl From<FirestoreDatabaseId> for DatabaseId {
+    fn from(id: FirestoreDatabaseId) -> Self {
+        Self(id.into_value())
+    }
+}
+
 impl Display for DatabaseId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -71,13 +79,7 @@ impl EditionStatus {
 impl Display for EditionStatus {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Known(FirestoreDatabaseEdition::Standard) => f.write_str("standard"),
-            Self::Known(FirestoreDatabaseEdition::Enterprise) => f.write_str("enterprise"),
-            Self::Known(FirestoreDatabaseEdition::Unknown(raw)) => {
-                write!(f, "edition unknown (raw {raw})")
-            }
-            // The crate may add editions that this version of fsq has no name for.
-            Self::Known(_) => f.write_str("edition unknown"),
+            Self::Known(edition) => EditionName(*edition).fmt(f),
             Self::Unreadable(_) => f.write_str("edition unknown"),
         }
     }

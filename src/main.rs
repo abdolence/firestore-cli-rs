@@ -3,6 +3,7 @@ mod browse;
 mod codegen;
 mod collection_tree;
 mod connection;
+mod databases;
 mod describe;
 mod errors;
 mod export;

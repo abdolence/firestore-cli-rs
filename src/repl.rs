@@ -97,6 +97,7 @@ pub async fn run(mut session: Session) -> FsqResult<()> {
             .to_string(),
     )?;
     session.start_loading_collections();
+    session.start_loading_databases();
     let mut editor = Reedline::create()
         .with_validator(Box::new(StatementValidator))
         .with_highlighter(Box::new(SqlHighlighter))

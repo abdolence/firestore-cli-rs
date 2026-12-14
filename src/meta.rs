@@ -24,6 +24,8 @@ pub enum MetaCommand {
     /// `\x full N`: row `N` of the last result in the expanded view, counting from 1.
     ExpandedRow(NonZeroUsize),
     Connect(DatabaseId),
+    /// `\c` without a database: lists the databases of the project.
+    ListDatabases,
     /// Without an argument, toggles.
     Timing(Option<Switch>),
     /// Without an argument, toggles.
@@ -87,8 +89,8 @@ pub const META_COMMANDS: &[MetaCommandHelp] = &[
         summary: "expanded view, one block per document; auto when a table is too wide; full shows every field with its type and whole value, and full N shows row N of the last result",
     },
     MetaCommandHelp {
-        usage: "\\c <database>",
-        summary: "connect to another database of the project",
+        usage: "\\c [<database>]",
+        summary: "connect to another database of the project, or without one list its databases",
     },
     MetaCommandHelp {
         usage: "\\timing [on|off]",
@@ -184,7 +186,7 @@ impl FromStr for MetaCommand {
             },
             "\\c" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
                 [database] => Self::Connect(DatabaseId::from(*database)),
-                [] => return Err(FsqError::missing_meta_argument("\\c", "a database ID")),
+                [] => Self::ListDatabases,
                 [_, extra, ..] => {
                     return Err(FsqError::invalid_meta_argument(
                         "\\c",
@@ -290,7 +292,7 @@ mod tests {
     use crate::browse::FilterTail;
     use crate::codegen::tests::binding;
     use crate::describe::SampleSize;
-    use crate::errors::{InvalidMetaArgument, MissingMetaArgument};
+    use crate::errors::InvalidMetaArgument;
 
     fn parsed(line: &str) -> MetaCommand {
         line.parse().expect(line)
@@ -331,6 +333,8 @@ mod tests {
             parsed("\\c firestore-rs-enterprise"),
             MetaCommand::Connect(DatabaseId::from("firestore-rs-enterprise"))
         );
+        assert_eq!(parsed("\\c"), MetaCommand::ListDatabases);
+        assert_eq!(parsed("\\c  "), MetaCommand::ListDatabases);
         assert_eq!(
             parsed("\\d users/alice/orders --sample 20"),
             MetaCommand::Describe(DescribeTarget {
@@ -416,13 +420,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(
-            "\\c".parse::<MetaCommand>(),
-            Err(FsqError::MissingMetaArgument(MissingMetaArgument {
-                command: "\\c",
-                ..
-            }))
-        ));
         assert!(matches!(
             "\\frobnicate".parse::<MetaCommand>(),
             Err(FsqError::UnknownMetaCommand(UnknownMetaCommand { command })) if command == "\\frobnicate"
