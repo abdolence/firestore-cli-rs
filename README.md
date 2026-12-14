@@ -16,8 +16,8 @@ query format of the Enterprise edition. The SQL dialect is documented in the
   [Results](#results);
 * **Query plans:** `EXPLAIN` draws the plan as a tree, with a warning when it reads every document, see
   [Query plans](#query-plans);
-* **Collection browser:** `fsq browse` lists the collections of the database to choose from, shows the documents of a
-  collection full screen, opens maps, arrays and subcollections, and filters with the end of a `SELECT`, see
+* **Collection browser:** `fsq browse` lists the collections of the database, and above them the databases of the
+  project, to choose from, shows the documents of a collection full screen, opens maps, arrays and subcollections, and filters with the end of a `SELECT`, see
   [Browsing a collection](#browsing-a-collection);
 * **Collections and fields:** `\l` and `\d` list the collections and the field paths of a collection, see
   [Exploring collections](#exploring-collections);
@@ -84,6 +84,11 @@ writes, or the metadata server on Google Cloud. `gcloud auth login` authorises o
 
 The prompt shows `project/database (edition)`, and `\c <database>` connects to another database of the project.
 
+`\c` without a database lists the databases of the project: the ID, edition, type and location of each, and whether it is
+the current one. It leaves out databases in Datastore mode, works with `--format json`, and needs the
+`datastore.databases.list` permission. When Firestore could not reach a location, a line on stderr names it. Tab after
+`\c` completes a database ID.
+
 ### Editions
 
 SQL needs a database of the Firestore Enterprise edition. On a Standard edition database Firestore refuses `SELECT` and
@@ -106,7 +111,7 @@ A statement ends with `;` and can span several lines. A line that starts with `\
 | `\d <collection>` | lists the field paths of a collection; see [Describing a collection](#describing-a-collection) |
 | `\browse [<collection> [filter]]` | browses a collection full screen, or lists the collections to choose from when none is given; see [Browsing a collection](#browsing-a-collection) |
 | `\x [on\|off\|auto\|full [N]]` | switches the expanded view, or shows every field; see [Expanded and full views](#expanded-and-full-views) |
-| `\c <database>` | connects to another database of the project |
+| `\c [<database>]` | connects to another database of the project, or lists the databases of the project when none is given; see [Connecting](#connecting) |
 | `\timing [on\|off]` | adds the round trip time and the execution stats to the footer |
 | `\wait [on\|off]` | waits for `CREATE INDEX` and `ALTER COLLECTION` to finish, on by default |
 | `\gen ['SELECT']` | shows the fluent Rust code of a `SELECT`, or of the last one that ran; see [Fluent Rust code](#fluent-rust-code) |
@@ -116,7 +121,7 @@ A statement ends with `;` and can span several lines. A line that starts with `\
 `INSERT`, `UPDATE` and `DELETE` run as typed, with no confirmation, and print how many documents they modified.
 
 * Tab completes a collection after `FROM`, `JOIN`, `INTO`, `UPDATE`, `COLLECTION`, `\d` and the `ON` of
-  `CREATE INDEX`, a meta-command at the start of a line, and otherwise a keyword or a field of the rows and
+  `CREATE INDEX`, a database after `\c`, a meta-command at the start of a line, and otherwise a keyword or a field of the rows and
   descriptions shown so far;
 * Ctrl-C stops a running statement; a write that reached Firestore before it may still apply;
 * the arguments of `\l`, `\d` and `\gen` are split as a shell splits them, so text that holds spaces or quotes is
@@ -220,16 +225,18 @@ the one under the cursor:
 fsq -p my-project -d my-database browse
 ```
 
+← at that list goes up to the databases of the project, and Enter on one opens its collections.
+
 The main keys are below, and `?` in the browser lists them all:
 
 | Key | What it does |
 |---|---|
 | ↑ and ↓, `k` and `j` | moves the cursor |
 | →, `l` | opens the map, array, subcollection or collection under the cursor; in the documents, moves to the tree |
-| ←, `h` | closes the map or array under the cursor, or moves up a level; in the documents of a collection under the root, moves up to the list of the collections |
+| ←, `h` | closes the map or array under the cursor, or moves up a level; in the documents of a collection under the root, moves up to the list of the collections, and from that list to the list of the databases |
 | Enter | opens a closed map, array, subcollection or collection, and in the documents moves to the tree; on a leaf or an open map or array, shows the value whole in a popup that Esc closes |
 | Tab | switches between the documents and the tree |
-| `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor; in the list of collections, narrows the list by typing |
+| `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor; in the lists of collections and databases, narrows the list by typing |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
 | `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
@@ -275,7 +282,26 @@ The main keys are below, and `?` in the browser lists them all:
   opened;
 * a database without collections shows `no collections in this database`. A listing that fails shows its error under the
   keys, and `r` lists again;
+* ← and `h`, and Esc and Backspace once no narrowing is left to drop, go up to the list of databases;
 * Ctrl-C stops a listing that is pending, and quits when nothing is.
+
+**Database list**
+
+* the list shows the databases of the project, one row each with the ID, edition, type and location, and `*` before the
+  database the browser is on. The cursor starts on that database. →, `l` and Enter open the collection list of the
+  database under the cursor, and going up from a collection list returns here with the cursor on the database it came
+  from. `fsq browse` still starts at the collection list of the database `-d` names;
+* databases in Datastore mode are left out. Every other database is listed, whatever its edition or type, and the
+  edition and type only inform: a database that cannot be opened shows Firestore's error;
+* `/` narrows the list to the databases whose ID contains what is typed, as it does the list of collections;
+* when Firestore could not reach a location, the list holds the databases of the others, the title says `incomplete`
+  and the unreachable locations show under the keys;
+* when Firestore refuses to list the databases, such as for a missing `datastore.databases.list` permission, its error
+  shows under the keys and the list holds the current database alone, so that Enter goes straight back to its
+  collections. `r` lists again;
+* opening a database in `\browse` leaves the connection of the REPL as it was: after `q` the prompt is on the database
+  it showed before;
+* Ctrl-C stops a listing or an opening that is pending, and quits when nothing is.
 
 **Subcollections**
 
