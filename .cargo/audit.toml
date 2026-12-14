@@ -1,0 +1,4 @@
+[advisories]
+# chrono is unmaintained, but it is in Cargo.lock only as an optional dependency of serde_with that
+# nothing here enables, so it is never compiled. Drop this once the lock no longer lists chrono.
+ignore = ["RUSTSEC-2026-0543"]
