@@ -1,7 +1,6 @@
 use super::list::{ListPane, ListWords};
 use super::{ListLevel, Viewport};
 use crate::browse::databases::{Databases, Opening};
-use crate::browse::list::Reading;
 use crate::connection::DatabaseId;
 use crate::databases::DatabaseRow;
 use crate::render::cut_middle;
@@ -18,13 +17,6 @@ const CURRENT_MARKER: &str = "* ";
 
 impl Databases {
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
-        let mut errors = Vec::new();
-        if let Reading::Failed(error) = self.list().reading() {
-            errors.push(error);
-        }
-        if let Opening::Failed(error) = self.opening() {
-            errors.push(error);
-        }
         let warnings = match self.unreachable() {
             [] => Vec::new(),
             unreachable => vec![format!(
@@ -46,7 +38,7 @@ impl Databases {
                 none_read: "no databases in this project",
             },
             opening,
-            errors,
+            errors: self.errors(),
             warnings,
             hints: Vec::new(),
             items: &|rows, room| {
@@ -130,7 +122,7 @@ mod tests {
     use super::*;
     use crate::browse::databases::tests::listing;
     use crate::browse::draw::list::fixtures::drawn;
-    use crate::browse::editor::{FilterHistory, LineEdit};
+    use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::{Effect, Message, Movement};
     use crate::connection::ProjectId;
@@ -142,11 +134,9 @@ mod tests {
     };
 
     fn databases(answer: Option<FsqResult<DatabaseListing>>) -> Databases {
-        let (mut databases, Effect::ListDatabases { request }) = Databases::open(
-            ProjectId::from("latestbit"),
-            DatabaseId::from("(default)"),
-            FilterHistory::default(),
-        ) else {
+        let (mut databases, Effect::ListDatabases { request }) =
+            Databases::open(ProjectId::from("latestbit"), DatabaseId::from("(default)"))
+        else {
             panic!("no listing")
         };
         if let Some(outcome) = answer {
@@ -231,7 +221,6 @@ mod tests {
         let (mut list, Effect::ListDatabases { request }) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
-            FilterHistory::default(),
         ) else {
             panic!("no listing")
         };

@@ -1,7 +1,6 @@
 //! The list of the root collections of the database, the level above the browser of a
 //! collection.
 
-use super::editor::FilterHistory;
 use super::list::{ListPopup, Named, NarrowedList};
 use super::state::{Effect, Message, Mode};
 use crate::describe::CollectionPath;
@@ -13,24 +12,19 @@ impl Named for FirestoreCollectionId {
     }
 }
 
-/// The root collections of the database, with a cursor on one of them. It holds the filter
-/// history while no browser does.
-#[derive(Debug, Default)]
+/// The root collections of the database, with a cursor on one of them.
+#[derive(Debug)]
 pub struct Collections {
     list: NarrowedList<FirestoreCollectionId>,
     documents_path: String,
-    /// The filters of the browsers opened from this list, for the next one to recall. A browser
-    /// holds them while it is open.
-    history: FilterHistory,
 }
 
 impl Collections {
-    pub fn open(documents_path: &str, history: FilterHistory) -> (Self, Effect) {
+    pub fn open(documents_path: &str) -> (Self, Effect) {
         let (list, request) = NarrowedList::open(None);
         let collections = Self {
             list,
             documents_path: documents_path.to_string(),
-            history,
         };
         (collections, Effect::ListRootCollections { request })
     }
@@ -80,20 +74,6 @@ impl Collections {
     pub fn documents_path(&self) -> &str {
         &self.documents_path
     }
-
-    pub fn take_history(&mut self) -> FilterHistory {
-        std::mem::take(&mut self.history)
-    }
-
-    /// This list, with the filters of the browser that was closed to return to it.
-    pub fn recalling(mut self, history: FilterHistory) -> Self {
-        self.history = history;
-        self
-    }
-
-    pub fn into_history(self) -> FilterHistory {
-        self.history
-    }
 }
 
 #[cfg(test)]
@@ -122,7 +102,7 @@ mod tests {
     }
 
     fn listed(ids: &[&str]) -> Collections {
-        let (mut collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let (mut collections, effect) = Collections::open(DOCUMENTS_PATH);
         collections.update(Message::CollectionsListed {
             request: request_of(effect),
             outcome: Ok(collection_ids(ids)),
@@ -145,9 +125,9 @@ mod tests {
 
     #[test]
     fn nothing_opens_while_the_list_is_pending_empty_failed_or_narrowed_to_nothing() {
-        let (mut pending, _) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let (mut pending, _) = Collections::open(DOCUMENTS_PATH);
         let mut empty = listed(&[]);
-        let (mut failed, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let (mut failed, effect) = Collections::open(DOCUMENTS_PATH);
         failed.update(Message::CollectionsListed {
             request: request_of(effect),
             outcome: Err(firestore_error("Missing or insufficient permissions")),
@@ -192,7 +172,7 @@ mod tests {
 
     #[test]
     fn a_listing_that_failed_leaves_the_collection_left_as_the_only_row_and_it_opens() {
-        let (collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let (collections, effect) = Collections::open(DOCUMENTS_PATH);
         let mut collections = collections.coming_from("books".parse().expect("a collection ID"));
         collections.update(Message::CollectionsListed {
             request: request_of(effect),

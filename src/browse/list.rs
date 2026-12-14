@@ -39,53 +39,43 @@ pub struct NarrowedList<Row> {
     narrowing: Option<Narrowing>,
     /// The row the user came from: the cursor goes to it when the rows are first read, and it is the
     /// only row when they cannot be read.
-    left: Option<Row>,
+    came_from: Option<Row>,
     landed: bool,
     popup: Option<ListPopup>,
 }
 
-impl<Row> Default for NarrowedList<Row> {
-    /// A list that holds nothing, to stand where a list that was moved away was.
-    fn default() -> Self {
-        Self {
-            rows: Vec::new(),
-            reading: Reading::default(),
-            last_request: RequestId::default(),
-            selected: 0,
-            narrowing: None,
-            left: None,
-            landed: false,
-            popup: None,
-        }
-    }
-}
-
 impl<Row: Named> NarrowedList<Row> {
-    pub fn open(left: Option<Row>) -> (Self, RequestId) {
+    pub fn open(came_from: Option<Row>) -> (Self, RequestId) {
         let request = RequestId::default().following();
         let list = Self {
+            rows: Vec::new(),
             reading: Reading::Pending(request),
             last_request: request,
-            left,
-            ..Self::default()
+            selected: 0,
+            narrowing: None,
+            came_from,
+            landed: false,
+            popup: None,
         };
         (list, request)
     }
 
-    pub fn coming_from(mut self, left: Row) -> Self {
-        self.left = Some(left);
+    pub fn coming_from(mut self, row: Row) -> Self {
+        self.came_from = Some(row);
         self
     }
 
-    pub fn left(&self) -> Option<&Row> {
-        self.left.as_ref()
+    pub fn came_from(&self) -> Option<&Row> {
+        self.came_from.as_ref()
     }
 
     /// The rows read so far, which a reading that fails or stops leaves as they are. When there
     /// are none, the row the user came from, so that there is a way back.
     fn rows(&self) -> &[Row] {
         match &self.reading {
-            Reading::Stopped | Reading::Failed(_) if self.rows.is_empty() => self.left.as_slice(),
+            Reading::Stopped | Reading::Failed(_) if self.rows.is_empty() => {
+                self.came_from.as_slice()
+            }
             Reading::Stopped | Reading::Pending(_) | Reading::Read | Reading::Failed(_) => {
                 &self.rows
             }
@@ -194,9 +184,9 @@ impl<Row: Named> NarrowedList<Row> {
             return;
         }
         let position = self
-            .left
+            .came_from
             .as_ref()
-            .and_then(|left| self.position_of(left.name()));
+            .and_then(|came_from| self.position_of(came_from.name()));
         self.selected = position.unwrap_or(self.selected);
     }
 

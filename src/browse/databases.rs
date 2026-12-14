@@ -1,6 +1,5 @@
 //! The list of the databases of the project, the level above the list of collections.
 
-use super::editor::FilterHistory;
 use super::list::{ListPopup, Named, NarrowedList, Reading};
 use super::state::{Effect, Message, Mode, RequestId};
 use crate::connection::{DatabaseId, ProjectId};
@@ -24,8 +23,7 @@ pub enum Opening {
 }
 
 /// The databases of the project, with a cursor on one of them. The database the browser is on is
-/// the row the list comes from, so that the list holds it when the listing fails. It holds the
-/// filter history while no browser does.
+/// the row the list comes from, so that the list holds it when the listing fails.
 #[derive(Debug)]
 pub struct Databases {
     project: ProjectId,
@@ -33,32 +31,29 @@ pub struct Databases {
     opening: Opening,
     /// The locations Firestore could not list databases from, as the last listing reported them.
     unreachable: Vec<String>,
-    history: FilterHistory,
 }
 
 impl Databases {
-    pub fn open(project: ProjectId, current: DatabaseId, history: FilterHistory) -> (Self, Effect) {
+    pub fn open(project: ProjectId, current: DatabaseId) -> (Self, Effect) {
         let (list, request) = NarrowedList::open(Some(DatabaseRow::from(current)));
         let databases = Self {
             project,
             list,
             opening: Opening::Idle,
             unreachable: Vec::new(),
-            history,
         };
         (databases, Effect::ListDatabases { request })
     }
 
     /// A list of the databases of `project`, for a browser whose database could not be opened,
     /// and the listing that reads them.
-    pub fn missing(project: ProjectId, error: FsqError, history: FilterHistory) -> (Self, Effect) {
+    pub fn missing(project: ProjectId, error: FsqError) -> (Self, Effect) {
         let (list, request) = NarrowedList::open(None);
         let databases = Self {
             project,
             list,
             opening: Opening::Failed(error),
             unreachable: Vec::new(),
-            history,
         };
         (databases, Effect::ListDatabases { request })
     }
@@ -84,7 +79,7 @@ impl Databases {
                 if let Ok(listing) = &outcome {
                     self.unreachable = listing.unreachable().to_vec();
                 }
-                let kept = self.list.left();
+                let kept = self.list.came_from();
                 let rows = outcome.map(|listing| listing.rows_including(kept));
                 self.list.listed(request, rows);
             }
@@ -141,7 +136,7 @@ impl Databases {
     }
 
     pub fn current(&self) -> Option<&DatabaseId> {
-        self.list.left().map(|row| &row.id)
+        self.list.came_from().map(|row| &row.id)
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -154,14 +149,6 @@ impl Databases {
 
     pub fn awaits_client(&self, request: RequestId) -> bool {
         matches!(&self.opening, Opening::Connecting { request: connecting } if *connecting == request)
-    }
-
-    pub fn take_history(&mut self) -> FilterHistory {
-        std::mem::take(&mut self.history)
-    }
-
-    pub fn into_history(self) -> FilterHistory {
-        self.history
     }
 }
 
@@ -210,11 +197,7 @@ pub mod tests {
     }
 
     fn opening(current: &str) -> (Databases, RequestId) {
-        let (databases, effect) = Databases::open(
-            ProjectId::from("latestbit"),
-            database(current),
-            FilterHistory::default(),
-        );
+        let (databases, effect) = Databases::open(ProjectId::from("latestbit"), database(current));
         (databases, request_of(effect))
     }
 
@@ -231,7 +214,6 @@ pub mod tests {
         let (mut databases, effect) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
-            FilterHistory::default(),
         );
         databases.update(Message::DatabasesListed {
             request: request_of(effect),
@@ -415,7 +397,6 @@ pub mod tests {
         let (mut databases, _) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
-            FilterHistory::default(),
         );
         assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
         assert!(matches!(databases.opening(), Opening::Failed(_)));

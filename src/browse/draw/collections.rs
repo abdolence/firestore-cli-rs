@@ -2,7 +2,6 @@ use super::footer::Hint;
 use super::list::{ListPane, ListWords};
 use super::{ListLevel, Viewport};
 use crate::browse::collections::Collections;
-use crate::browse::list::Reading;
 use crate::render::cut_middle;
 use ratatui::widgets::ListItem;
 use ratatui::Frame;
@@ -10,10 +9,6 @@ use std::time::Instant;
 
 impl Collections {
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
-        let errors = match self.list().reading() {
-            Reading::Failed(error) => vec![error],
-            Reading::Stopped | Reading::Pending(_) | Reading::Read => Vec::new(),
-        };
         ListPane {
             level: ListLevel::Collections,
             list: self.list(),
@@ -27,7 +22,7 @@ impl Collections {
                 none_read: "no collections in this database",
             },
             opening: None,
-            errors,
+            errors: self.list().error().into_iter().collect(),
             warnings: Vec::new(),
             hints: vec![Hint::new("←", "databases", 3)],
             items: &|collections, room| {
@@ -45,7 +40,7 @@ impl Collections {
 mod tests {
     use super::*;
     use crate::browse::draw::list::fixtures::drawn;
-    use crate::browse::editor::{FilterHistory, LineEdit};
+    use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::{Effect, Message, Movement};
     use crate::errors::FsqResult;
@@ -54,7 +49,7 @@ mod tests {
 
     fn collections(answer: Option<FsqResult<&[&str]>>) -> Collections {
         let (mut collections, Effect::ListRootCollections { request }) =
-            Collections::open(DOCUMENTS_PATH, FilterHistory::default())
+            Collections::open(DOCUMENTS_PATH)
         else {
             panic!("no listing")
         };

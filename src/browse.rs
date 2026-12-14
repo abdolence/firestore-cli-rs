@@ -83,11 +83,14 @@ pub async fn run(
 ) -> FsqResult<()> {
     require_terminal()?;
     let documents_path = connection.db.get_documents_path();
-    let history_so_far = std::mem::take(history);
     let (page, first_effect) = match target.collection {
         Some(collection) => {
-            let (browser, query) =
-                Browser::open(collection, target.filter, documents_path, history_so_far);
+            let (browser, query) = Browser::open(
+                collection,
+                target.filter,
+                documents_path,
+                std::mem::take(history),
+            );
             (
                 Page::Browsing {
                     browser: Box::new(browser),
@@ -97,7 +100,7 @@ pub async fn run(
             )
         }
         None => {
-            let (list, listing) = Collections::open(documents_path, history_so_far);
+            let (list, listing) = Collections::open(documents_path);
             (Page::Collections(list), listing)
         }
     };
@@ -113,11 +116,7 @@ pub async fn run(
 /// Firestore gave for `missing` shown. Fails as [`run`] does.
 pub async fn run_missing(missing: MissingDatabase, history: &mut FilterHistory) -> FsqResult<()> {
     require_terminal()?;
-    let (databases, listing) = Databases::missing(
-        missing.project.clone(),
-        missing.error,
-        std::mem::take(history),
-    );
+    let (databases, listing) = Databases::missing(missing.project.clone(), missing.error);
     let on = Origin {
         project: &missing.project,
         database: &missing.database,
@@ -149,9 +148,9 @@ async fn drive(
     history: &mut FilterHistory,
 ) -> FsqResult<()> {
     let browsed = BROWSER_TASK
-        .scope((), browse(on, &mut page, first_effect))
+        .scope((), browse(on, &mut page, first_effect, history))
         .await;
-    *history = page.into_history();
+    page.return_history(history);
     browsed
 }
 
@@ -200,26 +199,32 @@ impl Page {
         }
     }
 
+    /// Opens the collection chosen from the list, with the filters of `history` to recall, which it
+    /// takes.
     fn open_collection(
         &mut self,
         collection: CollectionPath,
+        history: &mut FilterHistory,
         viewport: &mut Viewport,
     ) -> Option<Effect> {
         let Self::Collections(list) = self else {
             return None;
         };
-        let mut list = std::mem::take(list);
-        let history = list.take_history();
         let (browser, query) = Browser::open(
             collection,
             FilterTail::default(),
             list.documents_path(),
-            history,
+            std::mem::take(history),
         );
-        *self = Self::Browsing {
+        let browsing = Self::Browsing {
             browser: Box::new(browser),
-            list: Some(list),
+            list: None,
         };
+        if let Self::Collections(chosen_from) = std::mem::replace(self, browsing) {
+            if let Self::Browsing { list, .. } = self {
+                *list = Some(chosen_from);
+            }
+        }
         viewport.end_waits();
         Some(query)
     }
@@ -227,19 +232,24 @@ impl Page {
     /// Goes up from the browser of a root collection to the list of the root collections, and
     /// returns the listing that reads it, unless the browser was opened from the list and the list
     /// had been read. A list that was still being read when the collection opened is read again,
-    /// since the call for it was cancelled when going up.
-    fn back_to_collections(&mut self, viewport: &mut Viewport) -> Option<Effect> {
+    /// since the call for it was cancelled when going up. The filters of the browser go back to
+    /// `history`.
+    fn back_to_collections(
+        &mut self,
+        history: &mut FilterHistory,
+        viewport: &mut Viewport,
+    ) -> Option<Effect> {
         let Self::Browsing { browser, list } = self else {
             return None;
         };
-        let history = browser.take_history();
+        *history = browser.take_history();
         let (list, listing) = match list.take() {
             Some(mut list) => {
                 let listing = list.is_waiting().then(|| list.read_again());
-                (list.recalling(history), listing)
+                (list, listing)
             }
             None => {
-                let (list, listing) = Collections::open(browser.documents_path(), history);
+                let (list, listing) = Collections::open(browser.documents_path());
                 let named = browser.level().path().collection_id().clone();
                 (list.coming_from(named), Some(listing))
             }
@@ -255,10 +265,10 @@ impl Page {
         current: DatabaseId,
         viewport: &mut Viewport,
     ) -> Option<Effect> {
-        let Self::Collections(list) = self else {
+        if !matches!(self, Self::Collections(_)) {
             return None;
-        };
-        let (databases, listing) = Databases::open(project, current, list.take_history());
+        }
+        let (databases, listing) = Databases::open(project, current);
         *self = Self::Databases(databases);
         viewport.end_waits();
         Some(listing)
@@ -278,7 +288,7 @@ impl Page {
         if !databases.awaits_client(request) {
             return None;
         }
-        let (list, listing) = Collections::open(documents_path, databases.take_history());
+        let (list, listing) = Collections::open(documents_path);
         *self = Self::Collections(list);
         viewport.end_waits();
         Some(listing)
@@ -292,18 +302,22 @@ impl Page {
         }
     }
 
-    fn into_history(self) -> FilterHistory {
-        match self {
-            Self::Databases(databases) => databases.into_history(),
-            Self::Collections(list) => list.into_history(),
-            Self::Browsing { browser, .. } => browser.into_history(),
+    /// Gives the filters of the browser, if one is open, back to `history`.
+    fn return_history(self, history: &mut FilterHistory) {
+        if let Self::Browsing { browser, .. } = self {
+            *history = browser.into_history();
         }
     }
 }
 
 /// Draws after every key, message and resize, and every [`ANIMATION_TICK`] while the page waits
 /// for Firestore. In between it sleeps.
-async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqResult<()> {
+async fn browse(
+    on: Origin<'_>,
+    page: &mut Page,
+    first_effect: Effect,
+    history: &mut FilterHistory,
+) -> FsqResult<()> {
     let project = on.project;
     let mut db = on.db;
     let mut current = on.database.clone();
@@ -334,12 +348,12 @@ async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqRes
                 continue;
             }
             Some(Effect::OpenCollection(collection)) => {
-                effect = page.open_collection(collection, &mut viewport);
+                effect = page.open_collection(collection, history, &mut viewport);
                 continue;
             }
             Some(Effect::BackToCollections) => {
                 calls.cancel();
-                effect = page.back_to_collections(&mut viewport);
+                effect = page.back_to_collections(history, &mut viewport);
                 continue;
             }
             Some(Effect::Write(write)) => calls.write(&db, write),
@@ -1217,8 +1231,7 @@ mod tests {
 
     /// A page of the list of the collections `ids`, listed, with the cursor on the first.
     fn listing_of(ids: &[&str]) -> Page {
-        let (mut list, Effect::ListRootCollections { request }) =
-            Collections::open(DOCUMENTS_PATH, FilterHistory::default())
+        let (mut list, Effect::ListRootCollections { request }) = Collections::open(DOCUMENTS_PATH)
         else {
             panic!("no listing")
         };
@@ -1232,7 +1245,7 @@ mod tests {
         Page::Collections(list)
     }
 
-    fn choose(page: &mut Page, viewport: &mut Viewport, id: &str) {
+    fn choose(page: &mut Page, history: &mut FilterHistory, viewport: &mut Viewport, id: &str) {
         let Some(effect) = page.update(Message::Open) else {
             panic!("nothing opens")
         };
@@ -1241,7 +1254,7 @@ mod tests {
             Effect::OpenCollection(id.parse().expect("a collection path"))
         );
         let Some(Effect::Query(query)) =
-            page.open_collection(id.parse().expect("a path"), viewport)
+            page.open_collection(id.parse().expect("a path"), history, viewport)
         else {
             panic!("no query")
         };
@@ -1252,14 +1265,22 @@ mod tests {
     fn going_up_from_a_chosen_collection_returns_to_the_list_where_it_was_left() {
         let mut page = listing_of(&["authors", "books", "orders"]);
         page.update(Message::Move(Movement::Down(1)));
-        choose(&mut page, &mut Viewport::default(), "books");
+        choose(
+            &mut page,
+            &mut FilterHistory::default(),
+            &mut Viewport::default(),
+            "books",
+        );
         assert!(matches!(page, Page::Browsing { .. }));
 
         assert_eq!(
             page.update(Message::Collapse),
             Some(Effect::BackToCollections)
         );
-        assert_eq!(page.back_to_collections(&mut Viewport::default()), None);
+        assert_eq!(
+            page.back_to_collections(&mut FilterHistory::default(), &mut Viewport::default()),
+            None
+        );
 
         assert!(matches!(page, Page::Collections(_)));
         assert_eq!(
@@ -1272,11 +1293,16 @@ mod tests {
     fn going_up_to_a_list_that_was_still_being_read_reads_it_again() {
         let mut page = listing_of(&["authors", "books"]);
         page.update(Message::Reload);
-        choose(&mut page, &mut Viewport::default(), "authors");
+        choose(
+            &mut page,
+            &mut FilterHistory::default(),
+            &mut Viewport::default(),
+            "authors",
+        );
         page.update(Message::Collapse);
 
         let Some(Effect::ListRootCollections { request }) =
-            page.back_to_collections(&mut Viewport::default())
+            page.back_to_collections(&mut FilterHistory::default(), &mut Viewport::default())
         else {
             panic!("no listing")
         };
@@ -1303,7 +1329,7 @@ mod tests {
             Some(Effect::BackToCollections)
         );
         let Some(Effect::ListRootCollections { request }) =
-            page.back_to_collections(&mut Viewport::default())
+            page.back_to_collections(&mut FilterHistory::default(), &mut Viewport::default())
         else {
             panic!("no listing")
         };
@@ -1342,12 +1368,22 @@ mod tests {
         let mut page = listing_of(&["books", "orders"]);
         let mut viewport = Viewport::default();
         let start = Instant::now();
-        choose(&mut page, &mut viewport, "books");
+        choose(
+            &mut page,
+            &mut FilterHistory::default(),
+            &mut viewport,
+            "books",
+        );
         text_of(&page, &mut viewport, start);
         page.update(Message::Collapse);
-        page.back_to_collections(&mut viewport);
+        page.back_to_collections(&mut FilterHistory::default(), &mut viewport);
         page.update(Message::Move(Movement::Down(1)));
-        choose(&mut page, &mut viewport, "orders");
+        choose(
+            &mut page,
+            &mut FilterHistory::default(),
+            &mut viewport,
+            "orders",
+        );
 
         let later = text_of(&page, &mut viewport, start + Duration::from_secs(41));
 
@@ -1442,8 +1478,9 @@ mod tests {
 
     #[test]
     fn the_filters_that_ran_are_recalled_by_the_next_collection_opened_from_the_list() {
+        let mut history = FilterHistory::default();
         let mut page = listing_of(&["books", "orders"]);
-        choose(&mut page, &mut Viewport::default(), "books");
+        choose(&mut page, &mut history, &mut Viewport::default(), "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1457,10 +1494,10 @@ mod tests {
             outcome: Ok(vec![]),
         });
         page.update(Message::Collapse);
-        page.back_to_collections(&mut Viewport::default());
+        page.back_to_collections(&mut history, &mut Viewport::default());
         page.update(Message::Move(Movement::Down(1)));
 
-        choose(&mut page, &mut Viewport::default(), "orders");
+        choose(&mut page, &mut history, &mut Viewport::default(), "orders");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1545,9 +1582,44 @@ mod tests {
     }
 
     #[test]
-    fn the_filters_that_ran_survive_a_visit_to_the_databases() {
+    fn the_filters_that_ran_go_back_to_the_history_when_the_browser_closes() {
+        let mut history = FilterHistory::default();
         let mut page = listing_of(&["books"]);
-        choose(&mut page, &mut Viewport::default(), "books");
+        choose(&mut page, &mut history, &mut Viewport::default(), "books");
+        let Page::Browsing { browser, .. } = &mut page else {
+            panic!("no browser")
+        };
+        browser.update(Message::EditFilter);
+        browser.update(Message::Paste("WHERE pages > 100".to_string()));
+        let Some(Effect::Query(query)) = browser.update(Message::RunFilter) else {
+            panic!("no query")
+        };
+        browser.update(Message::DocumentsLoaded {
+            request: query.request,
+            outcome: Ok(vec![]),
+        });
+
+        page.return_history(&mut history);
+
+        let (mut next, _) = Browser::open(
+            "orders".parse().expect("a path"),
+            FilterTail::default(),
+            DOCUMENTS_PATH,
+            history,
+        );
+        next.update(Message::EditFilter);
+        next.update(Message::Recall(Recall::Older));
+        assert_eq!(
+            next.filter_editor().map(|editor| editor.line().text()),
+            Some("WHERE pages > 100")
+        );
+    }
+
+    #[test]
+    fn the_filters_that_ran_survive_a_visit_to_the_databases() {
+        let mut history = FilterHistory::default();
+        let mut page = listing_of(&["books"]);
+        choose(&mut page, &mut history, &mut Viewport::default(), "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1561,7 +1633,7 @@ mod tests {
             outcome: Ok(vec![]),
         });
         page.update(Message::Collapse);
-        page.back_to_collections(&mut Viewport::default());
+        page.back_to_collections(&mut history, &mut Viewport::default());
         go_up_to_databases(
             &mut page,
             &mut Viewport::default(),
@@ -1580,7 +1652,7 @@ mod tests {
             request,
             outcome: Ok(vec!["books".parse().expect("a collection ID")]),
         });
-        choose(&mut page, &mut Viewport::default(), "books");
+        choose(&mut page, &mut history, &mut Viewport::default(), "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
