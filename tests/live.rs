@@ -397,3 +397,26 @@ fn index_rights_sync_declares_the_indexes_of_every_group_of_the_file() {
     expected.sort();
     assert_eq!(created, expected);
 }
+
+#[test]
+fn c_without_a_database_lists_the_databases_and_marks_the_current_one() {
+    let current = std::env::var("GCP_ENTERPRISE_DATABASE_ID").expect("GCP_ENTERPRISE_DATABASE_ID");
+
+    let run = fsq(&["--format", "jsonl"], "\\c\n");
+
+    assert!(run.succeeded, "{}", run.stderr);
+    let rows: Vec<Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    let marked: Vec<&Value> = rows.iter().filter(|row| row["current"] == true).collect();
+    assert_eq!(marked.len(), 1, "{rows:?}");
+    assert_eq!(marked[0]["database"], current.as_str());
+    assert_eq!(marked[0]["edition"], "enterprise");
+    assert!(marked[0]["location"].is_string(), "{:?}", marked[0]);
+    assert!(
+        rows.iter().all(|row| row["type"] != "datastore"),
+        "{rows:?}"
+    );
+}

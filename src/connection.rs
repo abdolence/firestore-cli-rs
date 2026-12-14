@@ -250,4 +250,32 @@ mod tests {
             PipelineProbe::Failed
         );
     }
+
+    #[cfg(feature = "ci-live")]
+    #[tokio::test]
+    async fn a_database_that_does_not_exist_is_missing_and_its_client_lists_the_databases() {
+        use crate::databases::DatabaseListing;
+
+        let project = std::env::var("GCP_PROJECT").expect("GCP_PROJECT");
+        let existing =
+            std::env::var("GCP_ENTERPRISE_DATABASE_ID").expect("GCP_ENTERPRISE_DATABASE_ID");
+
+        let reached = Connection::reach(
+            Some(ProjectId::from(project.as_str())),
+            DatabaseId::from("fsq-live-no-such-database"),
+        )
+        .await
+        .expect("a client");
+
+        let Reached::Missing(missing) = reached else {
+            panic!("a database that does not exist connected")
+        };
+        let listing = DatabaseListing::read(&missing.db)
+            .await
+            .expect("the databases of the project");
+        assert!(listing
+            .rows()
+            .iter()
+            .any(|row| row.id == DatabaseId::from(existing.as_str())));
+    }
 }
