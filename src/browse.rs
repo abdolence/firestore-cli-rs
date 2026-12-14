@@ -200,7 +200,11 @@ impl Page {
         }
     }
 
-    fn open_collection(&mut self, collection: CollectionPath) -> Option<Effect> {
+    fn open_collection(
+        &mut self,
+        collection: CollectionPath,
+        viewport: &mut Viewport,
+    ) -> Option<Effect> {
         let Self::Collections(list) = self else {
             return None;
         };
@@ -216,12 +220,13 @@ impl Page {
             browser: Box::new(browser),
             list: Some(list),
         };
+        viewport.end_waits();
         Some(query)
     }
 
     /// Goes up from the browser of a root collection to the list of the root collections, and
     /// returns the listing that reads it unless the browser was opened from it.
-    fn back_to_collections(&mut self) -> Option<Effect> {
+    fn back_to_collections(&mut self, viewport: &mut Viewport) -> Option<Effect> {
         let Self::Browsing { browser, list } = self else {
             return None;
         };
@@ -235,21 +240,33 @@ impl Page {
             }
         };
         *self = Self::Collections(list);
+        viewport.end_waits();
         listing
     }
 
-    fn back_to_databases(&mut self, project: ProjectId, current: DatabaseId) -> Option<Effect> {
+    fn back_to_databases(
+        &mut self,
+        project: ProjectId,
+        current: DatabaseId,
+        viewport: &mut Viewport,
+    ) -> Option<Effect> {
         let Self::Collections(list) = self else {
             return None;
         };
         let (databases, listing) = Databases::open(project, current, list.take_history());
         *self = Self::Databases(databases);
+        viewport.end_waits();
         Some(listing)
     }
 
     /// Opens the list of the root collections of the database under `documents_path`. `None`
     /// when this page does not wait for the client the call `request` made.
-    fn open_database(&mut self, documents_path: &str, request: RequestId) -> Option<Effect> {
+    fn open_database(
+        &mut self,
+        documents_path: &str,
+        request: RequestId,
+        viewport: &mut Viewport,
+    ) -> Option<Effect> {
         let Self::Databases(databases) = self else {
             return None;
         };
@@ -258,6 +275,7 @@ impl Page {
         }
         let (list, listing) = Collections::open(documents_path, databases.take_history());
         *self = Self::Collections(list);
+        viewport.end_waits();
         Some(listing)
     }
 
@@ -299,7 +317,7 @@ async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqRes
             }
             Some(Effect::ListDatabases { request }) => calls.list_databases(&db, request),
             Some(Effect::OpenDatabase { request, database }) if database == current => {
-                effect = page.open_database(db.get_documents_path(), request);
+                effect = page.open_database(db.get_documents_path(), request, &mut viewport);
                 continue;
             }
             Some(Effect::OpenDatabase { request, database }) => {
@@ -307,16 +325,16 @@ async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqRes
             }
             Some(Effect::BackToDatabases) => {
                 calls.cancel();
-                effect = page.back_to_databases(project.clone(), current.clone());
+                effect = page.back_to_databases(project.clone(), current.clone(), &mut viewport);
                 continue;
             }
             Some(Effect::OpenCollection(collection)) => {
-                effect = page.open_collection(collection);
+                effect = page.open_collection(collection, &mut viewport);
                 continue;
             }
             Some(Effect::BackToCollections) => {
                 calls.cancel();
-                effect = page.back_to_collections();
+                effect = page.back_to_collections(&mut viewport);
                 continue;
             }
             Some(Effect::Write(write)) => calls.write(&db, write),
@@ -342,7 +360,8 @@ async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqRes
                 answer = calls.answer() => break match answer {
                     Answer::Message(message) => page.update(message),
                     Answer::Connected { request, outcome: Ok((opened, client)) } => {
-                        let listing = page.open_database(client.get_documents_path(), request);
+                        let listing =
+                            page.open_database(client.get_documents_path(), request, &mut viewport);
                         if listing.is_some() {
                             db = client;
                             current = opened;
@@ -1208,7 +1227,7 @@ mod tests {
         Page::Collections(list)
     }
 
-    fn choose(page: &mut Page, id: &str) {
+    fn choose(page: &mut Page, viewport: &mut Viewport, id: &str) {
         let Some(effect) = page.update(Message::Open) else {
             panic!("nothing opens")
         };
@@ -1216,7 +1235,9 @@ mod tests {
             effect,
             Effect::OpenCollection(id.parse().expect("a collection path"))
         );
-        let Some(Effect::Query(query)) = page.open_collection(id.parse().expect("a path")) else {
+        let Some(Effect::Query(query)) =
+            page.open_collection(id.parse().expect("a path"), viewport)
+        else {
             panic!("no query")
         };
         assert_eq!(query.collection.to_string(), id);
@@ -1226,14 +1247,14 @@ mod tests {
     fn going_up_from_a_chosen_collection_returns_to_the_list_where_it_was_left() {
         let mut page = listing_of(&["authors", "books", "orders"]);
         page.update(Message::Move(Movement::Down(1)));
-        choose(&mut page, "books");
+        choose(&mut page, &mut Viewport::default(), "books");
         assert!(matches!(page, Page::Browsing { .. }));
 
         assert_eq!(
             page.update(Message::Collapse),
             Some(Effect::BackToCollections)
         );
-        assert_eq!(page.back_to_collections(), None);
+        assert_eq!(page.back_to_collections(&mut Viewport::default()), None);
 
         assert!(matches!(page, Page::Collections(_)));
         assert_eq!(
@@ -1254,7 +1275,9 @@ mod tests {
             page.update(Message::Collapse),
             Some(Effect::BackToCollections)
         );
-        let Some(Effect::ListRootCollections { request }) = page.back_to_collections() else {
+        let Some(Effect::ListRootCollections { request }) =
+            page.back_to_collections(&mut Viewport::default())
+        else {
             panic!("no listing")
         };
         assert!(page.is_waiting());
@@ -1270,6 +1293,55 @@ mod tests {
             page.update(Message::Open),
             Some(Effect::OpenCollection("orders".parse().expect("a path")))
         );
+    }
+
+    /// The text of a frame of `page` drawn at `now`.
+    fn text_of(page: &Page, viewport: &mut Viewport, now: Instant) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(70, 12)).expect("a test terminal");
+        terminal
+            .draw(|frame| page.draw(frame, viewport, now))
+            .expect("a frame");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn a_wait_for_the_documents_of_a_collection_left_does_not_pass_for_the_wait_of_the_next() {
+        let mut page = listing_of(&["books", "orders"]);
+        let mut viewport = Viewport::default();
+        let start = Instant::now();
+        choose(&mut page, &mut viewport, "books");
+        text_of(&page, &mut viewport, start);
+        page.update(Message::Collapse);
+        page.back_to_collections(&mut viewport);
+        page.update(Message::Move(Movement::Down(1)));
+        choose(&mut page, &mut viewport, "orders");
+
+        let later = text_of(&page, &mut viewport, start + Duration::from_secs(41));
+
+        assert!(later.contains("loading"), "{later}");
+        assert!(!later.contains("41 s"), "{later}");
+    }
+
+    #[test]
+    fn a_wait_for_a_list_left_does_not_pass_for_the_wait_of_the_next() {
+        let mut page = listing_of(&["books"]);
+        let mut viewport = Viewport::default();
+        let start = Instant::now();
+        page.update(Message::Reload);
+        text_of(&page, &mut viewport, start);
+
+        go_up_to_databases(&mut page, &mut viewport, "(default)", &["(default)"]);
+        page.update(Message::Reload);
+        let later = text_of(&page, &mut viewport, start + Duration::from_secs(3));
+
+        assert!(later.contains("listing"), "{later}");
+        assert!(!later.contains("3 s"), "{later}");
     }
 
     fn list_key(page: &mut Page, code: KeyCode) -> Option<Effect> {
@@ -1344,7 +1416,7 @@ mod tests {
     #[test]
     fn the_filters_that_ran_are_recalled_by_the_next_collection_opened_from_the_list() {
         let mut page = listing_of(&["books", "orders"]);
-        choose(&mut page, "books");
+        choose(&mut page, &mut Viewport::default(), "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1358,10 +1430,10 @@ mod tests {
             outcome: Ok(vec![]),
         });
         page.update(Message::Collapse);
-        page.back_to_collections();
+        page.back_to_collections(&mut Viewport::default());
         page.update(Message::Move(Movement::Down(1)));
 
-        choose(&mut page, "orders");
+        choose(&mut page, &mut Viewport::default(), "orders");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1376,14 +1448,16 @@ mod tests {
 
     /// Goes up from the list of collections `page` shows to the databases of `latestbit` on
     /// `current`, and lists `ids`.
-    fn go_up_to_databases(page: &mut Page, current: &str, ids: &[&str]) {
+    fn go_up_to_databases(page: &mut Page, viewport: &mut Viewport, current: &str, ids: &[&str]) {
         assert_eq!(
             page.update(Message::Collapse),
             Some(Effect::BackToDatabases)
         );
-        let Some(Effect::ListDatabases { request }) =
-            page.back_to_databases(ProjectId::from("latestbit"), DatabaseId::from(current))
-        else {
+        let Some(Effect::ListDatabases { request }) = page.back_to_databases(
+            ProjectId::from("latestbit"),
+            DatabaseId::from(current),
+            viewport,
+        ) else {
             panic!("no listing")
         };
         page.update(Message::DatabasesListed {
@@ -1397,7 +1471,12 @@ mod tests {
     ) {
         let mut page = listing_of(&["books"]);
 
-        go_up_to_databases(&mut page, "orders", &["(default)", "orders", "stock"]);
+        go_up_to_databases(
+            &mut page,
+            &mut Viewport::default(),
+            "orders",
+            &["(default)", "orders", "stock"],
+        );
 
         assert!(matches!(page, Page::Databases(_)));
         let Some(Effect::OpenDatabase { database, .. }) = page.update(Message::Open) else {
@@ -1410,17 +1489,26 @@ mod tests {
     fn opening_a_database_lists_its_collections_and_ignores_a_client_nobody_waits_for() {
         const ORDERS_DOCUMENTS: &str = "projects/latestbit/databases/orders/documents";
         let mut page = listing_of(&["books"]);
-        go_up_to_databases(&mut page, "(default)", &["(default)", "orders"]);
+        go_up_to_databases(
+            &mut page,
+            &mut Viewport::default(),
+            "(default)",
+            &["(default)", "orders"],
+        );
         let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
             panic!("no database opened")
         };
 
         assert_eq!(
-            page.open_database(ORDERS_DOCUMENTS, request.following()),
+            page.open_database(
+                ORDERS_DOCUMENTS,
+                request.following(),
+                &mut Viewport::default()
+            ),
             None
         );
         assert!(matches!(page, Page::Databases(_)));
-        let listing = page.open_database(ORDERS_DOCUMENTS, request);
+        let listing = page.open_database(ORDERS_DOCUMENTS, request, &mut Viewport::default());
 
         assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
         let Page::Collections(list) = &page else {
@@ -1432,7 +1520,7 @@ mod tests {
     #[test]
     fn the_filters_that_ran_survive_a_visit_to_the_databases() {
         let mut page = listing_of(&["books"]);
-        choose(&mut page, "books");
+        choose(&mut page, &mut Viewport::default(), "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1446,13 +1534,18 @@ mod tests {
             outcome: Ok(vec![]),
         });
         page.update(Message::Collapse);
-        page.back_to_collections();
-        go_up_to_databases(&mut page, "(default)", &["(default)"]);
+        page.back_to_collections(&mut Viewport::default());
+        go_up_to_databases(
+            &mut page,
+            &mut Viewport::default(),
+            "(default)",
+            &["(default)"],
+        );
         let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
             panic!("no database opened")
         };
         let Some(Effect::ListRootCollections { request }) =
-            page.open_database(DOCUMENTS_PATH, request)
+            page.open_database(DOCUMENTS_PATH, request, &mut Viewport::default())
         else {
             panic!("no listing")
         };
@@ -1460,7 +1553,7 @@ mod tests {
             request,
             outcome: Ok(vec!["books".parse().expect("a collection ID")]),
         });
-        choose(&mut page, "books");
+        choose(&mut page, &mut Viewport::default(), "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };

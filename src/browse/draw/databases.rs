@@ -128,7 +128,6 @@ impl Columns {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::collections::Collections;
     use crate::browse::databases::tests::listing;
     use crate::browse::draw::list::fixtures::drawn;
     use crate::browse::editor::{FilterHistory, LineEdit};
@@ -137,12 +136,10 @@ mod tests {
     use crate::connection::ProjectId;
     use crate::databases::DatabaseListing;
     use crate::errors::FsqResult;
-    use crate::render::fixtures::DOCUMENTS_PATH;
     use firestore::{
         FirestoreDatabaseEdition, FirestoreDatabaseId, FirestoreDatabaseListing,
         FirestoreDatabaseType, FirestoreListedDatabase, FirestoreLocationId,
     };
-    use std::time::Duration;
 
     fn databases(answer: Option<FsqResult<DatabaseListing>>) -> Databases {
         let (mut databases, Effect::ListDatabases { request }) = Databases::open(
@@ -227,28 +224,6 @@ mod tests {
 
         assert!(shown.contains("incomplete"), "{shown}");
         assert!(shown.contains("locations/europe-west1"), "{shown}");
-    }
-
-    #[test]
-    fn a_wait_for_one_list_does_not_carry_over_to_the_other() {
-        let (collections, _) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
-        let databases = databases(None);
-        let mut viewport = Viewport::default();
-        let start = Instant::now();
-        drawn(70, &mut viewport, start, |frame, viewport, now| {
-            collections.draw(frame, viewport, now)
-        });
-
-        let later = drawn(
-            70,
-            &mut viewport,
-            start + Duration::from_secs(3),
-            |frame, viewport, now| databases.draw(frame, viewport, now),
-        )
-        .join("\n");
-
-        assert!(later.contains("listing"), "{later}");
-        assert!(!later.contains("3 s"), "{later}");
     }
 
     #[test]

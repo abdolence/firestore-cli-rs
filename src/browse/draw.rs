@@ -89,20 +89,20 @@ struct ListViewport {
 }
 
 impl Viewport {
-    /// What the list at `level` keeps. Request counters of the lists all start at 1, so a wait
-    /// that outlived its list would pass for the wait of another one: reaching a list ends the
-    /// wait of the other.
     fn list(&mut self, level: ListLevel) -> &mut ListViewport {
         match level {
-            ListLevel::Collections => {
-                self.databases.wait = None;
-                &mut self.collections
-            }
-            ListLevel::Databases => {
-                self.collections.wait = None;
-                &mut self.databases
-            }
+            ListLevel::Collections => &mut self.collections,
+            ListLevel::Databases => &mut self.databases,
         }
+    }
+
+    /// Forgets every wait on Firestore. Request IDs restart for each page, so a wait that outlived
+    /// its page would pass for the wait of the next page that holds the same ID.
+    pub fn end_waits(&mut self) {
+        self.query_wait = None;
+        self.listing_wait = None;
+        self.collections.wait = None;
+        self.databases.wait = None;
     }
 
     /// The rows of the focused pane, or of the popup, in the last frame drawn, at least one.
