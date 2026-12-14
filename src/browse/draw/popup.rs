@@ -800,8 +800,12 @@ const LIST_HELP_SECTIONS: &[HelpSection] = &[
                 action: "open the database or the collection under the cursor",
             },
             HelpKey {
-                keys: "← h  Esc  Backspace",
-                action: "from the collections, go up to the databases, once the narrowing is dropped; the databases are the top",
+                keys: "← h",
+                action: "from the collections, go up to the databases; the databases are the top",
+            },
+            HelpKey {
+                keys: "Esc  Backspace",
+                action: "drop the narrowing, else as ← h",
             },
             HelpKey {
                 keys: "/",
