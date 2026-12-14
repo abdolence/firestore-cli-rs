@@ -20,7 +20,7 @@ mod state;
 mod tree;
 mod write;
 
-use crate::connection::{Connection, DatabaseId, ProjectId};
+use crate::connection::{Connection, DatabaseId, MissingDatabase, ProjectId};
 use crate::databases::DatabaseListing;
 use crate::describe::CollectionPath;
 use crate::errors::{is_existing_document, is_failed_precondition, FsqError, FsqResult};
@@ -81,13 +81,10 @@ pub async fn run(
     target: BrowseTarget,
     history: &mut FilterHistory,
 ) -> FsqResult<()> {
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(FsqError::BrowseNeedsTerminal);
-    }
-    let db = &connection.db;
-    let documents_path = db.get_documents_path();
+    require_terminal()?;
+    let documents_path = connection.db.get_documents_path();
     let history_so_far = std::mem::take(history);
-    let (mut page, first_effect) = match target.collection {
+    let (page, first_effect) = match target.collection {
         Some(collection) => {
             let (browser, query) =
                 Browser::open(collection, target.filter, documents_path, history_so_far);
@@ -104,8 +101,55 @@ pub async fn run(
             (Page::Collections(list), listing)
         }
     };
+    let on = Origin {
+        project: &connection.project,
+        database: &connection.database,
+        db: connection.db.clone(),
+    };
+    drive(on, page, first_effect, history).await
+}
+
+/// Browses the databases of the project of `missing`, to choose one that exists, with the error
+/// Firestore gave for `missing` shown. Fails as [`run`] does.
+pub async fn run_missing(missing: MissingDatabase, history: &mut FilterHistory) -> FsqResult<()> {
+    require_terminal()?;
+    let (databases, listing) = Databases::missing(
+        missing.project.clone(),
+        missing.error,
+        std::mem::take(history),
+    );
+    let on = Origin {
+        project: &missing.project,
+        database: &missing.database,
+        db: missing.db,
+    };
+    drive(on, Page::Databases(databases), listing, history).await
+}
+
+fn require_terminal() -> FsqResult<()> {
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(FsqError::BrowseNeedsTerminal)
+    }
+}
+
+/// Where the browser starts: the database it has a client for. Opening another database replaces
+/// the client in the browser alone, and leaves the connection of the session as it was.
+struct Origin<'a> {
+    project: &'a ProjectId,
+    database: &'a DatabaseId,
+    db: FirestoreDb,
+}
+
+async fn drive(
+    on: Origin<'_>,
+    mut page: Page,
+    first_effect: Effect,
+    history: &mut FilterHistory,
+) -> FsqResult<()> {
     let browsed = BROWSER_TASK
-        .scope((), browse(connection, &mut page, first_effect))
+        .scope((), browse(on, &mut page, first_effect))
         .await;
     *history = page.into_history();
     browsed
@@ -243,11 +287,10 @@ impl Page {
 
 /// Draws after every key, message and resize, and every [`ANIMATION_TICK`] while the page waits
 /// for Firestore. In between it sleeps.
-async fn browse(connection: &Connection, page: &mut Page, first_effect: Effect) -> FsqResult<()> {
-    // Opening another database replaces these two, and leaves the connection of the session as it
-    // was.
-    let mut db = connection.db.clone();
-    let mut current = connection.database.clone();
+async fn browse(on: Origin<'_>, page: &mut Page, first_effect: Effect) -> FsqResult<()> {
+    let project = on.project;
+    let mut db = on.db;
+    let mut current = on.database.clone();
     let mut calls = Calls::default();
     let mut screen = Screen::enter()?;
     let mut viewport = Viewport::default();
@@ -267,11 +310,11 @@ async fn browse(connection: &Connection, page: &mut Page, first_effect: Effect) 
                 continue;
             }
             Some(Effect::OpenDatabase { request, database }) => {
-                calls.connect(&connection.project, database, request)
+                calls.connect(project, database, request)
             }
             Some(Effect::BackToDatabases) => {
                 calls.cancel();
-                effect = page.back_to_databases(connection.project.clone(), current.clone());
+                effect = page.back_to_databases(project.clone(), current.clone());
                 continue;
             }
             Some(Effect::OpenCollection(collection)) => {

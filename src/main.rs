@@ -21,7 +21,7 @@ mod walk;
 
 use args::{CliArgs, CliCommand, SqlArgs};
 use clap::Parser;
-use connection::{Connection, DatabaseId, ProjectId};
+use connection::{Connection, DatabaseId, ProjectId, Reached};
 use errors::{FileAccess, FsqError, FsqResult};
 use meta::Switch;
 use render::{ExpandedMode, Output, OutputFormat};
@@ -112,8 +112,13 @@ async fn run(args: CliArgs) -> FsqResult<()> {
                 .await
         }
         CliCommand::Browse(target) => {
-            let connection = connect(args.project, args.database, args.format).await?;
-            browse::run(&connection, target, &mut browse::FilterHistory::default()).await
+            let mut history = browse::FilterHistory::default();
+            match reach(args.project, args.database, args.format).await? {
+                Reached::Connected(connection) => {
+                    browse::run(&connection, target, &mut history).await
+                }
+                Reached::Missing(missing) => browse::run_missing(missing, &mut history).await,
+            }
         }
         CliCommand::Codegen(codegen_args) => {
             let options = &codegen_args.options;
@@ -144,6 +149,15 @@ async fn connect(
     database: DatabaseId,
     format: OutputFormat,
 ) -> FsqResult<Connection> {
+    reach(project, database, format).await?.into_connection()
+}
+
+/// Connects as [`connect`] does, and leaves a database that does not exist for the caller.
+async fn reach(
+    project: Option<ProjectId>,
+    database: DatabaseId,
+    format: OutputFormat,
+) -> FsqResult<Reached> {
     let _spinner = Output::detect().spinner("connecting", format);
-    Connection::open(project, database).await
+    Connection::reach(project, database).await
 }

@@ -133,10 +133,41 @@ pub struct Connection {
     pub pipelines: PipelineProbe,
 }
 
+/// What connecting to a database came to.
+pub enum Reached {
+    Connected(Connection),
+    Missing(MissingDatabase),
+}
+
+impl Reached {
+    /// The connection, or why there is none.
+    pub fn into_connection(self) -> FsqResult<Connection> {
+        match self {
+            Self::Connected(connection) => Ok(connection),
+            Self::Missing(missing) => Err(missing.error),
+        }
+    }
+}
+
+/// A database that Firestore says does not exist. Its client answers nothing, and the browser
+/// opens on the databases of its project to choose another.
+pub struct MissingDatabase {
+    pub db: FirestoreDb,
+    pub project: ProjectId,
+    pub database: DatabaseId,
+    pub error: FsqError,
+}
+
 impl Connection {
     /// Connects to `database` of `project`, or of the project the firestore crate detects from the
     /// environment when none is given.
     pub async fn open(project: Option<ProjectId>, database: DatabaseId) -> FsqResult<Self> {
+        Self::reach(project, database).await?.into_connection()
+    }
+
+    /// Connects as [`Self::open`] does, except that a database that does not exist is a result
+    /// and no failure.
+    pub async fn reach(project: Option<ProjectId>, database: DatabaseId) -> FsqResult<Reached> {
         let options = match project {
             Some(project) => FirestoreDbOptions::new(project.0),
             None => FirestoreDbOptions::for_default_project_id()
@@ -146,15 +177,25 @@ impl Connection {
         .with_database_id(database.as_str().to_string());
         let project = ProjectId(options.google_project_id.clone());
         let db = FirestoreDb::with_options(options).await?;
-        let edition = EditionStatus::of(db.read_database_edition().await)?;
+        let edition = match EditionStatus::of(db.read_database_edition().await) {
+            Ok(edition) => edition,
+            Err(error) => {
+                return Ok(Reached::Missing(MissingDatabase {
+                    db,
+                    project,
+                    database,
+                    error,
+                }))
+            }
+        };
         let pipelines = PipelineProbe::run(&db).await;
-        Ok(Self {
+        Ok(Reached::Connected(Self {
             db,
             project,
             database,
             edition,
             pipelines,
-        })
+        }))
     }
 
     /// A client of `database` of `project`, which asks Firestore nothing: a database that does not
