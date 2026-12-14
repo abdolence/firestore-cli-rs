@@ -147,5 +147,6 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           draft: true
+          generate_release_notes: true
           files: "fsq-*"
         if: matrix.toolchain == 'stable' && startsWith( github.ref, 'refs/tags/v' )
