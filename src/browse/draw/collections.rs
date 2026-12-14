@@ -1,10 +1,12 @@
-use super::footer::{Hint, Hints};
+use super::footer::{Hint, Hints, NARROWING_PROMPT};
 use super::{
     pane_title, Viewport, Wait, WaitLabel, BROWSE_SCROLL_PADDING, CURSOR_BAR, SELECTION_MARKER,
 };
 use crate::browse::collections::Collections;
+use crate::browse::state::Mode;
 use crate::browse::tree::Listing;
 use crate::render::cut_middle;
+use firestore::FirestoreCollectionId;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -39,8 +41,17 @@ impl Collections {
         let database = cut_middle(database, usize::from(area.width));
         frame.render_widget(Line::from(Span::from(database).bold()), header);
 
-        let count = (!self.collection_ids().is_empty())
-            .then(|| format!("{}/{}", self.selected() + 1, self.collection_ids().len()));
+        let shown = self.shown();
+        let count = match (self.narrowing(), self.collection_ids().len()) {
+            (_, 0) => None,
+            (None, total) => Some(format!("{}/{total}", self.selected() + 1)),
+            (Some(_), total) if shown.is_empty() => Some(format!("0 of {total}")),
+            (Some(_), total) => Some(format!(
+                "{}/{} of {total}",
+                self.selected() + 1,
+                shown.len()
+            )),
+        };
         let state = match (self.listing(), waited) {
             (Listing::Pending(_), Some(waited)) => {
                 let listing = WaitLabel {
@@ -58,7 +69,7 @@ impl Collections {
             .border_style(Style::new().cyan());
         viewport.page_rows = usize::from(block.inner(body).height);
 
-        match self.nothing_to_show() {
+        match self.nothing_to_show(&shown) {
             Some(note) => frame.render_widget(
                 Paragraph::new(note)
                     .dim()
@@ -69,8 +80,7 @@ impl Collections {
             None => {
                 let width = usize::from(block.inner(body).width)
                     .saturating_sub(Span::from(SELECTION_MARKER).width());
-                let items: Vec<ListItem> = self
-                    .collection_ids()
+                let items: Vec<ListItem> = shown
                     .iter()
                     .map(|id| ListItem::new(cut_middle(id.as_ref(), width)))
                     .collect();
@@ -88,16 +98,19 @@ impl Collections {
             }
         }
 
-        self.draw_footer(frame, footer);
+        self.draw_footer(frame, footer, viewport, &shown);
         frame.render_widget(Paragraph::new(error), error_area);
     }
 
     /// Why no collection shows, and what to do about it. `None` while the first listing is still
     /// pending, which the title shows, and when there are collections.
-    fn nothing_to_show(&self) -> Option<&'static str> {
+    fn nothing_to_show(&self, shown: &[&FirestoreCollectionId]) -> Option<&'static str> {
         match self.listing() {
             Listing::Listed(collection_ids) if collection_ids.is_empty() => {
                 Some("no collections in this database")
+            }
+            Listing::Listed(_) if shown.is_empty() => {
+                Some("no collection matches · Esc shows them all")
             }
             Listing::NotListed => Some("stopped before the first answer · r reads again"),
             Listing::Failed(_) => Some("the listing failed · r reads again"),
@@ -105,10 +118,29 @@ impl Collections {
         }
     }
 
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
+    /// Draws the narrowing while it is typed, else the keys, after the text the list is narrowed
+    /// to when it is.
+    fn draw_footer(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        viewport: &mut Viewport,
+        shown: &[&FirestoreCollectionId],
+    ) {
+        if let (Mode::Narrowing, Some(narrowing)) = (self.mode(), self.narrowing()) {
+            let cursor = narrowing.draw(frame, area, viewport);
+            frame.set_cursor_position(cursor);
+            return;
+        }
         let mut hints = vec![Hint::new("↑↓", "move", 1)];
-        if !self.collection_ids().is_empty() {
+        if !shown.is_empty() {
             hints.push(Hint::new("→", "open", 2));
+        }
+        if !self.collection_ids().is_empty() {
+            hints.push(Hint::new("/", "narrow", 4));
+        }
+        if self.narrowing().is_some() {
+            hints.push(Hint::new("Esc", "clear", 5));
         }
         if self.is_waiting() {
             hints.push(Hint::new("Ctrl-C", "stop", 3));
@@ -118,7 +150,17 @@ impl Collections {
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
                 .spacing(2)
                 .areas(area);
-        frame.render_widget(Hints(hints).fitted(usize::from(left.width)).line(), left);
+        let mut spans = Vec::new();
+        let mut room = usize::from(left.width);
+        if let Some(narrowing) = self.narrowing() {
+            let text = cut_middle(narrowing.text(), room / 3);
+            let narrowed = Span::from(format!("{NARROWING_PROMPT}{text}"));
+            let separator = Span::from(" · ").dim();
+            room = room.saturating_sub(narrowed.width() + separator.width());
+            spans.extend([narrowed, separator]);
+        }
+        spans.extend(Hints(hints).fitted(room).line().spans);
+        frame.render_widget(Line::from(spans), left);
         frame.render_widget(pinned.line(), right);
     }
 }
@@ -127,6 +169,7 @@ impl Collections {
 mod tests {
     use super::*;
     use crate::browse::editor::FilterHistory;
+    use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::{Effect, Message, Movement};
     use crate::errors::FsqResult;
@@ -208,6 +251,63 @@ mod tests {
         assert!(screen.contains("failed"), "{screen}");
         assert!(screen.contains("insufficient permissions"), "{screen}");
         assert!(screen.contains("r reads again"), "{screen}");
+    }
+
+    fn narrowed(ids: &[&str], typed: &str, kept: bool) -> Collections {
+        let mut list = collections(Some(Ok(ids)));
+        list.update(Message::EditFilter);
+        for character in typed.chars() {
+            list.update(Message::Edit(LineEdit::Insert(character)));
+        }
+        if kept {
+            list.update(Message::RunFilter);
+        }
+        list
+    }
+
+    #[test]
+    fn a_list_being_narrowed_shows_the_matches_the_text_typed_and_how_many_of_all() {
+        let shown = screen(&narrowed(
+            &["authors", "books", "orders", "reviews"],
+            "or",
+            false,
+        ));
+
+        assert!(shown.contains("collections 1/2 of 4"), "{shown}");
+        assert!(shown.contains("▌authors"), "{shown}");
+        assert!(shown.contains(" orders"), "{shown}");
+        assert!(!shown.contains("│ books"), "{shown}");
+        assert!(shown.contains("/ or"), "{shown}");
+        assert!(shown.contains("Enter keep"), "{shown}");
+        assert!(shown.contains("Esc clear"), "{shown}");
+    }
+
+    #[test]
+    fn a_narrowing_that_was_kept_shows_its_text_beside_the_keys_that_clear_and_edit_it() {
+        let shown = screen(&narrowed(&["authors", "books", "orders"], "bo", true));
+
+        assert!(shown.contains("/ bo"), "{shown}");
+        assert!(shown.contains("▌books"), "{shown}");
+        assert!(shown.contains("Esc clear"), "{shown}");
+        assert!(shown.contains("→ open"), "{shown}");
+        assert!(!shown.contains("Enter keep"), "{shown}");
+    }
+
+    #[test]
+    fn a_text_no_collection_contains_says_so_and_how_to_show_them_all() {
+        let shown = screen(&narrowed(&["authors", "books"], "zzz", true));
+
+        assert!(shown.contains("no collection matches"), "{shown}");
+        assert!(shown.contains("Esc shows them all"), "{shown}");
+        assert!(shown.contains("collections 0 of 2"), "{shown}");
+        assert!(!shown.contains("→ open"), "{shown}");
+    }
+
+    #[test]
+    fn a_list_that_is_not_narrowed_offers_slash() {
+        let shown = screen(&collections(Some(Ok(&["authors", "books"]))));
+
+        assert!(shown.contains("/ narrow"), "{shown}");
     }
 
     #[test]

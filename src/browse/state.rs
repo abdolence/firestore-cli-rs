@@ -391,6 +391,8 @@ impl Movement {
 pub enum Mode {
     Panes,
     FilterEditor,
+    /// The one-line editor of the text a list narrows to, over the list.
+    Narrowing,
     /// The one-line editor of a value, over the filter editor when that is open too.
     ValueEditor,
     /// A change shown before it is written, waiting for `y`, `e` or `n`.
@@ -467,7 +469,8 @@ pub enum Message {
     /// back to the documents. In the documents pane it goes back up as [`Message::Back`] does.
     Collapse,
     SwitchPane,
-    /// Goes back up to the collection the current one was opened from.
+    /// Goes back up to the collection the current one was opened from. In a list of names it
+    /// drops the narrowing.
     Back,
     /// Reads the documents of the current level again, with the filter they were read with.
     Reload,
@@ -475,12 +478,17 @@ pub enum Message {
     ShowError,
     ShowHelp,
     ClosePopup,
+    /// Opens the filter editor. In a list of names it opens the editor of the text the list
+    /// narrows to, with the text it holds.
     EditFilter,
     Edit(LineEdit),
     /// Text pasted at once, which goes into the line being typed as one line. With no line being
     /// typed it is dropped.
     Paste(String),
+    /// Runs the filter being edited. In a list of names it closes the editor and keeps the
+    /// narrowing, unless its text is empty.
     RunFilter,
+    /// Closes the filter editor. In a list of names it drops the narrowing.
     CancelFilter,
     /// Copies the value under the tree cursor, or in the value popup, or its path.
     Copy(Copied),

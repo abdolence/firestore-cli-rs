@@ -2,23 +2,29 @@
 //! collection.
 
 use super::editor::FilterHistory;
-use super::state::{Effect, Message, RequestId};
+use super::narrowing::Narrowing;
+use super::state::{Effect, Message, Mode, RequestId};
 use super::tree::Listing;
 use crate::describe::CollectionPath;
 use crate::errors::FsqResult;
 use firestore::FirestoreCollectionId;
 
-/// The root collections of the database, listed once, with a cursor on one of them. It holds the
-/// filter history while no browser does.
+/// The root collections of the database, listed once, with a cursor on one of them, narrowed to
+/// the names that contain a text when one is typed. It holds the filter history while no browser
+/// does.
 #[derive(Debug, Default)]
 pub struct Collections {
     listing: Listing,
+    /// The position of the cursor among the collections [`Self::shown`] returns.
     selected: usize,
     last_request: RequestId,
     documents_path: String,
     /// The filters of the browsers opened from this list, for the next one to recall. A browser
     /// holds them while it is open.
     history: FilterHistory,
+    narrowing: Option<Narrowing>,
+    /// The collection the cursor goes to when the first listing arrives.
+    cursor_on: Option<FirestoreCollectionId>,
 }
 
 impl Collections {
@@ -31,16 +37,68 @@ impl Collections {
             last_request: request,
             documents_path: documents_path.to_string(),
             history,
+            narrowing: None,
+            cursor_on: None,
         };
         (collections, Effect::ListRootCollections { request })
+    }
+
+    /// This list with the cursor on `collection_id` once it is listed, when it is one of them.
+    pub fn starting_at(mut self, collection_id: FirestoreCollectionId) -> Self {
+        self.cursor_on = Some(collection_id);
+        self
+    }
+
+    /// The collections the narrowing leaves, all of them while there is none.
+    pub fn shown(&self) -> Vec<&FirestoreCollectionId> {
+        self.collection_ids()
+            .iter()
+            .filter(|id| {
+                self.narrowing
+                    .as_ref()
+                    .is_none_or(|narrowing| narrowing.admits(id.as_ref()))
+            })
+            .collect()
+    }
+
+    /// What the keys go to: the text of the narrowing while it is typed, else the list.
+    pub fn mode(&self) -> Mode {
+        match &self.narrowing {
+            Some(narrowing) if narrowing.is_typing() => Mode::Narrowing,
+            Some(_) | None => Mode::Panes,
+        }
+    }
+
+    pub fn narrowing(&self) -> Option<&Narrowing> {
+        self.narrowing.as_ref()
     }
 
     pub fn update(&mut self, message: Message) -> Option<Effect> {
         match message {
             Message::Move(movement) => {
-                self.selected = movement.applied_to(self.selected, self.collection_ids().len());
+                self.selected = movement.applied_to(self.selected, self.shown().len());
             }
             Message::Expand | Message::Open => return self.open_selected(),
+            Message::EditFilter => self.narrow(|narrowing| match narrowing {
+                Some(narrowing) => narrowing.resume_typing(),
+                None => *narrowing = Some(Narrowing::start()),
+            }),
+            Message::Edit(edit) if self.mode() == Mode::Narrowing => self.narrow(|narrowing| {
+                if let Some(narrowing) = narrowing {
+                    narrowing.apply(edit);
+                }
+            }),
+            Message::Paste(pasted) if self.mode() == Mode::Narrowing => self.narrow(|narrowing| {
+                if let Some(narrowing) = narrowing {
+                    narrowing.paste(&pasted);
+                }
+            }),
+            Message::RunFilter => self.narrow(|narrowing| match narrowing {
+                Some(kept) if kept.text().is_empty() => *narrowing = None,
+                Some(kept) => kept.stop_typing(),
+                None => {}
+            }),
+            Message::CancelFilter | Message::Back => self.narrow(|narrowing| *narrowing = None),
             Message::Reload => {
                 self.last_request = self.last_request.following();
                 self.listing = Listing::Pending(self.last_request);
@@ -57,10 +115,26 @@ impl Collections {
     }
 
     fn open_selected(&self) -> Option<Effect> {
-        let collection_id = self.collection_ids().get(self.selected)?;
+        let collection_id = self.shown().get(self.selected).copied()?;
         Some(Effect::OpenCollection(CollectionPath::from(
             collection_id.clone(),
         )))
+    }
+
+    /// Changes the narrowing with `change`, and keeps the cursor on its collection when that is
+    /// still shown, else puts it on the first.
+    fn narrow(&mut self, change: impl FnOnce(&mut Option<Narrowing>)) {
+        let kept = self.shown().get(self.selected).copied().cloned();
+        change(&mut self.narrowing);
+        self.selected = kept
+            .and_then(|kept| self.position_of(&kept))
+            .unwrap_or_default();
+    }
+
+    fn position_of(&self, collection_id: &FirestoreCollectionId) -> Option<usize> {
+        self.shown()
+            .iter()
+            .position(|shown| *shown == collection_id)
     }
 
     /// Keeps the outcome of the listing `request`, unless the list stopped waiting for it, and
@@ -73,16 +147,25 @@ impl Collections {
             Ok(collection_ids) => Listing::Listed(collection_ids),
             Err(error) => Listing::Failed(error),
         };
-        self.selected = self
-            .selected
-            .min(self.collection_ids().len().saturating_sub(1));
+        self.selected = self.selected.min(self.shown().len().saturating_sub(1));
+        if matches!(self.listing, Listing::Listed(_)) {
+            let position = self
+                .cursor_on
+                .take()
+                .and_then(|collection_id| self.position_of(&collection_id));
+            self.selected = position.unwrap_or(self.selected);
+        }
     }
 
-    /// Ctrl-C stops waiting for the listing, and quits when none is pending.
+    /// Ctrl-C stops waiting for the listing, else drops the narrowing being typed, else quits.
     fn interrupt(&mut self) -> Option<Effect> {
         if self.is_waiting() {
             self.listing = Listing::NotListed;
             return Some(Effect::Cancel);
+        }
+        if self.mode() == Mode::Narrowing {
+            self.narrow(|narrowing| *narrowing = None);
+            return None;
         }
         Some(Effect::Quit)
     }
@@ -129,6 +212,7 @@ impl Collections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::Movement;
     use crate::describe::CollectionPath;
@@ -152,6 +236,21 @@ mod tests {
                 .collect()),
         });
         collections
+    }
+
+    fn narrow(collections: &mut Collections, typed: &str) {
+        collections.update(Message::EditFilter);
+        for character in typed.chars() {
+            collections.update(Message::Edit(LineEdit::Insert(character)));
+        }
+    }
+
+    fn shown(collections: &Collections) -> Vec<String> {
+        collections
+            .shown()
+            .iter()
+            .map(|id| id.to_string())
+            .collect()
     }
 
     fn request_of(effect: Option<Effect>) -> RequestId {
@@ -247,6 +346,189 @@ mod tests {
         assert_eq!(collections.update(Message::Interrupt), Some(Effect::Cancel));
         assert!(!collections.is_waiting());
         assert_eq!(collections.update(Message::Interrupt), Some(Effect::Quit));
+    }
+
+    #[test]
+    fn typing_after_slash_narrows_the_list_to_the_names_that_contain_it_in_either_case() {
+        let mut collections = listed(&["authors", "Bookshelves", "books", "orders"]);
+
+        narrow(&mut collections, "BOOK");
+
+        assert_eq!(collections.mode(), Mode::Narrowing);
+        assert_eq!(shown(&collections), ["Bookshelves", "books"]);
+        collections.update(Message::Edit(LineEdit::DeleteToStart));
+        assert_eq!(
+            shown(&collections),
+            ["authors", "Bookshelves", "books", "orders"]
+        );
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_collection_while_the_list_narrows_and_else_goes_to_the_first() {
+        let mut collections = listed(&["authors", "books", "orders", "reviews"]);
+        collections.update(Message::Move(Movement::Down(2)));
+
+        narrow(&mut collections, "r");
+        assert_eq!(shown(&collections), ["authors", "orders", "reviews"]);
+        assert_eq!(collections.selected(), 1, "still on orders");
+
+        collections.update(Message::Edit(LineEdit::Insert('e')));
+        assert_eq!(shown(&collections), ["reviews"]);
+        assert_eq!(collections.selected(), 0, "orders left, so the first match");
+    }
+
+    #[test]
+    fn up_and_down_move_through_the_matches_and_enter_keeps_them_for_the_cursor_to_open() {
+        let mut collections = listed(&["authors", "books", "orders", "reviews"]);
+        narrow(&mut collections, "o");
+        collections.update(Message::Move(Movement::Down(1)));
+
+        assert_eq!(collections.update(Message::RunFilter), None);
+
+        assert_eq!(collections.mode(), Mode::Panes);
+        assert_eq!(shown(&collections), ["authors", "books", "orders"]);
+        assert_eq!(
+            collections.update(Message::Open),
+            Some(Effect::OpenCollection(collection("books")))
+        );
+    }
+
+    #[test]
+    fn back_drops_the_narrowing_and_leaves_the_cursor_on_the_same_collection() {
+        for typing in [true, false] {
+            let mut collections = listed(&["authors", "books", "orders"]);
+            narrow(&mut collections, "ord");
+            if !typing {
+                collections.update(Message::RunFilter);
+            }
+
+            collections.update(Message::Back);
+
+            assert_eq!(collections.mode(), Mode::Panes);
+            assert_eq!(shown(&collections), ["authors", "books", "orders"]);
+            assert_eq!(collections.selected(), 2, "typing: {typing}");
+        }
+    }
+
+    #[test]
+    fn slash_again_edits_the_text_that_was_kept_and_an_empty_text_keeps_no_narrowing() {
+        let mut collections = listed(&["authors", "books"]);
+        narrow(&mut collections, "bo");
+        collections.update(Message::RunFilter);
+
+        collections.update(Message::EditFilter);
+        collections.update(Message::Edit(LineEdit::Insert('x')));
+        assert_eq!(shown(&collections), Vec::<String>::new());
+        collections.update(Message::Edit(LineEdit::DeleteToStart));
+        collections.update(Message::RunFilter);
+
+        assert!(collections.narrowing().is_none());
+        assert_eq!(shown(&collections), ["authors", "books"]);
+    }
+
+    #[test]
+    fn nothing_opens_while_no_collection_matches() {
+        let mut collections = listed(&["authors", "books"]);
+        narrow(&mut collections, "zzz");
+        collections.update(Message::RunFilter);
+
+        assert_eq!(collections.update(Message::Open), None);
+    }
+
+    #[test]
+    fn a_paste_narrows_as_typed_text_does() {
+        let mut collections = listed(&["authors", "books"]);
+        collections.update(Message::EditFilter);
+
+        collections.update(Message::Paste("auth\n".to_string()));
+
+        assert_eq!(shown(&collections), ["authors"]);
+    }
+
+    #[test]
+    fn the_narrowing_survives_a_listing_read_again_with_the_cursor_inside_the_matches() {
+        let mut collections = listed(&["authors", "books", "orders"]);
+        narrow(&mut collections, "o");
+        collections.update(Message::RunFilter);
+        collections.update(Message::Move(Movement::Last));
+        let request = request_of(collections.update(Message::Reload));
+
+        collections.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(["authors", "books", "reviews"]
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+
+        assert_eq!(shown(&collections), ["authors", "books"]);
+        assert_eq!(collections.selected(), 1);
+    }
+
+    #[test]
+    fn ctrl_c_closes_the_editor_of_the_narrowing_before_it_quits() {
+        let mut collections = listed(&["authors", "books"]);
+        narrow(&mut collections, "bo");
+
+        assert_eq!(collections.update(Message::Interrupt), None);
+        assert_eq!(collections.mode(), Mode::Panes);
+        assert_eq!(shown(&collections), ["authors", "books"]);
+        assert_eq!(collections.update(Message::Interrupt), Some(Effect::Quit));
+    }
+
+    #[test]
+    fn the_cursor_goes_to_the_collection_asked_for_once_it_is_listed() {
+        let (collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let mut collections = collections.starting_at("orders".parse().expect("a collection ID"));
+        let request = request_of(Some(effect));
+
+        collections.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(["authors", "books", "orders"]
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+
+        assert_eq!(collections.selected(), 2);
+    }
+
+    #[test]
+    fn the_cursor_stays_on_the_first_when_the_collection_asked_for_is_not_listed() {
+        let (collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let mut collections = collections.starting_at("empty".parse().expect("a collection ID"));
+        let request = request_of(Some(effect));
+
+        collections.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(["authors", "books"]
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+
+        assert_eq!(collections.selected(), 0);
+    }
+
+    #[test]
+    fn a_listing_that_failed_first_still_puts_the_cursor_on_the_collection_asked_for() {
+        let (collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
+        let mut collections = collections.starting_at("books".parse().expect("a collection ID"));
+        collections.update(Message::SubcollectionsListed {
+            request: request_of(Some(effect)),
+            outcome: Err(firestore_error("Missing or insufficient permissions")),
+        });
+        let request = request_of(collections.update(Message::Reload));
+
+        collections.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(["authors", "books"]
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+
+        assert_eq!(collections.selected(), 1);
     }
 
     #[test]

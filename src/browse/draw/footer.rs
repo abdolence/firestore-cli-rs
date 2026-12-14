@@ -1,5 +1,6 @@
 use super::Viewport;
 use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
+use crate::browse::narrowing::Narrowing;
 use crate::browse::new_field::{NewField, NewFieldStep};
 use crate::browse::state::{
     Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, Pane, BROWSE_DOCUMENT_LIMIT,
@@ -19,6 +20,12 @@ use std::borrow::Cow;
 const BROWSE_ERROR_LINES: usize = 4;
 
 const FILTER_PROMPT: &str = "/ ";
+
+/// What a list shows before the text it narrows to, as the filter editor does.
+pub(super) const NARROWING_PROMPT: &str = "/ ";
+
+/// What the narrowing shows while its text is empty.
+const NARROWING_PLACEHOLDER: &str = "part of a name";
 
 /// What the filter editor shows while it is empty.
 const FILTER_PLACEHOLDER: &str = "WHERE … ORDER BY … LIMIT …";
@@ -203,6 +210,23 @@ impl FilterEditor {
             ghost: (!has_limit).then_some(ghost.as_str()),
         };
         line.draw(frame, area, viewport, decorations, hints)
+    }
+}
+
+impl Narrowing {
+    /// Draws the text of the narrowing after its prompt, and the keys that end the edit on the
+    /// right. Returns where the cursor goes.
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, viewport: &mut Viewport) -> Position {
+        let hints = Hints(vec![
+            Hint::new("Enter", "keep", 2),
+            Hint::new("Esc", "clear", 1),
+        ]);
+        let decorations = Decorations {
+            prompt: NARROWING_PROMPT,
+            placeholder: Some(NARROWING_PLACEHOLDER),
+            ghost: None,
+        };
+        self.line().draw(frame, area, viewport, decorations, hints)
     }
 }
 

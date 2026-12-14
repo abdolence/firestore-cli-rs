@@ -10,6 +10,7 @@ mod external;
 mod fixtures;
 mod hex;
 mod matching;
+mod narrowing;
 mod new_field;
 mod recursive;
 mod state;
@@ -136,7 +137,7 @@ impl Page {
     fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
         match self {
             Self::Choosing(list) => {
-                let message = message_for(key, Mode::Panes, viewport.page_rows())?;
+                let message = message_for(key, list.mode(), viewport.page_rows())?;
                 list.update(message)
             }
             Self::Browsing { browser, .. } => pressed(browser, viewport, key),
@@ -175,7 +176,8 @@ impl Page {
             Some(list) => (list.recalling(history), None),
             None => {
                 let (list, listing) = Collections::open(browser.documents_path(), history);
-                (list, Some(listing))
+                let named = browser.level().path().collection_id().clone();
+                (list.starting_at(named), Some(listing))
             }
         };
         *self = Self::Choosing(list);
@@ -308,6 +310,7 @@ fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
         },
         Mode::Confirmation | Mode::ExternalEditor => confirmation_message_for(key, control),
         Mode::FilterEditor => filter_message_for(key, control),
+        Mode::Narrowing => narrowing_message_for(key, control),
         Mode::ValueEditor => value_message_for(key, control),
         Mode::FieldName => field_name_message_for(key, control),
         Mode::FieldType => field_type_message_for(key, page_rows),
@@ -337,6 +340,17 @@ fn filter_message_for(key: KeyEvent, control: bool) -> Option<Message> {
         KeyCode::Esc => Some(Message::CancelFilter),
         KeyCode::Up => Some(Message::Recall(Recall::Older)),
         KeyCode::Down => Some(Message::Recall(Recall::Newer)),
+        _ => line_edit_for(key, control).map(Message::Edit),
+    }
+}
+
+/// Like the filter editor, except that ↑ and ↓ move through the names the text leaves.
+fn narrowing_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+    match key.code {
+        KeyCode::Enter => Some(Message::RunFilter),
+        KeyCode::Esc => Some(Message::CancelFilter),
+        KeyCode::Up => Some(Message::Move(Movement::Up(1))),
+        KeyCode::Down => Some(Message::Move(Movement::Down(1))),
         _ => line_edit_for(key, control).map(Message::Edit),
     }
 }
@@ -1089,6 +1103,80 @@ mod tests {
 
         assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
         assert!(page.is_waiting());
+    }
+
+    fn list_key(page: &mut Page, code: KeyCode) -> Option<Effect> {
+        page.pressed(
+            &mut Viewport::default(),
+            KeyEvent::new(code, KeyModifiers::NONE),
+        )
+    }
+
+    fn shown_by(page: &Page) -> Vec<String> {
+        let Page::Choosing(list) = page else {
+            panic!("no list")
+        };
+        list.shown().iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn in_the_list_slash_narrows_by_typing_and_every_letter_is_text_until_enter() {
+        let mut page = listing_of(&["authors", "books", "quotes"]);
+
+        assert_eq!(list_key(&mut page, KeyCode::Char('/')), None);
+        for letter in ['q', 'u', 'o'] {
+            assert_eq!(list_key(&mut page, KeyCode::Char(letter)), None);
+        }
+        assert_eq!(shown_by(&page), ["quotes"]);
+
+        list_key(&mut page, KeyCode::Enter);
+        assert_eq!(
+            list_key(&mut page, KeyCode::Enter),
+            Some(Effect::OpenCollection("quotes".parse().expect("a path")))
+        );
+    }
+
+    #[test]
+    fn in_the_list_esc_clears_the_narrowing_and_up_and_down_move_while_typing() {
+        let mut page = listing_of(&["authors", "books", "orders"]);
+        list_key(&mut page, KeyCode::Char('/'));
+        list_key(&mut page, KeyCode::Char('r'));
+        assert_eq!(shown_by(&page), ["authors", "orders"]);
+        list_key(&mut page, KeyCode::Down);
+
+        list_key(&mut page, KeyCode::Esc);
+
+        assert_eq!(shown_by(&page), ["authors", "books", "orders"]);
+        assert_eq!(
+            list_key(&mut page, KeyCode::Enter),
+            Some(Effect::OpenCollection("orders".parse().expect("a path")))
+        );
+    }
+
+    #[test]
+    fn going_up_from_a_named_collection_puts_the_cursor_on_it() {
+        let (browser, _) = opened("orders", "");
+        let mut page = Page::Browsing {
+            browser: Box::new(browser),
+            list: None,
+        };
+        page.update(Message::Collapse);
+        let Some(Effect::ListRootCollections { request }) = page.back_to_collections() else {
+            panic!("no listing")
+        };
+
+        page.update(Message::SubcollectionsListed {
+            request,
+            outcome: Ok(["authors", "books", "orders", "reviews"]
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+
+        assert_eq!(
+            page.update(Message::Open),
+            Some(Effect::OpenCollection("orders".parse().expect("a path")))
+        );
     }
 
     #[test]
