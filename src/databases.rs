@@ -71,6 +71,9 @@ impl From<DatabaseId> for DatabaseRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseListing {
     rows: Vec<DatabaseRow>,
+    /// The databases in Datastore mode, which are not offered, kept for the one the browser is on:
+    /// it stays in the list with the row Firestore listed for it.
+    datastore_mode: Vec<DatabaseRow>,
     unreachable: Vec<String>,
 }
 
@@ -85,12 +88,14 @@ impl DatabaseListing {
         &self.rows
     }
 
-    /// The rows, and `kept` among them when Firestore did not list it, as it does not for a
-    /// database in a location it could not reach.
+    /// The rows, and `kept` among them when they do not hold it: as the row Firestore listed for
+    /// it when it is in Datastore mode, else as it is, since Firestore does not list a database in
+    /// a location it could not reach.
     pub fn rows_including(&self, kept: Option<&DatabaseRow>) -> Vec<DatabaseRow> {
         let mut rows = self.rows.clone();
         if let Some(kept) = kept.filter(|kept| rows.iter().all(|row| row.id != kept.id)) {
-            rows.push(kept.clone());
+            let listed = self.datastore_mode.iter().find(|row| row.id == kept.id);
+            rows.push(listed.unwrap_or(kept).clone());
             rows.sort_by(DatabaseRow::compare_ids);
         }
         rows
@@ -107,15 +112,15 @@ impl DatabaseListing {
 /// stays usable.
 impl From<FirestoreDatabaseListing> for DatabaseListing {
     fn from(listing: FirestoreDatabaseListing) -> Self {
-        let mut rows: Vec<DatabaseRow> = listing
+        let (datastore_mode, mut rows): (Vec<_>, Vec<_>) = listing
             .databases
             .into_iter()
-            .filter(|listed| listed.database_type != Some(FirestoreDatabaseType::DatastoreMode))
             .map(DatabaseRow::from)
-            .collect();
+            .partition(|row| row.database_type == Some(FirestoreDatabaseType::DatastoreMode));
         rows.sort_by(DatabaseRow::compare_ids);
         Self {
             rows,
+            datastore_mode,
             unreachable: listing.unreachable,
         }
     }
@@ -204,6 +209,34 @@ mod tests {
         });
 
         assert_eq!(ids(&listing), ["future", "orders", "untyped"]);
+    }
+
+    #[test]
+    fn the_current_database_in_datastore_mode_keeps_the_row_firestore_listed_for_it() {
+        let listing = DatabaseListing::from(FirestoreDatabaseListing {
+            databases: vec![
+                listed("orders", FirestoreDatabaseEdition::Standard, None),
+                listed(
+                    "legacy",
+                    FirestoreDatabaseEdition::Enterprise,
+                    Some(FirestoreDatabaseType::DatastoreMode),
+                ),
+            ],
+            unreachable: Vec::new(),
+        });
+
+        let rows = listing.rows_including(Some(&DatabaseRow::from(DatabaseId::from("legacy"))));
+
+        let legacy = rows.iter().find(|row| row.id == DatabaseId::from("legacy"));
+        assert_eq!(
+            legacy.map(|row| (row.edition, row.database_type, row.location_name())),
+            Some((
+                Some(FirestoreDatabaseEdition::Enterprise),
+                Some(FirestoreDatabaseType::DatastoreMode),
+                Some("eur3")
+            ))
+        );
+        assert_eq!(ids(&listing), ["orders"]);
     }
 
     #[test]
