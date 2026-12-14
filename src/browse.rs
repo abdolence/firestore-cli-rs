@@ -225,14 +225,19 @@ impl Page {
     }
 
     /// Goes up from the browser of a root collection to the list of the root collections, and
-    /// returns the listing that reads it unless the browser was opened from it.
+    /// returns the listing that reads it, unless the browser was opened from the list and the list
+    /// had been read. A list that was still being read when the collection opened is read again,
+    /// since the call for it was cancelled when going up.
     fn back_to_collections(&mut self, viewport: &mut Viewport) -> Option<Effect> {
         let Self::Browsing { browser, list } = self else {
             return None;
         };
         let history = browser.take_history();
         let (list, listing) = match list.take() {
-            Some(list) => (list.recalling(history), None),
+            Some(mut list) => {
+                let listing = list.is_waiting().then(|| list.read_again());
+                (list.recalling(history), listing)
+            }
             None => {
                 let (list, listing) = Collections::open(browser.documents_path(), history);
                 let named = browser.level().path().collection_id().clone();
@@ -1261,6 +1266,28 @@ mod tests {
             page.update(Message::Open),
             Some(Effect::OpenCollection("books".parse().expect("a path")))
         );
+    }
+
+    #[test]
+    fn going_up_to_a_list_that_was_still_being_read_reads_it_again() {
+        let mut page = listing_of(&["authors", "books"]);
+        page.update(Message::Reload);
+        choose(&mut page, &mut Viewport::default(), "authors");
+        page.update(Message::Collapse);
+
+        let Some(Effect::ListRootCollections { request }) =
+            page.back_to_collections(&mut Viewport::default())
+        else {
+            panic!("no listing")
+        };
+
+        assert!(page.is_waiting());
+        page.update(Message::CollectionsListed {
+            request,
+            outcome: Ok(vec!["authors".parse().expect("a collection ID")]),
+        });
+        assert!(!page.is_waiting());
+        assert_eq!(shown_by(&page), ["authors"]);
     }
 
     #[test]

@@ -53,15 +53,17 @@ impl Collections {
             Message::Expand | Message::Open => return self.open_selected(),
             Message::Back if self.list.narrowing().is_some() => self.list.clear_narrowing(),
             Message::Back | Message::Collapse => return Some(Effect::BackToDatabases),
-            Message::Reload => {
-                let request = self.list.reload();
-                return Some(Effect::ListRootCollections { request });
-            }
+            Message::Reload => return Some(self.read_again()),
             Message::CollectionsListed { request, outcome } => self.list.listed(request, outcome),
             Message::ShowError if self.list.error().is_some() => self.list.show(ListPopup::Error),
             other => return self.list.update(other),
         }
         None
+    }
+
+    pub fn read_again(&mut self) -> Effect {
+        let request = self.list.reload();
+        Effect::ListRootCollections { request }
     }
 
     fn open_selected(&self) -> Option<Effect> {
