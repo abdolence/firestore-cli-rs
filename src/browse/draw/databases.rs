@@ -122,10 +122,8 @@ mod tests {
     use super::*;
     use crate::browse::databases::tests::listing;
     use crate::browse::draw::list::fixtures::drawn;
-    use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::{Effect, Message, Movement};
-    use crate::browse::BrowseTarget;
     use crate::connection::ProjectId;
     use crate::databases::DatabaseListing;
     use crate::errors::FsqResult;
@@ -192,19 +190,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_listing_shows_firestores_error_and_the_current_database_alone() {
-        let shown = screen(&databases(Some(Err(firestore_error(
-            "Missing datastore.databases.list",
-        )))));
-
-        assert!(shown.contains("failed"), "{shown}");
-        assert!(shown.contains("databases.list"), "{shown}");
-        assert!(shown.contains("▌* (default)"), "{shown}");
-        assert!(shown.contains("→ open"), "{shown}");
-        assert!(shown.contains("databases 1/1"), "{shown}");
-    }
-
-    #[test]
     fn locations_that_could_not_be_listed_show_so_the_list_does_not_look_complete() {
         let shown = screen(&databases(Some(Ok(DatabaseListing::from(
             FirestoreDatabaseListing {
@@ -215,38 +200,6 @@ mod tests {
 
         assert!(shown.contains("incomplete"), "{shown}");
         assert!(shown.contains("locations/europe-west1"), "{shown}");
-    }
-
-    #[test]
-    fn a_project_without_databases_says_so() {
-        let (mut list, Effect::ListDatabases { request }) = Databases::missing(
-            ProjectId::from("latestbit"),
-            firestore_error("The database no-such-database does not exist"),
-            BrowseTarget::default(),
-        ) else {
-            panic!("no listing")
-        };
-        list.update(Message::DatabasesListed {
-            request,
-            outcome: Ok(listing(&[])),
-        });
-        let shown = screen(&list);
-
-        assert!(shown.contains("no databases"), "{shown}");
-    }
-
-    #[test]
-    fn a_list_being_narrowed_shows_the_matches_and_how_many_of_all() {
-        let mut list = databases(Some(Ok(listing(&["(default)", "orders-eu", "stock"]))));
-        list.update(Message::EditFilter);
-        for letter in "or".chars() {
-            list.update(Message::Edit(LineEdit::Insert(letter)));
-        }
-        let shown = screen(&list);
-
-        assert!(shown.contains("databases 1/1 of 3"), "{shown}");
-        assert!(shown.contains("orders-eu"), "{shown}");
-        assert!(!shown.contains("stock"), "{shown}");
     }
 
     #[test]

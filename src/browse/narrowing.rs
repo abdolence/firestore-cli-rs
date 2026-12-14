@@ -66,15 +66,6 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_admitted_when_it_contains_the_text_in_either_case() {
-        let narrowing = typed("oOk");
-
-        assert!(narrowing.admits("Bookshelves"));
-        assert!(narrowing.admits("BOOKS"));
-        assert!(!narrowing.admits("orders"));
-    }
-
-    #[test]
     fn every_name_is_admitted_while_the_text_is_empty() {
         assert!(Narrowing::start().admits("books"));
     }

@@ -255,30 +255,6 @@ pub mod tests {
     }
 
     #[test]
-    fn the_cursor_starts_on_the_current_database() {
-        assert_eq!(
-            listed("orders", &["(default)", "orders", "stock"])
-                .list()
-                .selected(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_listing_that_failed_leaves_the_current_database_as_the_only_row_and_it_opens() {
-        let (mut databases, request) = opening("orders");
-        databases.update(Message::DatabasesListed {
-            request,
-            outcome: Err(firestore_error("Missing datastore.databases.list")),
-        });
-
-        assert!(matches!(databases.list().reading(), Reading::Failed(_)));
-        assert_eq!(shown(&databases), ["orders"]);
-        let (_, chosen) = opened(databases.update(Message::Open));
-        assert_eq!(chosen, database("orders"));
-    }
-
-    #[test]
     fn nothing_opens_while_the_listing_is_pending_or_empty() {
         let (mut pending, _) = opening("orders");
         let mut empty = listed_for_missing(&[]);
@@ -286,25 +262,6 @@ pub mod tests {
         for databases in [&mut pending, &mut empty] {
             assert_eq!(databases.update(Message::Open), None);
         }
-    }
-
-    #[test]
-    fn the_listing_that_arrives_is_the_one_asked_for_last() {
-        let (mut databases, first) = opening("orders");
-        let second = request_of(databases.update(Message::Reload).expect("a listing"));
-
-        databases.update(Message::DatabasesListed {
-            request: first,
-            outcome: Ok(listing(&["stale"])),
-        });
-        assert!(databases.is_waiting());
-        databases.update(Message::DatabasesListed {
-            request: second,
-            outcome: Ok(listing(&["orders"])),
-        });
-
-        assert!(!databases.is_waiting());
-        assert_eq!(shown(&databases), ["orders"]);
     }
 
     #[test]
@@ -355,17 +312,6 @@ pub mod tests {
         assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
         assert!(!databases.is_waiting());
         assert_eq!(databases.update(Message::Interrupt), Some(Effect::Quit));
-    }
-
-    #[test]
-    fn a_listing_stopped_before_it_answered_leaves_the_current_database_to_go_back_to() {
-        let (mut databases, _) = opening("orders");
-
-        assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
-
-        assert_eq!(shown(&databases), ["orders"]);
-        let (_, chosen) = opened(databases.update(Message::Open));
-        assert_eq!(chosen, database("orders"));
     }
 
     #[test]

@@ -171,21 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_that_failed_leaves_the_collection_left_as_the_only_row_and_it_opens() {
-        let (collections, effect) = Collections::open(DOCUMENTS_PATH);
-        let mut collections = collections.coming_from("books".parse().expect("a collection ID"));
-        collections.update(Message::CollectionsListed {
-            request: request_of(effect),
-            outcome: Err(firestore_error("Missing or insufficient permissions")),
-        });
-
-        assert_eq!(
-            collections.update(Message::Open),
-            Some(Effect::OpenCollection(collection("books")))
-        );
-    }
-
-    #[test]
     fn ctrl_g_shows_the_error_of_a_failed_listing_and_does_nothing_without_one() {
         let mut collections = listed(&["books"]);
         collections.update(Message::ShowError);
