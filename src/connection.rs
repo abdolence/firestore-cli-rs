@@ -147,8 +147,8 @@ impl Reached {
     }
 }
 
-/// A database that Firestore says does not exist. Its client answers nothing, and the browser
-/// opens on the databases of its project to choose another.
+/// A database that Firestore says does not exist. Its client still lists the databases of the
+/// project, which the browser opens on to choose another.
 pub struct MissingDatabase {
     pub db: FirestoreDb,
     pub project: ProjectId,

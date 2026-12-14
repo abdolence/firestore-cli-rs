@@ -1380,11 +1380,13 @@ impl Browser {
         &self.documents_path
     }
 
-    /// The filters this browser and the ones before it ran, for the next browser.
+    /// Takes the filters this browser and the ones before it ran, for the next browser, and leaves
+    /// this one none to recall.
     pub fn take_history(&mut self) -> FilterHistory {
         std::mem::take(&mut self.history)
     }
 
+    /// The filters this browser and the ones before it ran, for the next browser.
     pub fn into_history(self) -> FilterHistory {
         self.history
     }
