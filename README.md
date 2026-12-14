@@ -16,8 +16,9 @@ query format of the Enterprise edition. The SQL dialect is documented in the
   [Results](#results);
 * **Query plans:** `EXPLAIN` draws the plan as a tree, with a warning when it reads every document, see
   [Query plans](#query-plans);
-* **Collection browser:** `fsq browse` shows the documents of a collection full screen, opens maps, arrays and
-  subcollections, and filters with the end of a `SELECT`, see [Browsing a collection](#browsing-a-collection);
+* **Collection browser:** `fsq browse` lists the collections of the database to choose from, shows the documents of a
+  collection full screen, opens maps, arrays and subcollections, and filters with the end of a `SELECT`, see
+  [Browsing a collection](#browsing-a-collection);
 * **Collections and fields:** `\l` and `\d` list the collections and the field paths of a collection, see
   [Exploring collections](#exploring-collections);
 * **Export and import:** documents as JSON lines that read back to the same Firestore types, see
@@ -103,7 +104,7 @@ A statement ends with `;` and can span several lines. A line that starts with `\
 |---|---|
 | `\l [--recursive]` | lists the collections under the root, as `SHOW COLLECTIONS` does; see [Listing subcollections](#listing-subcollections) |
 | `\d <collection>` | lists the field paths of a collection; see [Describing a collection](#describing-a-collection) |
-| `\browse <collection> [filter]` | browses a collection full screen; see [Browsing a collection](#browsing-a-collection) |
+| `\browse [<collection> [filter]]` | browses a collection full screen, or lists the collections to choose from when none is given; see [Browsing a collection](#browsing-a-collection) |
 | `\x [on\|off\|auto\|full [N]]` | switches the expanded view, or shows every field; see [Expanded and full views](#expanded-and-full-views) |
 | `\c <database>` | connects to another database of the project |
 | `\timing [on\|off]` | adds the round trip time and the execution stats to the footer |
@@ -212,14 +213,21 @@ fsq -p my-project -d my-database browse books --filter 'WHERE pages > 100'
 whole terminal: the documents of the collection on the left, and the fields of the selected document on the right as a
 tree, where a map or an array opens to show what it holds, at any depth.
 
+Without a collection, `fsq browse` and `\browse` list the collections under the root of the database, and Enter opens
+the one under the cursor:
+
+```sh
+fsq -p my-project -d my-database browse
+```
+
 The main keys are below, and `?` in the browser lists them all:
 
 | Key | What it does |
 |---|---|
 | ↑ and ↓, `k` and `j` | moves the cursor |
-| →, `l` | opens the map, array or subcollection under the cursor; in the documents, moves to the tree |
-| ←, `h` | closes the map or array under the cursor, or moves up a level |
-| Enter | opens a closed map, array or subcollection, and in the documents moves to the tree; on a leaf or an open map or array, shows the value whole in a popup that Esc closes |
+| →, `l` | opens the map, array, subcollection or collection under the cursor; in the documents, moves to the tree |
+| ←, `h` | closes the map or array under the cursor, or moves up a level; in the documents of a collection under the root, moves up to the list of the collections |
+| Enter | opens a closed map, array, subcollection or collection, and in the documents moves to the tree; on a leaf or an open map or array, shows the value whole in a popup that Esc closes |
 | Tab | switches between the documents and the tree |
 | `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
@@ -252,6 +260,17 @@ The main keys are below, and `?` in the browser lists them all:
 * the first read without a filter, such as a subcollection opened, and `r` over documents already read leave the editor
   closed when they fail, and the error shows under the keys at the bottom;
 * Ctrl-G shows any error whole.
+
+**Collection list**
+
+* the list shows the collections under the root of the database, as `\l` does. ↑ and ↓, `k` and `j` move the cursor;
+  →, `l` and Enter open a collection; `r` lists again; `q` quits;
+* from a collection under the root, Esc, and ← and `h` in the documents, return to the list. The list keeps its cursor
+  when the collection was chosen from it, and is read again when the collection was named, as in `fsq browse books`.
+  The filters that ran stay available to the next collection opened;
+* a database without collections shows `no collections in this database`. A listing that fails shows its error under the
+  keys, and `r` lists again;
+* Ctrl-C stops a listing that is pending, and quits when nothing is.
 
 **Subcollections**
 
