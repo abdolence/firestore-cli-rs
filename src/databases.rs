@@ -21,6 +21,15 @@ pub struct DatabaseRow {
 }
 
 impl DatabaseRow {
+    pub fn edition_name(&self) -> Option<String> {
+        self.edition.map(|edition| EditionName(edition).to_string())
+    }
+
+    pub fn type_name(&self) -> Option<String> {
+        self.database_type
+            .map(|database_type| TypeName(database_type).to_string())
+    }
+
     /// The location the database keeps its data in, such as `europe-west3` or `eur3`.
     pub fn location_name(&self) -> Option<&str> {
         self.location

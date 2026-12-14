@@ -21,9 +21,6 @@ const BROWSE_ERROR_LINES: usize = 4;
 
 const FILTER_PROMPT: &str = "/ ";
 
-/// What a list shows before the text it narrows to, as the filter editor does.
-pub(super) const NARROWING_PROMPT: &str = "/ ";
-
 /// What the narrowing shows while its text is empty.
 const NARROWING_PLACEHOLDER: &str = "part of a name";
 
@@ -222,7 +219,7 @@ impl Narrowing {
             Hint::new("Esc", "clear", 1),
         ]);
         let decorations = Decorations {
-            prompt: NARROWING_PROMPT,
+            prompt: FILTER_PROMPT,
             placeholder: Some(NARROWING_PLACEHOLDER),
             ghost: None,
         };
@@ -323,12 +320,11 @@ pub(super) fn draw_list_footer(
     frame: &mut Frame,
     area: Rect,
     viewport: &mut Viewport,
-    mode: Mode,
     narrowing: Option<&Narrowing>,
     hints: Vec<Hint>,
 ) {
-    if let (Mode::Narrowing, Some(narrowing)) = (mode, narrowing) {
-        let cursor = narrowing.draw(frame, area, viewport);
+    if let Some(typing) = narrowing.filter(|narrowing| narrowing.is_typing()) {
+        let cursor = typing.draw(frame, area, viewport);
         frame.set_cursor_position(cursor);
         return;
     }
@@ -341,7 +337,7 @@ pub(super) fn draw_list_footer(
     let mut room = usize::from(left.width);
     if let Some(narrowing) = narrowing {
         let text = cut_middle(narrowing.text(), room / 3);
-        let narrowed = Span::from(format!("{NARROWING_PROMPT}{text}"));
+        let narrowed = Span::from(format!("{FILTER_PROMPT}{text}"));
         let separator = Span::from(" · ").dim();
         room = room.saturating_sub(narrowed.width() + separator.width());
         spans.extend([narrowed, separator]);

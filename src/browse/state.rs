@@ -553,7 +553,8 @@ pub enum Message {
         request: RequestId,
         outcome: FsqResult<Vec<FirestoreDocument>>,
     },
-    SubcollectionsListed {
+    /// The collections under a document, or under the root of the database.
+    CollectionsListed {
         request: RequestId,
         outcome: FsqResult<Vec<FirestoreCollectionId>>,
     },
@@ -607,8 +608,7 @@ pub enum Effect {
         request: RequestId,
         document: String,
     },
-    /// Lists the collections under the root of the database, which the answer
-    /// [`Message::SubcollectionsListed`] carries as it does for a document.
+    /// Lists the collections under the root of the database.
     ListRootCollections {
         request: RequestId,
     },
@@ -789,7 +789,7 @@ impl Browser {
             Message::Interrupt => return self.interrupt(),
             Message::Quit => return Some(Effect::Quit),
             Message::DocumentsLoaded { request, outcome } => self.loaded(request, outcome),
-            Message::SubcollectionsListed { request, outcome } => {
+            Message::CollectionsListed { request, outcome } => {
                 self.current.tree.listed(request, outcome)
             }
             // Only the list of the databases asks for these.
@@ -1622,7 +1622,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec![orders()]),
         });
@@ -2409,7 +2409,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec![orders()]),
         });
@@ -2553,7 +2553,7 @@ mod tests {
             panic!("no listing: {listing:?}")
         };
         assert_eq!(browser.update(Message::Confirm), None);
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec![orders()]),
         });

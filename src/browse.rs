@@ -11,6 +11,7 @@ mod external;
 #[cfg(test)]
 mod fixtures;
 mod hex;
+mod list;
 mod matching;
 mod narrowing;
 mod new_field;
@@ -100,7 +101,7 @@ pub async fn run(
         }
         None => {
             let (list, listing) = Collections::open(documents_path, history_so_far);
-            (Page::Choosing(list), listing)
+            (Page::Collections(list), listing)
         }
     };
     let browsed = BROWSER_TASK
@@ -116,7 +117,7 @@ pub async fn run(
 /// above the collections. The same goes for the databases above the list of collections.
 enum Page {
     Databases(Databases),
-    Choosing(Collections),
+    Collections(Collections),
     Browsing {
         browser: Box<Browser>,
         /// The list the collection was chosen from, which going up from it returns to as it was
@@ -129,7 +130,7 @@ impl Page {
     fn update(&mut self, message: Message) -> Option<Effect> {
         match self {
             Self::Databases(databases) => databases.update(message),
-            Self::Choosing(list) => list.update(message),
+            Self::Collections(list) => list.update(message),
             Self::Browsing { browser, .. } => browser.update(message),
         }
     }
@@ -137,7 +138,7 @@ impl Page {
     fn is_waiting(&self) -> bool {
         match self {
             Self::Databases(databases) => databases.is_waiting(),
-            Self::Choosing(list) => list.is_waiting(),
+            Self::Collections(list) => list.is_waiting(),
             Self::Browsing { browser, .. } => browser.is_waiting(),
         }
     }
@@ -148,9 +149,9 @@ impl Page {
                 let message = message_for(key, databases.mode(), viewport.page_rows())?;
                 databases.update(message)
             }
-            Self::Choosing(list) => {
-                let message = message_for(key, list.mode(), viewport.page_rows())?;
-                list.update(message)
+            Self::Collections(collections) => {
+                let message = message_for(key, collections.mode(), viewport.page_rows())?;
+                collections.update(message)
             }
             Self::Browsing { browser, .. } => pressed(browser, viewport, key),
         }
@@ -159,7 +160,7 @@ impl Page {
     /// Opens `collection`, chosen from the list this page shows, and returns the query that reads
     /// its first documents.
     fn open_collection(&mut self, collection: CollectionPath) -> Option<Effect> {
-        let Self::Choosing(list) = self else {
+        let Self::Collections(list) = self else {
             return None;
         };
         let mut list = std::mem::take(list);
@@ -189,17 +190,17 @@ impl Page {
             None => {
                 let (list, listing) = Collections::open(browser.documents_path(), history);
                 let named = browser.level().path().collection_id().clone();
-                (list.starting_at(named), Some(listing))
+                (list.coming_from(named), Some(listing))
             }
         };
-        *self = Self::Choosing(list);
+        *self = Self::Collections(list);
         listing
     }
 
     /// Goes up from the list of the root collections to the list of the databases of `project`,
     /// with the cursor on `current`, and returns the listing that reads them.
     fn back_to_databases(&mut self, project: ProjectId, current: DatabaseId) -> Option<Effect> {
-        let Self::Choosing(list) = self else {
+        let Self::Collections(list) = self else {
             return None;
         };
         let (databases, listing) = Databases::open(project, current, list.take_history());
@@ -214,18 +215,18 @@ impl Page {
         let Self::Databases(databases) = self else {
             return None;
         };
-        if !databases.is_connecting(request) {
+        if !databases.awaits_client(request) {
             return None;
         }
         let (list, listing) = Collections::open(documents_path, databases.take_history());
-        *self = Self::Choosing(list);
+        *self = Self::Collections(list);
         Some(listing)
     }
 
     fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         match self {
             Self::Databases(databases) => databases.draw(frame, viewport, now),
-            Self::Choosing(list) => list.draw(frame, viewport, now),
+            Self::Collections(list) => list.draw(frame, viewport, now),
             Self::Browsing { browser, .. } => browser.draw(frame, viewport, now),
         }
     }
@@ -234,7 +235,7 @@ impl Page {
     fn into_history(self) -> FilterHistory {
         match self {
             Self::Databases(databases) => databases.into_history(),
-            Self::Choosing(list) => list.into_history(),
+            Self::Collections(list) => list.into_history(),
             Self::Browsing { browser, .. } => browser.into_history(),
         }
     }
@@ -305,9 +306,12 @@ async fn browse(connection: &Connection, page: &mut Page, first_effect: Effect) 
                 answer = calls.answer() => break match answer {
                     Answer::Message(message) => page.update(message),
                     Answer::Connected { request, outcome: Ok((opened, client)) } => {
-                        db = client;
-                        current = opened;
-                        page.open_database(db.get_documents_path(), request)
+                        let listing = page.open_database(client.get_documents_path(), request);
+                        if listing.is_some() {
+                            db = client;
+                            current = opened;
+                        }
+                        listing
                     }
                     Answer::Connected { request, outcome: Err(error) } => {
                         page.update(Message::DatabaseNotOpened { request, error })
@@ -773,7 +777,7 @@ impl Calls {
                 Answer::Message(Message::DocumentsLoaded { request, outcome })
             }
             (request, outcome) = Call::ended(&mut self.listing) => {
-                Answer::Message(Message::SubcollectionsListed { request, outcome })
+                Answer::Message(Message::CollectionsListed { request, outcome })
             }
             (request, outcome) = Call::ended(&mut self.databases) => {
                 Answer::Message(Message::DatabasesListed { request, outcome })
@@ -985,6 +989,7 @@ impl<'a> DocumentName<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browse::databases::tests::listing;
     use crate::browse::fixtures::{books, browser_of, field_path, opened, save, stored, READ_AT};
     #[cfg(feature = "ci-live")]
     use crate::browse::fixtures::{live_collection, point_at};
@@ -1101,7 +1106,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec!["reviews".parse().expect("a collection ID")]),
         });
@@ -1149,14 +1154,14 @@ mod tests {
         else {
             panic!("no listing")
         };
-        list.update(Message::SubcollectionsListed {
+        list.update(Message::CollectionsListed {
             request,
             outcome: Ok(ids
                 .iter()
                 .map(|id| id.parse().expect("a collection ID"))
                 .collect()),
         });
-        Page::Choosing(list)
+        Page::Collections(list)
     }
 
     fn choose(page: &mut Page, id: &str) {
@@ -1186,7 +1191,7 @@ mod tests {
         );
         assert_eq!(page.back_to_collections(), None);
 
-        assert!(matches!(page, Page::Choosing(_)));
+        assert!(matches!(page, Page::Collections(_)));
         assert_eq!(
             page.update(Message::Open),
             Some(Effect::OpenCollection("books".parse().expect("a path")))
@@ -1194,8 +1199,8 @@ mod tests {
     }
 
     #[test]
-    fn going_up_from_a_named_collection_lists_the_root_collections() {
-        let (browser, _) = opened("books", "");
+    fn going_up_from_a_named_collection_lists_the_root_collections_with_the_cursor_on_it() {
+        let (browser, _) = opened("orders", "");
         let mut page = Page::Browsing {
             browser: Box::new(browser),
             list: None,
@@ -1205,10 +1210,22 @@ mod tests {
             page.update(Message::Collapse),
             Some(Effect::BackToCollections)
         );
-        let listing = page.back_to_collections();
-
-        assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
+        let Some(Effect::ListRootCollections { request }) = page.back_to_collections() else {
+            panic!("no listing")
+        };
         assert!(page.is_waiting());
+        page.update(Message::CollectionsListed {
+            request,
+            outcome: Ok(["authors", "books", "orders", "reviews"]
+                .iter()
+                .map(|id| id.parse().expect("a collection ID"))
+                .collect()),
+        });
+
+        assert_eq!(
+            page.update(Message::Open),
+            Some(Effect::OpenCollection("orders".parse().expect("a path")))
+        );
     }
 
     fn list_key(page: &mut Page, code: KeyCode) -> Option<Effect> {
@@ -1219,10 +1236,14 @@ mod tests {
     }
 
     fn shown_by(page: &Page) -> Vec<String> {
-        let Page::Choosing(list) = page else {
+        let Page::Collections(list) = page else {
             panic!("no list")
         };
-        list.shown().iter().map(|id| id.to_string()).collect()
+        list.list()
+            .shown()
+            .iter()
+            .map(|id| id.to_string())
+            .collect()
     }
 
     #[test]
@@ -1255,32 +1276,6 @@ mod tests {
         assert_eq!(shown_by(&page), ["authors", "books", "orders"]);
         assert_eq!(
             list_key(&mut page, KeyCode::Enter),
-            Some(Effect::OpenCollection("orders".parse().expect("a path")))
-        );
-    }
-
-    #[test]
-    fn going_up_from_a_named_collection_puts_the_cursor_on_it() {
-        let (browser, _) = opened("orders", "");
-        let mut page = Page::Browsing {
-            browser: Box::new(browser),
-            list: None,
-        };
-        page.update(Message::Collapse);
-        let Some(Effect::ListRootCollections { request }) = page.back_to_collections() else {
-            panic!("no listing")
-        };
-
-        page.update(Message::SubcollectionsListed {
-            request,
-            outcome: Ok(["authors", "books", "orders", "reviews"]
-                .iter()
-                .map(|id| id.parse().expect("a collection ID"))
-                .collect()),
-        });
-
-        assert_eq!(
-            page.update(Message::Open),
             Some(Effect::OpenCollection("orders".parse().expect("a path")))
         );
     }
@@ -1332,18 +1327,7 @@ mod tests {
         };
         page.update(Message::DatabasesListed {
             request,
-            outcome: Ok(DatabaseListing::from(firestore::FirestoreDatabaseListing {
-                databases: ids
-                    .iter()
-                    .map(|id| firestore::FirestoreListedDatabase {
-                        id: firestore::FirestoreDatabaseId::new((*id).to_string()),
-                        edition: firestore::FirestoreDatabaseEdition::Standard,
-                        database_type: None,
-                        location_id: None,
-                    })
-                    .collect(),
-                unreachable: Vec::new(),
-            })),
+            outcome: Ok(listing(ids)),
         });
     }
 
@@ -1378,7 +1362,7 @@ mod tests {
         let listing = page.open_database(ORDERS_DOCUMENTS, request);
 
         assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
-        let Page::Choosing(list) = &page else {
+        let Page::Collections(list) = &page else {
             panic!("no list of collections")
         };
         assert_eq!(list.documents_path(), ORDERS_DOCUMENTS);
@@ -1411,7 +1395,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        page.update(Message::SubcollectionsListed {
+        page.update(Message::CollectionsListed {
             request,
             outcome: Ok(vec!["books".parse().expect("a collection ID")]),
         });
@@ -1794,7 +1778,7 @@ mod tests {
             else {
                 panic!("no listing")
             };
-            browser.update(Message::SubcollectionsListed {
+            browser.update(Message::CollectionsListed {
                 request,
                 outcome: Ok(collection_ids
                     .iter()
@@ -2137,7 +2121,7 @@ mod tests {
             panic!("no listing")
         };
         let outcome = Walk::new(&db).collection_ids(Some(&document)).await;
-        browser.update(Message::SubcollectionsListed { request, outcome });
+        browser.update(Message::CollectionsListed { request, outcome });
         confirm_live(&mut browser, &db).await;
         let deleted = read_document(&db, &name).await;
         db.fluent()

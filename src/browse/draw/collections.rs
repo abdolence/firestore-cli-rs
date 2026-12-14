@@ -1,15 +1,10 @@
-use super::footer::{draw_list_footer, Hint};
-use super::{
-    pane_title, Viewport, Wait, WaitLabel, BROWSE_SCROLL_PADDING, CURSOR_BAR, SELECTION_MARKER,
-};
+use super::footer::Hint;
+use super::list::{ListPane, ListWords};
+use super::{ListLevel, Viewport};
 use crate::browse::collections::Collections;
-use crate::browse::tree::Listing;
+use crate::browse::list::Reading;
 use crate::render::cut_middle;
-use firestore::FirestoreCollectionId;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, HighlightSpacing, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::ListItem;
 use ratatui::Frame;
 use std::time::Instant;
 
@@ -17,142 +12,46 @@ impl Collections {
     /// Draws the database in the header, the collections in a pane under it, the keys in the
     /// footer, and under that the error of a listing that failed.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
-        let pending = match self.listing() {
-            Listing::Pending(request) => Some(*request),
-            Listing::NotListed | Listing::Listed(_) | Listing::Failed(_) => None,
+        let errors = match self.list().reading() {
+            Reading::Failed(error) => vec![error],
+            Reading::Stopped | Reading::Pending(_) | Reading::Read => Vec::new(),
         };
-        let waited = Wait::track(&mut viewport.listing_wait, pending, now);
-
-        let area = frame.area();
-        let error = match self.listing() {
-            Listing::Failed(error) => error.footer_lines(usize::from(area.width)),
-            Listing::NotListed | Listing::Pending(_) | Listing::Listed(_) => Vec::new(),
-        };
-        let [header, body, footer, error_area] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(u16::try_from(error.len()).unwrap_or(u16::MAX)),
-        ])
-        .areas(area);
-
-        let database = self.documents_path().trim_end_matches("/documents");
-        let database = cut_middle(database, usize::from(area.width));
-        frame.render_widget(Line::from(Span::from(database).bold()), header);
-
-        let shown = self.shown();
-        let count = match (self.narrowing(), self.collection_ids().len()) {
-            (_, 0) => None,
-            (None, total) => Some(format!("{}/{total}", self.selected() + 1)),
-            (Some(_), total) if shown.is_empty() => Some(format!("0 of {total}")),
-            (Some(_), total) => Some(format!(
-                "{}/{} of {total}",
-                self.selected() + 1,
-                shown.len()
-            )),
-        };
-        let state = match (self.listing(), waited) {
-            (Listing::Pending(_), Some(waited)) => {
-                let listing = WaitLabel {
-                    what: "listing",
-                    waited,
-                };
-                Some(Span::from(listing.to_string()).yellow())
-            }
-            (Listing::NotListed, _) => Some(Span::from("stopped").dim()),
-            (Listing::Failed(_), _) => Some(Span::from("failed").red()),
-            (Listing::Pending(_) | Listing::Listed(_), _) => None,
-        };
-        let block = Block::bordered()
-            .title(pane_title(Some("collections"), count, state))
-            .border_style(Style::new().cyan());
-        viewport.page_rows = usize::from(block.inner(body).height);
-
-        match self.nothing_to_show(&shown) {
-            Some(note) => frame.render_widget(
-                Paragraph::new(note)
-                    .dim()
-                    .wrap(Wrap { trim: true })
-                    .block(block),
-                body,
-            ),
-            None => {
-                let width = usize::from(block.inner(body).width)
-                    .saturating_sub(Span::from(SELECTION_MARKER).width());
-                let items: Vec<ListItem> = shown
+        ListPane {
+            level: ListLevel::Collections,
+            list: self.list(),
+            header: self
+                .documents_path()
+                .trim_end_matches("/documents")
+                .to_string(),
+            words: ListWords {
+                singular: "collection",
+                plural: "collections",
+                none_read: "no collections in this database",
+            },
+            opening: None,
+            errors,
+            warnings: Vec::new(),
+            hints: vec![Hint::new("←", "databases", 3)],
+            items: &|collections, room| {
+                collections
                     .iter()
-                    .map(|id| ListItem::new(cut_middle(id.as_ref(), width)))
-                    .collect();
-                viewport.collections.select(Some(self.selected()));
-                frame.render_stateful_widget(
-                    List::new(items)
-                        .block(block)
-                        .highlight_style(CURSOR_BAR)
-                        .highlight_symbol(SELECTION_MARKER)
-                        .highlight_spacing(HighlightSpacing::Always)
-                        .scroll_padding(BROWSE_SCROLL_PADDING),
-                    body,
-                    &mut viewport.collections,
-                );
-            }
+                    .map(|id| ListItem::new(cut_middle(id.as_ref(), room)))
+                    .collect()
+            },
         }
-
-        self.draw_footer(frame, footer, viewport, &shown);
-        frame.render_widget(Paragraph::new(error), error_area);
-    }
-
-    /// Why no collection shows, and what to do about it. `None` while the first listing is still
-    /// pending, which the title shows, and when there are collections.
-    fn nothing_to_show(&self, shown: &[&FirestoreCollectionId]) -> Option<&'static str> {
-        match self.listing() {
-            Listing::Listed(collection_ids) if collection_ids.is_empty() => {
-                Some("no collections in this database")
-            }
-            Listing::Listed(_) if shown.is_empty() => {
-                Some("no collection matches · Esc shows them all")
-            }
-            Listing::NotListed => Some("stopped before the first answer · r reads again"),
-            Listing::Failed(_) => Some("the listing failed · r reads again"),
-            Listing::Pending(_) | Listing::Listed(_) => None,
-        }
-    }
-
-    fn draw_footer(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        viewport: &mut Viewport,
-        shown: &[&FirestoreCollectionId],
-    ) {
-        let mut hints = vec![Hint::new("↑↓", "move", 1)];
-        if !shown.is_empty() {
-            hints.push(Hint::new("→", "open", 2));
-        }
-        if !self.collection_ids().is_empty() {
-            hints.push(Hint::new("/", "narrow", 4));
-        }
-        hints.push(Hint::new("←", "databases", 3));
-        if self.narrowing().is_some() {
-            hints.push(Hint::new("Esc", "clear", 5));
-        }
-        if self.is_waiting() {
-            hints.push(Hint::new("Ctrl-C", "stop", 3));
-        }
-        draw_list_footer(frame, area, viewport, self.mode(), self.narrowing(), hints);
+        .draw(frame, viewport, now);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::editor::FilterHistory;
-    use crate::browse::editor::LineEdit;
+    use crate::browse::draw::list::fixtures::drawn;
+    use crate::browse::editor::{FilterHistory, LineEdit};
     use crate::browse::fixtures::firestore_error;
     use crate::browse::state::{Effect, Message, Movement};
     use crate::errors::FsqResult;
     use crate::render::fixtures::DOCUMENTS_PATH;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
     use std::time::Duration;
 
     /// The collections after `answer` to their listing, or still waiting for it.
@@ -163,7 +62,7 @@ mod tests {
             panic!("no listing")
         };
         if let Some(outcome) = answer {
-            collections.update(Message::SubcollectionsListed {
+            collections.update(Message::CollectionsListed {
                 request,
                 outcome: outcome.map(|ids| {
                     ids.iter()
@@ -175,23 +74,26 @@ mod tests {
         collections
     }
 
-    fn drawn(collections: &Collections, now: Instant, viewport: &mut Viewport) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(60, 12)).expect("a test terminal");
-        terminal
-            .draw(|frame| collections.draw(frame, viewport, now))
-            .expect("a frame");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect()
-            })
-            .collect()
+    fn screen(collections: &Collections) -> String {
+        drawn(
+            70,
+            &mut Viewport::default(),
+            Instant::now(),
+            |frame, viewport, now| collections.draw(frame, viewport, now),
+        )
+        .join("\n")
     }
 
-    fn screen(collections: &Collections) -> String {
-        drawn(collections, Instant::now(), &mut Viewport::default()).join("\n")
+    fn narrowed(ids: &[&str], typed: &str, kept: bool) -> Collections {
+        let mut list = collections(Some(Ok(ids)));
+        list.update(Message::EditFilter);
+        for character in typed.chars() {
+            list.update(Message::Edit(LineEdit::Insert(character)));
+        }
+        if kept {
+            list.update(Message::RunFilter);
+        }
+        list
     }
 
     #[test]
@@ -229,18 +131,6 @@ mod tests {
         assert!(screen.contains("failed"), "{screen}");
         assert!(screen.contains("insufficient permissions"), "{screen}");
         assert!(screen.contains("r reads again"), "{screen}");
-    }
-
-    fn narrowed(ids: &[&str], typed: &str, kept: bool) -> Collections {
-        let mut list = collections(Some(Ok(ids)));
-        list.update(Message::EditFilter);
-        for character in typed.chars() {
-            list.update(Message::Edit(LineEdit::Insert(character)));
-        }
-        if kept {
-            list.update(Message::RunFilter);
-        }
-        list
     }
 
     #[test]
@@ -293,9 +183,17 @@ mod tests {
         let list = collections(None);
         let mut viewport = Viewport::default();
         let start = Instant::now();
-        drawn(&list, start, &mut viewport);
+        drawn(70, &mut viewport, start, |frame, viewport, now| {
+            list.draw(frame, viewport, now)
+        });
 
-        let later = drawn(&list, start + Duration::from_secs(3), &mut viewport).join("\n");
+        let later = drawn(
+            70,
+            &mut viewport,
+            start + Duration::from_secs(3),
+            |frame, viewport, now| list.draw(frame, viewport, now),
+        )
+        .join("\n");
 
         assert!(later.contains("listing"), "{later}");
         assert!(later.contains("3 s"), "{later}");

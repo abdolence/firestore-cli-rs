@@ -1,6 +1,6 @@
 use super::{Cell, Grid};
 use crate::connection::DatabaseId;
-use crate::databases::{DatabaseRow, EditionName, TypeName};
+use crate::databases::DatabaseRow;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{
@@ -35,10 +35,8 @@ impl Grid {
             };
             grid.push_row(vec![
                 Some(Cell::Text(row.id.to_string())),
-                row.edition
-                    .map(|edition| Cell::Text(EditionName(edition).to_string())),
-                row.database_type
-                    .map(|database_type| Cell::Text(TypeName(database_type).to_string())),
+                row.edition_name().map(Cell::Text),
+                row.type_name().map(Cell::Text),
                 row.location_name()
                     .map(|location| Cell::Text(location.to_string())),
                 Some(Cell::Value(is_current)),

@@ -1,6 +1,7 @@
 mod collections;
 mod databases;
 mod footer;
+mod list;
 mod order;
 mod popup;
 
@@ -75,7 +76,21 @@ pub struct Viewport {
     pub(super) copied: Option<Copied>,
 }
 
+/// Which list of names a frame draws.
+#[derive(Debug, Clone, Copy)]
+enum ListLevel {
+    Collections,
+    Databases,
+}
+
 impl Viewport {
+    fn list_state(&mut self, level: ListLevel) -> &mut ListState {
+        match level {
+            ListLevel::Collections => &mut self.collections,
+            ListLevel::Databases => &mut self.databases,
+        }
+    }
+
     /// The rows of the focused pane, or of the popup, in the last frame drawn, at least one.
     pub fn page_rows(&self) -> usize {
         self.page_rows.max(1)
@@ -1093,7 +1108,7 @@ mod tests {
         };
         let error = firestore_error("Missing or insufficient permissions to list collections");
         let shown = format!("error: {error}");
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Err(error),
         });
@@ -1343,7 +1358,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Err(firestore_error(&long)),
         });
@@ -1671,7 +1686,7 @@ mod tests {
         else {
             panic!("no listing")
         };
-        browser.update(Message::SubcollectionsListed {
+        browser.update(Message::CollectionsListed {
             request,
             outcome: Ok(collection_ids
                 .iter()
