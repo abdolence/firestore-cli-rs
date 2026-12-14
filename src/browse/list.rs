@@ -160,11 +160,13 @@ impl<Row: Named> NarrowedList<Row> {
         request
     }
 
-    /// Takes the outcome of the reading `request`, unless the list stopped waiting for it.
+    /// Takes the outcome of the reading `request`, unless the list stopped waiting for it. The
+    /// cursor stays on its row, and else keeps its position among the rows.
     pub fn listed(&mut self, request: RequestId, outcome: FsqResult<Vec<Row>>) {
         if !self.awaits(request) {
             return;
         }
+        let kept = self.selected_row().map(|row| row.name().to_string());
         match outcome {
             Ok(rows) => {
                 self.rows = rows;
@@ -172,7 +174,9 @@ impl<Row: Named> NarrowedList<Row> {
             }
             Err(error) => self.reading = Reading::Failed(error),
         }
-        self.selected = self.selected.min(self.shown().len().saturating_sub(1));
+        self.selected = kept
+            .and_then(|kept| self.position_of(&kept))
+            .unwrap_or_else(|| self.selected.min(self.shown().len().saturating_sub(1)));
         if matches!(self.reading, Reading::Read) {
             self.land();
         }
@@ -416,6 +420,23 @@ mod tests {
 
         assert_eq!(shown(&list), ["authors", "books"]);
         assert_eq!(list.selected(), 1);
+    }
+
+    #[test]
+    fn a_reading_that_started_again_keeps_the_cursor_on_its_row_and_else_near_where_it_was() {
+        let mut list = listed(&["authors", "books", "orders"]);
+        list.update(Message::Move(Movement::Last));
+
+        let request = list.reload();
+        list.listed(
+            request,
+            Ok(names(&["accounts", "authors", "books", "orders"])),
+        );
+        assert_eq!(list.selected_row().map(String::as_str), Some("orders"));
+
+        let request = list.reload();
+        list.listed(request, Ok(names(&["authors", "books"])));
+        assert_eq!(list.selected_row().map(String::as_str), Some("books"));
     }
 
     #[test]
