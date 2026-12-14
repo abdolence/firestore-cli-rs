@@ -47,6 +47,6 @@ jobs:
         run: cargo test --features "ci-live" -- --skip index_rights_
         if: github.ref == 'refs/heads/master'
       - name: 'Checking the minimum supported Rust version'
-        uses: dtolnay/rust-toolchain@1.91.0
+        uses: dtolnay/rust-toolchain@1.100.0
       - name: 'Building on the minimum supported Rust version'
-        run: cargo +1.91.0 check
+        run: cargo +1.100.0 check
