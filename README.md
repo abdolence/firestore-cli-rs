@@ -229,7 +229,7 @@ The main keys are below, and `?` in the browser lists them all:
 | ←, `h` | closes the map or array under the cursor, or moves up a level; in the documents of a collection under the root, moves up to the list of the collections |
 | Enter | opens a closed map, array, subcollection or collection, and in the documents moves to the tree; on a leaf or an open map or array, shows the value whole in a popup that Esc closes |
 | Tab | switches between the documents and the tree |
-| `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor |
+| `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor; in the list of collections, narrows the list by typing |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
 | `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
@@ -265,9 +265,14 @@ The main keys are below, and `?` in the browser lists them all:
 
 * the list shows the collections under the root of the database, as `\l` does. ↑ and ↓, `k` and `j` move the cursor;
   →, `l` and Enter open a collection; `r` lists again; `q` quits;
+* `/` narrows the list to the collections whose ID contains what is typed, in either case. ↑ and ↓ move through the
+  matches, Enter keeps the narrowing and gives the keys back to the list, and Esc drops it. The cursor stays on its
+  collection while the list narrows, and when the narrowing is dropped. `/` again edits the text that was kept. The title
+  counts the matches and all the collections, such as `1/2 of 6`. Narrowing reads nothing from Firestore;
 * from a collection under the root, Esc, and ← and `h` in the documents, return to the list. The list keeps its cursor
-  when the collection was chosen from it, and is read again when the collection was named, as in `fsq browse books`.
-  The filters that ran stay available to the next collection opened;
+  and its narrowing when the collection was chosen from it. When the collection was named, as in `fsq browse books`, the
+  list is read again with the cursor on that collection. The filters that ran stay available to the next collection
+  opened;
 * a database without collections shows `no collections in this database`. A listing that fails shows its error under the
   keys, and `r` lists again;
 * Ctrl-C stops a listing that is pending, and quits when nothing is.
