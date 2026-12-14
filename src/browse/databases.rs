@@ -94,7 +94,9 @@ impl Databases {
             Message::ShowError if !self.errors().is_empty() => self.list.show(ListPopup::Error),
             Message::Interrupt => {
                 let connecting = self.is_connecting();
-                self.opening = Opening::Idle;
+                if connecting {
+                    self.opening = Opening::Idle;
+                }
                 return self.list.interrupt(connecting);
             }
             other => return self.list.update(other),
@@ -406,6 +408,24 @@ pub mod tests {
         assert_eq!(databases.list().selected(), 0);
         let (_, chosen) = opened(databases.update(Message::Open));
         assert_eq!(chosen, database("(default)"));
+    }
+
+    #[test]
+    fn ctrl_c_that_stops_the_listing_or_closes_the_popup_leaves_a_failed_opening() {
+        let (mut databases, _) = Databases::missing(
+            ProjectId::from("latestbit"),
+            firestore_error("The database no-such-database does not exist"),
+            FilterHistory::default(),
+        );
+        assert_eq!(databases.update(Message::Interrupt), Some(Effect::Cancel));
+        assert!(matches!(databases.opening(), Opening::Failed(_)));
+
+        databases.update(Message::ShowError);
+        assert_eq!(databases.mode(), Mode::Popup);
+        assert_eq!(databases.update(Message::Interrupt), None);
+
+        assert_eq!(databases.mode(), Mode::Panes);
+        assert!(matches!(databases.opening(), Opening::Failed(_)));
     }
 
     #[test]
