@@ -13,7 +13,6 @@ impl Named for DatabaseRow {
     }
 }
 
-/// Where opening the database under the cursor stands.
 #[derive(Debug)]
 pub enum Opening {
     Idle,
@@ -21,7 +20,6 @@ pub enum Opening {
     Connecting {
         request: RequestId,
     },
-    /// The client could not be made.
     Failed(FsqError),
 }
 
@@ -39,8 +37,6 @@ pub struct Databases {
 }
 
 impl Databases {
-    /// A list of the databases of `project`, coming from `current`, and the listing that reads
-    /// them.
     pub fn open(project: ProjectId, current: DatabaseId, history: FilterHistory) -> (Self, Effect) {
         let (list, request) = NarrowedList::open(Some(DatabaseRow::from(current)));
         let databases = Self {
@@ -142,12 +138,10 @@ impl Databases {
         &self.project
     }
 
-    /// The database the browser is on.
     pub fn current(&self) -> Option<&DatabaseId> {
         self.list.left().map(|row| &row.id)
     }
 
-    /// Whether the list waits for Firestore: for the listing, or for the client of a database.
     pub fn is_waiting(&self) -> bool {
         self.list.is_waiting() || self.is_connecting()
     }
@@ -156,7 +150,6 @@ impl Databases {
         matches!(self.opening, Opening::Connecting { .. })
     }
 
-    /// Whether the list waits for the client of the database that the call `request` makes.
     pub fn awaits_client(&self, request: RequestId) -> bool {
         matches!(&self.opening, Opening::Connecting { request: connecting } if *connecting == request)
     }
@@ -214,7 +207,6 @@ pub mod tests {
         }
     }
 
-    /// Databases on `current` that have not been answered.
     fn opening(current: &str) -> (Databases, RequestId) {
         let (databases, effect) = Databases::open(
             ProjectId::from("latestbit"),
@@ -224,7 +216,6 @@ pub mod tests {
         (databases, request_of(effect))
     }
 
-    /// Databases on `current` that have listed `ids`.
     fn listed(current: &str, ids: &[&str]) -> Databases {
         let (mut databases, request) = opening(current);
         databases.update(Message::DatabasesListed {
@@ -234,7 +225,6 @@ pub mod tests {
         databases
     }
 
-    /// Databases of a project whose database does not exist, that have listed `ids`.
     fn listed_for_missing(ids: &[&str]) -> Databases {
         let (mut databases, effect) = Databases::missing(
             ProjectId::from("latestbit"),

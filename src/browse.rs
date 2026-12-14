@@ -155,10 +155,9 @@ async fn drive(
     browsed
 }
 
-/// The level of the browser that shows: the list of the databases of the project, the list of the
-/// root collections of one, or the browser of one collection. Going up from a root collection
-/// returns to the list, and choosing from the list opens a collection, so the list is the level
-/// above the collections. The same goes for the databases above the list of collections.
+/// The level of the browser that shows: the databases of the project, the root collections of
+/// one, or the documents of one collection. Going up returns to the level above, and choosing from
+/// a list opens the level below.
 enum Page {
     Databases(Databases),
     Collections(Collections),
@@ -201,8 +200,6 @@ impl Page {
         }
     }
 
-    /// Opens `collection`, chosen from the list this page shows, and returns the query that reads
-    /// its first documents.
     fn open_collection(&mut self, collection: CollectionPath) -> Option<Effect> {
         let Self::Collections(list) = self else {
             return None;
@@ -241,8 +238,6 @@ impl Page {
         listing
     }
 
-    /// Goes up from the list of the root collections to the list of the databases of `project`,
-    /// with the cursor on `current`, and returns the listing that reads them.
     fn back_to_databases(&mut self, project: ProjectId, current: DatabaseId) -> Option<Effect> {
         let Self::Collections(list) = self else {
             return None;
@@ -252,9 +247,8 @@ impl Page {
         Some(listing)
     }
 
-    /// Opens the list of the root collections of the database whose documents are under
-    /// `documents_path`, for the call `request` that made its client, and returns the listing
-    /// that reads them.
+    /// Opens the list of the root collections of the database under `documents_path`. `None`
+    /// when this page does not wait for the client the call `request` made.
     fn open_database(&mut self, documents_path: &str, request: RequestId) -> Option<Effect> {
         let Self::Databases(databases) = self else {
             return None;
@@ -275,7 +269,6 @@ impl Page {
         }
     }
 
-    /// The filters that ran, for the next browser.
     fn into_history(self) -> FilterHistory {
         match self {
             Self::Databases(databases) => databases.into_history(),
@@ -769,7 +762,6 @@ impl Calls {
         }));
     }
 
-    /// Makes the client of `database` of `project`.
     fn connect(&mut self, project: &ProjectId, database: DatabaseId, request: RequestId) {
         let project = project.clone();
         self.connecting = Some(Call::spawn(request, async move {
@@ -850,9 +842,7 @@ impl Calls {
     }
 }
 
-/// What a call the browser waited for came to.
 enum Answer {
-    /// An answer the page takes as a message.
     Message(Message),
     /// The client of a database the browser asked to move to, or why there is none. The browser
     /// keeps the client itself, since the page does not hold a connection.

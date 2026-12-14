@@ -25,7 +25,6 @@ pub struct Collections {
 }
 
 impl Collections {
-    /// A list of the collections under `documents_path`, and the listing that reads them.
     pub fn open(documents_path: &str, history: FilterHistory) -> (Self, Effect) {
         let (list, request) = NarrowedList::open(None);
         let collections = Self {
@@ -36,7 +35,6 @@ impl Collections {
         (collections, Effect::ListRootCollections { request })
     }
 
-    /// This list, coming from `collection_id`.
     pub fn coming_from(mut self, collection_id: FirestoreCollectionId) -> Self {
         self.list = self.list.coming_from(collection_id);
         self
@@ -121,7 +119,6 @@ mod tests {
         }
     }
 
-    /// A list that has listed `ids`.
     fn listed(ids: &[&str]) -> Collections {
         let (mut collections, effect) = Collections::open(DOCUMENTS_PATH, FilterHistory::default());
         collections.update(Message::CollectionsListed {

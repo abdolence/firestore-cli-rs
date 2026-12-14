@@ -30,8 +30,8 @@ pub(super) struct ListPane<'a, Row> {
     pub list: &'a NarrowedList<Row>,
     pub header: String,
     pub words: ListWords,
-    /// The call that makes the client of a database the list is opening, which the title shows
-    /// before the listing.
+    /// The call that makes the client of a database being opened, which the title shows before
+    /// the listing.
     pub opening: Option<RequestId>,
     pub errors: Vec<&'a FsqError>,
     /// What the reader should know about the rows, such as the places that could not be listed.

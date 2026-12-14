@@ -133,14 +133,12 @@ pub struct Connection {
     pub pipelines: PipelineProbe,
 }
 
-/// What connecting to a database came to.
 pub enum Reached {
     Connected(Connection),
     Missing(MissingDatabase),
 }
 
 impl Reached {
-    /// The connection, or why there is none.
     pub fn into_connection(self) -> FsqResult<Connection> {
         match self {
             Self::Connected(connection) => Ok(connection),

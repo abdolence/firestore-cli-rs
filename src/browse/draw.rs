@@ -76,14 +76,12 @@ pub struct Viewport {
     pub(super) copied: Option<Copied>,
 }
 
-/// Which list of names a frame draws.
 #[derive(Debug, Clone, Copy)]
 enum ListLevel {
     Collections,
     Databases,
 }
 
-/// What a list keeps from one frame to the next.
 #[derive(Debug, Default)]
 struct ListViewport {
     selection: ListState,

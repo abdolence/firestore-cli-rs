@@ -11,16 +11,12 @@ use ratatui::widgets::ListItem;
 use ratatui::Frame;
 use std::time::Instant;
 
-/// Shown where a listed database has nothing to report for a column.
 const NOT_REPORTED: &str = "-";
 const COLUMN_GAP: &str = "  ";
 /// Marks the database the browser is on, ahead of its ID. Every other row is padded to match.
 const CURRENT_MARKER: &str = "* ";
 
 impl Databases {
-    /// Draws the project in the header, the databases in a pane under it, the keys in the footer,
-    /// and under that what went wrong: a listing or an opening that failed, and the locations
-    /// that could not be listed.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let mut errors = Vec::new();
         if let Reading::Failed(error) = self.list().reading() {
@@ -64,7 +60,6 @@ impl Databases {
     }
 }
 
-/// What a row shows besides its ID.
 struct Cells {
     edition: String,
     database_type: String,
@@ -149,8 +144,6 @@ mod tests {
     };
     use std::time::Duration;
 
-    /// The databases of `latestbit`, on `(default)`, after `answer` to their listing, or still
-    /// waiting for it.
     fn databases(answer: Option<FsqResult<DatabaseListing>>) -> Databases {
         let (mut databases, Effect::ListDatabases { request }) = Databases::open(
             ProjectId::from("latestbit"),

@@ -11,10 +11,8 @@ pub trait Named {
     fn name(&self) -> &str;
 }
 
-/// Where the reading of the rows stands.
 #[derive(Debug, Default)]
 pub enum Reading {
-    /// The reading was stopped before it answered.
     #[default]
     Stopped,
     Pending(RequestId),
@@ -25,9 +23,7 @@ pub enum Reading {
 /// A box over the list that takes every key until Esc or Ctrl-C closes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListPopup {
-    /// The keys of the list.
     Help,
-    /// The whole error of what failed.
     Error,
 }
 
@@ -65,7 +61,6 @@ impl<Row> Default for NarrowedList<Row> {
 }
 
 impl<Row: Named> NarrowedList<Row> {
-    /// A list that waits for the reading `request` returns, coming from `left`.
     pub fn open(left: Option<Row>) -> (Self, RequestId) {
         let request = RequestId::default().following();
         let list = Self {
@@ -77,7 +72,6 @@ impl<Row: Named> NarrowedList<Row> {
         (list, request)
     }
 
-    /// This list, coming from `left` instead.
     pub fn coming_from(mut self, left: Row) -> Self {
         self.left = Some(left);
         self
@@ -98,7 +92,6 @@ impl<Row: Named> NarrowedList<Row> {
         }
     }
 
-    /// The rows the narrowing leaves, all of them while there is none.
     pub fn shown(&self) -> Vec<&Row> {
         self.rows()
             .iter()
@@ -149,7 +142,6 @@ impl<Row: Named> NarrowedList<Row> {
         &self.reading
     }
 
-    /// The error of the last reading, when it failed.
     pub fn error(&self) -> Option<&FsqError> {
         match &self.reading {
             Reading::Failed(error) => Some(error),
@@ -161,7 +153,6 @@ impl<Row: Named> NarrowedList<Row> {
         matches!(self.reading, Reading::Pending(_))
     }
 
-    /// Whether the list waits for the reading `request` returned.
     pub fn awaits(&self, request: RequestId) -> bool {
         matches!(self.reading, Reading::Pending(pending) if pending == request)
     }
@@ -301,7 +292,6 @@ mod tests {
         names.iter().map(ToString::to_string).collect()
     }
 
-    /// A list that has read `read`.
     fn listed(read: &[&str]) -> NarrowedList<String> {
         let (mut list, request) = NarrowedList::open(None);
         list.listed(request, Ok(names(read)));

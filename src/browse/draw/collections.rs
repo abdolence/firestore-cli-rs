@@ -9,8 +9,6 @@ use ratatui::Frame;
 use std::time::Instant;
 
 impl Collections {
-    /// Draws the database in the header, the collections in a pane under it, the keys in the
-    /// footer, and under that the error of a listing that failed.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let errors = match self.list().reading() {
             Reading::Failed(error) => vec![error],
@@ -54,7 +52,6 @@ mod tests {
     use crate::render::fixtures::DOCUMENTS_PATH;
     use std::time::Duration;
 
-    /// The collections after `answer` to their listing, or still waiting for it.
     fn collections(answer: Option<FsqResult<&[&str]>>) -> Collections {
         let (mut collections, Effect::ListRootCollections { request }) =
             Collections::open(DOCUMENTS_PATH, FilterHistory::default())
