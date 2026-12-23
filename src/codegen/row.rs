@@ -1,11 +1,12 @@
 use super::Identifiers;
 use crate::errors::{FsqError, FsqResult, UnshownConstruct};
+use crate::field_path::returned_name;
 use crate::render::NAME_COLUMN;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{
-    FirestoreDocument, FirestoreExpr, FirestoreFieldsStage, FirestorePipeline,
-    FirestorePipelineStage, FirestoreSelection, FirestoreVector,
+    FirestoreDocument, FirestoreFieldsStage, FirestorePipeline, FirestorePipelineStage,
+    FirestoreVector,
 };
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
@@ -149,7 +150,8 @@ impl RowStruct {
             Some(FirestorePipelineStage::Fields(FirestoreFieldsStage { fields })) => {
                 let mut names = Vec::new();
                 for selection in fields {
-                    let name = column_name(selection)?;
+                    let name = returned_name(selection)
+                        .ok_or(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect))?;
                     // Columns under one parent, `a.b` and `a.c`, arrive in one map, `a`.
                     if !names.contains(&name) {
                         names.push(name);
@@ -168,36 +170,6 @@ impl RowStruct {
             ),
         })
     }
-}
-
-// The name that the rows hold the value of `selection` under. Firestore reads an alias as a field
-// path, just as it reads the path of a column without one.
-fn column_name(selection: &FirestoreSelection) -> FsqResult<String> {
-    match (&selection.alias, &selection.expr) {
-        (Some(path), _) | (None, FirestoreExpr::Field(path)) => Ok(top_level_name(path)),
-        (None, _) => Err(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect)),
-    }
-}
-
-// The first name of the field path `path`, without its quotes. A dot outside backticks nests the
-// value in a map of that name, and a backslash inside them stands for the character after it.
-fn top_level_name(path: &str) -> String {
-    let Some(quoted) = path.strip_prefix('`') else {
-        return path
-            .split_once('.')
-            .map_or(path, |(name, _)| name)
-            .to_string();
-    };
-    let mut name = String::new();
-    let mut characters = quoted.chars();
-    while let Some(character) = characters.next() {
-        match character {
-            '`' => break,
-            '\\' => name.extend(characters.next()),
-            _ => name.push(character),
-        }
-    }
-    name
 }
 
 impl RowField {

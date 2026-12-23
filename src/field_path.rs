@@ -1,4 +1,4 @@
-use firestore::FirestoreSqlFieldName;
+use firestore::{FirestoreExpr, FirestoreSelection, FirestoreSqlFieldName};
 use std::fmt::{Display, Formatter};
 
 /// The path of a field inside a document, written so that SQL reads the same field when it is
@@ -28,6 +28,39 @@ impl Display for FieldPath {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// The name that a row holds the value of `selection` under, or `None` when the selection has
+/// neither an alias nor a column path. Firestore reads an alias as a field path, just as it reads
+/// the path of a column without one.
+pub fn returned_name(selection: &FirestoreSelection) -> Option<String> {
+    match (&selection.alias, &selection.expr) {
+        (Some(path), _) | (None, FirestoreExpr::Field(path)) => Some(top_level_name(path)),
+        (None, _) => None,
+    }
+}
+
+// The first name of the field path `path`, without its quotes. A dot outside backticks nests the
+// value in a map of that name. Inside them, a backslash keeps the character after it, which covers
+// the backtick and the backslash, the only two that the firestore crate escapes. Firestore's other
+// escapes, such as `\n`, are not decoded.
+fn top_level_name(path: &str) -> String {
+    let Some(quoted) = path.strip_prefix('`') else {
+        return path
+            .split_once('.')
+            .map_or(path, |(name, _)| name)
+            .to_string();
+    };
+    let mut name = String::new();
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '`' => break,
+            '\\' => name.extend(characters.next()),
+            _ => name.push(character),
+        }
+    }
+    name
 }
 
 #[cfg(test)]

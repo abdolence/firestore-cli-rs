@@ -1,10 +1,11 @@
 use super::{Interaction, Session};
 use crate::errors::{FsqError, FsqResult, RowOutOfRange};
+use crate::field_path::returned_name;
 use crate::meta::Switch;
 use crate::render::{counted, Footer, FooterNote, Grid, OutputFormat, QueryPlan, View};
 use firestore::{
-    FirestoreDocument, FirestoreExpr, FirestorePipelineExplainStats, FirestorePipelineStage,
-    FirestoreResult, FirestoreSqlStatement, FirestoreWithPipelineMetadata,
+    FirestoreDocument, FirestorePipelineExplainStats, FirestorePipelineStage, FirestoreResult,
+    FirestoreSqlStatement, FirestoreWithPipelineMetadata,
 };
 use futures::stream::{BoxStream, Peekable};
 use futures::StreamExt;
@@ -22,7 +23,8 @@ const MIN_PAGE_ROWS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct ResultShape {
-    /// The fields of the last stage that names its fields, in its order.
+    /// The names that the rows hold the fields of the last stage that names its fields under, in
+    /// its order. Columns under one parent repeat its name.
     column_order: Vec<String>,
     /// Whether the REPL shows the rows a page at a time: a `SELECT` without a `LIMIT` does, and an
     /// `EXPLAIN` does not.
@@ -45,16 +47,7 @@ impl From<&FirestoreSqlStatement> for ResultShape {
                 FirestorePipelineStage::Fields(fields) => Some(&fields.fields),
                 _ => None,
             })
-            .map(|selections| {
-                selections
-                    .iter()
-                    .filter_map(|selection| match (&selection.alias, &selection.expr) {
-                        (Some(alias), _) => Some(alias.clone()),
-                        (None, FirestoreExpr::Field(path)) => Some(path.clone()),
-                        (None, _) => None,
-                    })
-                    .collect()
-            })
+            .map(|selections| selections.iter().filter_map(returned_name).collect())
             .unwrap_or_default();
         Self {
             column_order,
@@ -294,12 +287,15 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::fixtures::{document, string};
+    use crate::render::fixtures::{document, string, value, DOCUMENTS_PATH};
+    use crate::render::{ExpandedMode, Theme};
+    use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
+    use firestore::gcloud_sdk::google::firestore::v1::MapValue;
     use firestore::{
-        FirestoreCollectionSource, FirestoreExplainOptions, FirestoreFieldsStage,
+        FirestoreCollectionSource, FirestoreExplainOptions, FirestoreExpr, FirestoreFieldsStage,
         FirestoreFunction, FirestoreLimitStage, FirestorePipeline, FirestorePipelineExplainStats,
         FirestorePipelineMetadata, FirestorePipelineSource, FirestoreSelection,
-        FirestoreSqlExplain,
+        FirestoreSqlExplain, FirestoreSqlOptions, FirestoreSqlParameters,
     };
 
     fn row(id: &str) -> FirestoreResult<FirestoreWithPipelineMetadata<FirestoreDocument>> {
@@ -468,5 +464,42 @@ mod tests {
         );
         assert!(ResultShape::from(&unlimited).paged);
         assert!(!ResultShape::from(&explain).paged);
+    }
+
+    #[test]
+    fn a_dotted_or_quoted_column_keeps_its_place_in_the_select_list() -> FsqResult<()> {
+        let statement = FirestoreSqlStatement::translate_with_placeholders(
+            DOCUMENTS_PATH,
+            "SELECT title, awards.hugo, `unit-price`, author, awards.nebula FROM books",
+            &FirestoreSqlParameters::new(),
+            &FirestoreSqlOptions::new(),
+        )?;
+        // As Firestore returns a row of it: no name, a dotted column inside a map and a quoted
+        // one without its backticks.
+        let mut row = document(
+            "draft",
+            vec![
+                ("title", string("Untitled draft")),
+                ("author", string("Anonymous")),
+                ("awards", value(ValueType::MapValue(MapValue::default()))),
+                ("unit-price", value(ValueType::IntegerValue(12))),
+            ],
+        );
+        row.name = String::new();
+
+        let grid = Grid::from_documents(vec![row], &ResultShape::from(&statement).column_order);
+
+        let view = View {
+            theme: &Theme::new(false),
+            format: OutputFormat::Jsonl,
+            expanded: ExpandedMode::Off,
+            width: None,
+            documents_path: DOCUMENTS_PATH,
+        };
+        assert_eq!(
+            view.grid(&grid),
+            "{\"title\":\"Untitled draft\",\"awards\":{},\"unit-price\":12,\"author\":\"Anonymous\"}\n"
+        );
+        Ok(())
     }
 }
