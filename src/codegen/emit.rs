@@ -147,12 +147,13 @@ impl<'a> Emitter<'a> {
             FirestorePipelineSource::CollectionGroup(group) => {
                 return Self::collection_group(group)
             }
-            // Codegen shows the sources of a plain `FROM` and leaves these out. No `SELECT`
-            // translates to a literals source, which only an `INSERT` reads.
+            // Codegen shows the sources of a plain `FROM` and leaves these out. A `SELECT` reads
+            // a subcollection only in a join or a subquery, and only an `INSERT` reads literals.
             FirestorePipelineSource::Database => UnshownConstruct::DatabaseSource,
             FirestorePipelineSource::Documents(_) => UnshownConstruct::DocumentsSource,
-            FirestorePipelineSource::Subcollection(_) => UnshownConstruct::SubcollectionSource,
-            FirestorePipelineSource::Literals(_) => UnshownConstruct::LiteralsSource,
+            FirestorePipelineSource::Subcollection(_) | FirestorePipelineSource::Literals(_) => {
+                UnshownConstruct::NotFromASelect
+            }
         };
         Err(FsqError::CodegenNotShown(untranslated))
     }
@@ -188,7 +189,7 @@ impl<'a> Emitter<'a> {
 
     fn refuse_index_hint(hint: &Option<FirestoreIndexHint>) -> FsqResult<()> {
         match hint {
-            Some(_) => Err(FsqError::CodegenNotShown(UnshownConstruct::IndexHint)),
+            Some(_) => Err(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect)),
             None => Ok(()),
         }
     }
@@ -211,7 +212,7 @@ impl<'a> Emitter<'a> {
             || retrieval_depth.is_some()
             || language_code.is_some()
         {
-            return Err(FsqError::CodegenNotShown(UnshownConstruct::SearchOption));
+            return Err(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect));
         }
         let code = match query {
             FirestoreSearchQuery::Text(FirestoreTextSearch {
@@ -290,7 +291,7 @@ impl<'a> Emitter<'a> {
                     ))
                 }
                 // Only `TABLESAMPLE BERNOULLI` builds a sample, and it keeps a fraction.
-                FirestoreSampleSize::Documents(_) => UnshownConstruct::NotASelectStage,
+                FirestoreSampleSize::Documents(_) => UnshownConstruct::NotFromASelect,
             },
             FirestorePipelineStage::Aggregate(FirestoreAggregateStage {
                 accumulators,
@@ -310,7 +311,7 @@ impl<'a> Emitter<'a> {
             // No `SELECT` translates to these, which only the fluent API or a write builds.
             FirestorePipelineStage::Raw(_)
             | FirestorePipelineStage::FindNearest(_)
-            | FirestorePipelineStage::ReplaceWith(_) => UnshownConstruct::NotASelectStage,
+            | FirestorePipelineStage::ReplaceWith(_) => UnshownConstruct::NotFromASelect,
         };
         Err(FsqError::CodegenNotShown(untranslated))
     }

@@ -225,14 +225,6 @@ pub enum UnshownConstruct {
     DatabaseSource,
     #[error("documents(..)")]
     DocumentsSource,
-    #[error("subcollection(..)")]
-    SubcollectionSource,
-    #[error("a literals source")]
-    LiteralsSource,
-    #[error("an index hint")]
-    IndexHint,
-    #[error("a search option")]
-    SearchOption,
     #[error("a JOIN or a column beside `*`")]
     ColumnBesideStar,
     #[error("`* EXCEPT`")]
@@ -245,10 +237,8 @@ pub enum UnshownConstruct {
     Join,
     #[error("a subquery")]
     Subquery,
-    #[error("a stage that no SELECT translates to")]
-    NotASelectStage,
-    #[error("a computed column without an alias")]
-    UnnamedColumn,
+    #[error("a construct that no SELECT translates to")]
+    NotFromASelect,
     #[error("the constant {0:?}, which has no Rust literal")]
     Constant(FirestoreValue),
 }

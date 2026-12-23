@@ -132,13 +132,7 @@ impl CodegenOptions {
             Emitter::new(&arguments).pipeline("db.fluent().pipeline().select()", &pipeline)?;
         let signature: String = arguments
             .iter()
-            .map(|argument| {
-                format!(
-                    ", {}: {}",
-                    argument.identifier,
-                    argument.argument_type.rust_type()
-                )
-            })
+            .map(|argument| format!(", {}: {}", argument.identifier, argument.rust_type))
             .collect();
         let function = format!(
             "async fn {function_name}(db: &FirestoreDb{signature}) -> FirestoreResult<{rows_type}> {{ {body}{run} }}"
@@ -199,7 +193,7 @@ struct Argument {
     // What the pipeline holds in the parameter's place: `@name`.
     placeholder: String,
     identifier: String,
-    argument_type: ArgumentType,
+    rust_type: &'static str,
 }
 
 impl Argument {
@@ -217,59 +211,33 @@ impl Argument {
             .map(|(name, value)| Self {
                 placeholder: format!("@{name}"),
                 identifier: identifiers.name(name),
-                argument_type: ArgumentType::from(value),
+                rust_type: argument_type(value),
             })
             .collect()
     }
 }
 
 // The type of an argument of the snippet's function, by the JSON value bound to the parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArgumentType {
-    Integer,
-    Double,
-    String,
-    Boolean,
-    Vector,
-    Json,
-}
-
-impl ArgumentType {
-    // A borrowed type for every value that is not `Copy`, so that more than one closure can use
-    // the argument.
-    fn rust_type(self) -> &'static str {
-        match self {
-            Self::Integer => "i64",
-            Self::Double => "f64",
-            Self::String => "&str",
-            Self::Boolean => "bool",
-            Self::Vector => "&FirestoreVector",
-            Self::Json => "&serde_json::Value",
+// A value that is not `Copy` is borrowed, so that more than one closure can use the argument.
+fn argument_type(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(number) if number.is_f64() => "f64",
+        serde_json::Value::Number(_) => "i64",
+        serde_json::Value::String(_) => "&str",
+        // An object can spell a vector as Firestore stores it, and the statement then receives a
+        // vector rather than a map.
+        serde_json::Value::Object(_)
+            if matches!(
+                FirestoreExpr::constant(value),
+                FirestoreExpr::Constant(constant) if FirestoreVector::is_vector(&constant.value)
+            ) =>
+        {
+            "&FirestoreVector"
         }
-    }
-}
-
-impl From<&serde_json::Value> for ArgumentType {
-    fn from(value: &serde_json::Value) -> Self {
-        match value {
-            serde_json::Value::Bool(_) => Self::Boolean,
-            serde_json::Value::Number(number) if number.is_f64() => Self::Double,
-            serde_json::Value::Number(_) => Self::Integer,
-            serde_json::Value::String(_) => Self::String,
-            // An object can spell a vector as Firestore stores it, and the statement then
-            // receives a vector rather than a map.
-            serde_json::Value::Object(_)
-                if matches!(
-                    FirestoreExpr::constant(value),
-                    FirestoreExpr::Constant(constant) if FirestoreVector::is_vector(&constant.value)
-                ) =>
-            {
-                Self::Vector
-            }
-            // A null says nothing of the type, and JSON holds any value.
-            serde_json::Value::Null
-            | serde_json::Value::Array(_)
-            | serde_json::Value::Object(_) => Self::Json,
+        // A null says nothing of the type, and JSON holds any value.
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            "&serde_json::Value"
         }
     }
 }

@@ -170,7 +170,7 @@ fn column_name(selection: &FirestoreSelection) -> FsqResult<&str> {
     match (&selection.alias, &selection.expr) {
         (Some(alias), _) => Ok(alias),
         (None, FirestoreExpr::Field(path)) => Ok(path),
-        (None, _) => Err(FsqError::CodegenNotShown(UnshownConstruct::UnnamedColumn)),
+        (None, _) => Err(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect)),
     }
 }
 
