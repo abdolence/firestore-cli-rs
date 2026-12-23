@@ -663,8 +663,10 @@ The same quoting applies to `--param` on the command line. A `SELECT` that holds
 
 The sample is read with a `SELECT`, so it needs an Enterprise edition database, and `--offline` works on any edition.
 
-The project that pastes the code needs `serde`, `serde_json` for a value with no fixed type, and `serde_bytes` for a
-row that holds bytes. The layout differs from `rustfmt` in places, so run `cargo fmt` after pasting it.
+The project that pastes the code needs `serde` with its `derive` feature, `serde_json` for a value with no fixed type,
+and `serde_bytes` for a row that holds bytes. It also needs a `firestore` version with a matching fluent API, since
+the code follows the version that fsq is built with. The layout differs from `rustfmt` in places, so run `cargo fmt`
+after pasting it.
 
 ### What the output covers
 
@@ -678,15 +680,17 @@ The output covers:
 
 These are refused before anything is sent, with an error that names the construct:
 
-* `UNION`, `UNNEST`, subqueries, variables, and so a join, which the translation writes as a subquery and an
-  `UNNEST`;
+* `UNION`, `UNNEST` in `FROM`, subqueries, variables, and so a join, which the translation writes as a subquery and
+  an `UNNEST`. `IN UNNEST(..)` in a condition is shown;
 * `* EXCEPT`, and a column written beside `*`;
 * the sources `documents(..)`, `database()` and `subcollection(..)`;
-* `INSERT`, `UPDATE`, `DELETE`, index statements, `EXPLAIN` and `SHOW`: only a `SELECT` has fluent code;
 * a parameter whose value the translation reads when it builds the pipeline: `LIMIT @n`, `OFFSET @n`, the
   percentage of `TABLESAMPLE`, `__name__ = @id` and the other comparisons on `__name__`, the key of a subscript as in
   `x[@key]`, and the arguments and distance of a search, as in `document_matches(@query)` or
   `geo_distance(..) <= @metres`. Write the value in the text instead.
+
+A statement that is not a `SELECT`, such as `INSERT`, `UPDATE`, `DELETE`, an index statement, `EXPLAIN` or `SHOW`, is
+refused too, since only a `SELECT` has fluent code.
 
 ### Row struct
 
@@ -740,6 +744,10 @@ The JSON literal of a `--param` gives the type of its argument:
 | boolean | `bool` |
 | a vector as Firestore stores it, `{"__type__":"__vector__","value":[1.0,2.0]}` | `&FirestoreVector` |
 | null, an array or any other object | `&serde_json::Value` |
+
+JSON has no type for a timestamp, a reference, a geo point or bytes, so such a parameter gets the type of its JSON
+literal. Change the argument type after pasting: `WHERE publishedAt >= @since` with
+`--param 'since="2024-01-01T00:00:00Z"'` gives `since: &str`.
 
 ## Licence
 
