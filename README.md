@@ -717,6 +717,12 @@ field is typed from the values of its column across the whole sample:
 `serde_json::Value` cannot hold bytes, so a column that mixes bytes with another kind, or holds them inside a map or
 an array, fails to read.
 
+Firestore returns a nested column inside a map, `awards.hugo` as `{"awards": {"hugo": true}}`. An alias with a dot does
+the same, although SQL needs backticks around it: ``pages AS `shelf.pages` `` comes back as `{"shelf": {"pages": 224}}`.
+The struct has one field for the map, `awards`, which all the columns under it share, and a row without the value still
+holds the map, empty. For a flat field, give the column an alias without a dot, as in `awards.hugo AS won_hugo`. A
+column in backticks, such as `` `my.field` ``, is one name, and its field reads that name without the backticks.
+
 A column that is present in every sampled row can still be absent from a document that the statement returns later,
 and a field has the type of the sampled values only. Check the types against the data before relying on them.
 
@@ -729,9 +735,9 @@ With no sample, it has the field when the statement selects `__name__`.
 ### Naming and arguments
 
 The struct and the function are named after the collection, `BooksRow` and `query_books` for `books`, and a field
-after its column in snake case, with a `serde` rename when the two differ. A name that Rust cannot use, such as a
-keyword or one that starts with a digit, is made valid, and a name that another one took gets a suffix, as `db_2`
-does for a parameter named `db`.
+after the name of its value in the row, in snake case, with a `serde` rename when the two differ. A name that Rust
+cannot use, such as a keyword or one that starts with a digit, is made valid, and a name that another one took gets a
+suffix, as `db_2` does for a parameter named `db`.
 
 The function takes `db: &FirestoreDb`, then one argument for each parameter, in the alphabetical order of the names.
 The JSON literal of a `--param` gives the type of its argument:

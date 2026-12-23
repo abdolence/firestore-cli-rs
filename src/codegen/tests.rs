@@ -26,6 +26,32 @@ mod books;
 #[rustfmt::skip]
 mod genre_ratings;
 
+// Included rather than declared as a module of its own, so that a test beside the snapshot can
+// name its private row struct.
+#[allow(dead_code)] // the function is compiled to prove the snippet builds, never called
+mod nested_columns {
+    include!("tests/nested_columns.rs");
+
+    #[test]
+    fn the_row_struct_reads_a_row_as_firestore_returns_it() -> FirestoreResult<()> {
+        let row: PipelineBooksRow = firestore_document_to_serializable(&super::nested_rows()?[0])?;
+
+        assert_eq!(row.title, "The Hitchhiker's Guide to the Galaxy");
+        assert_eq!(
+            row.awards,
+            serde_json::json!({ "hugo": true, "nebula": false })
+        );
+        assert_eq!(row.won_hugo, Some(true));
+        assert_eq!(row.shelf, serde_json::json!({ "pages": 224 }));
+        assert_eq!(row.series_info, serde_json::json!({ "volume": 1 }));
+        assert_eq!(row.my_field.as_deref(), Some("dot"));
+        assert_eq!(row.my_field_2, 224);
+        assert_eq!(row.unit_price, Some(9.5));
+        assert_eq!(row.in_out, Some(1));
+        Ok(())
+    }
+}
+
 #[allow(dead_code)] // compiled to prove the snippet builds, never called
 #[rustfmt::skip]
 mod restaurant_distance;
@@ -241,6 +267,44 @@ fn a_tablesample_is_written_as_a_sample_stage() -> FsqResult<()> {
     )?;
 
     assert_eq!(snippet, include_str!("tests/book_sample.rs"));
+    Ok(())
+}
+
+const NESTED_COLUMNS: &str = r"SELECT title, awards.hugo, awards.nebula, awards.hugo AS won_hugo,
+pages AS `shelf.pages`, `series-info`.volume, `my.field`, pages AS ```my-field```, `unit-price`, `in\out`
+FROM `pipeline-books`";
+
+// Rows as Firestore returns them for `NESTED_COLUMNS`: a dot in a field path, outside its
+// backticks, nests the value in a map, which is there and empty in a row whose document has no such
+// field.
+fn nested_rows() -> FirestoreResult<Vec<FirestoreDocument>> {
+    documents(&[
+        json!({
+            "title": "The Hitchhiker's Guide to the Galaxy",
+            "awards": { "hugo": true, "nebula": false },
+            "won_hugo": true,
+            "shelf": { "pages": 224 },
+            "series-info": { "volume": 1 },
+            "my.field": "dot",
+            "my-field": 224,
+            "unit-price": 9.5,
+            "in\\out": 1,
+        }),
+        json!({
+            "title": "Untitled draft",
+            "awards": {},
+            "shelf": { "pages": 12 },
+            "series-info": {},
+            "my-field": 12,
+        }),
+    ])
+}
+
+#[test]
+fn dotted_and_quoted_columns_are_fields_of_the_names_firestore_returns() -> FsqResult<()> {
+    let snippet = snippet(NESTED_COLUMNS, &[], &nested_rows()?)?;
+
+    assert_eq!(snippet, include_str!("tests/nested_columns.rs"));
     Ok(())
 }
 

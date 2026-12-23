@@ -1,11 +1,12 @@
 use super::Identifiers;
 use crate::errors::{FsqError, FsqResult, UnshownConstruct};
+use crate::field_path::returned_name;
 use crate::render::NAME_COLUMN;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{
-    FirestoreDocument, FirestoreExpr, FirestoreFieldsStage, FirestorePipeline,
-    FirestorePipelineStage, FirestoreSelection, FirestoreVector,
+    FirestoreDocument, FirestoreFieldsStage, FirestorePipeline, FirestorePipelineStage,
+    FirestoreVector,
 };
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
@@ -130,9 +131,9 @@ impl RowStruct {
         }))
     }
 
-    // The columns in order: the names of the select list when the pipeline ends with one, and
-    // otherwise the sampled rows' field names alphabetically, since a document's fields have no
-    // order.
+    // The names the rows hold their values under, in order: those of the select list when the
+    // pipeline ends with one, and otherwise the sampled rows' field names alphabetically, since a
+    // document's fields have no order.
     fn columns(
         pipeline: &FirestorePipeline,
         sample: &[FirestoreDocument],
@@ -146,12 +147,18 @@ impl RowStruct {
             )
         });
         Ok(match projection {
-            Some(FirestorePipelineStage::Fields(FirestoreFieldsStage { fields })) => Some(
-                fields
-                    .iter()
-                    .map(|selection| column_name(selection).map(str::to_string))
-                    .collect::<FsqResult<_>>()?,
-            ),
+            Some(FirestorePipelineStage::Fields(FirestoreFieldsStage { fields })) => {
+                let mut names = Vec::new();
+                for selection in fields {
+                    let name = returned_name(selection)
+                        .ok_or(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect))?;
+                    // Columns under one parent, `a.b` and `a.c`, arrive in one map, `a`.
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                Some(names)
+            }
             _ if sample.is_empty() => None,
             _ => Some(
                 sample
@@ -162,15 +169,6 @@ impl RowStruct {
                     .collect(),
             ),
         })
-    }
-}
-
-// The name that the rows hold the value of `selection` under.
-fn column_name(selection: &FirestoreSelection) -> FsqResult<&str> {
-    match (&selection.alias, &selection.expr) {
-        (Some(alias), _) => Ok(alias),
-        (None, FirestoreExpr::Field(path)) => Ok(path),
-        (None, _) => Err(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect)),
     }
 }
 
