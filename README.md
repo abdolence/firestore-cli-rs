@@ -641,10 +641,9 @@ fsq -p my-project -d my-database codegen \
   'SELECT title, rating FROM books WHERE rating >= @min LIMIT 10' --param min=4.0
 ```
 
-`codegen` prints the Rust code that the `codegen` feature of the firestore crate generates for a `SELECT`: a row
-struct, and an async function that runs the equivalent pipeline of the fluent API. It is meant for porting a
-statement to application code, and the output is a starting point to paste and edit. fsq prints what the crate
-returns and generates nothing itself. `\gen '<SELECT>'` in the REPL does the same, and `\gen` alone uses the last
+`codegen` prints the Rust code of the firestore crate's fluent API for a `SELECT`: a row struct, and an async
+function that runs the equivalent pipeline. It is meant for porting a statement to application code, and the output
+is a starting point to paste and edit. `\gen '<SELECT>'` in the REPL does the same, and `\gen` alone uses the last
 `SELECT` that ran.
 
 | Option | What it does |
@@ -662,10 +661,85 @@ returns and generates nothing itself. `\gen '<SELECT>'` in the REPL does the sam
 
 The same quoting applies to `--param` on the command line. A `SELECT` that holds single quotes goes in double quotes.
 
-A statement that is not a `SELECT`, and a `SELECT` with a construct the crate cannot show, fails with the crate's
-error that names the construct. The [fluent code](https://firestore-rust.abdolence.dev/sql/codegen.html) chapter of
-the crate lists what the output covers and how it types the fields. The sample is read with a `SELECT`, so it needs
-an Enterprise edition database, and `--offline` works on any edition.
+The sample is read with a `SELECT`, so it needs an Enterprise edition database, and `--offline` works on any edition.
+
+The project that pastes the code needs `serde`, `serde_json` for a value with no fixed type, and `serde_bytes` for a
+row that holds bytes. The layout differs from `rustfmt` in places, so run `cargo fmt` after pasting it.
+
+### What the output covers
+
+The output covers:
+
+* reads of one collection, a nested collection or a collection group, with `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`,
+  `TABLESAMPLE` and a select list;
+* aggregates, with and without `GROUP BY`, and `DISTINCT`;
+* text and geo search, `document_matches(..)` and `geo_distance(..)`. Vector distance is a function like any other
+  and is shown as one.
+
+These are refused before anything is sent, with an error that names the construct:
+
+* `UNION`, `UNNEST`, subqueries, variables, and so a join, which the translation writes as a subquery and an
+  `UNNEST`;
+* `* EXCEPT`, and a column written beside `*`;
+* the sources `documents(..)`, `database()` and `subcollection(..)`;
+* `INSERT`, `UPDATE`, `DELETE`, index statements, `EXPLAIN` and `SHOW`: only a `SELECT` has fluent code;
+* a parameter whose value the translation reads when it builds the pipeline: `LIMIT @n`, `OFFSET @n`, the
+  percentage of `TABLESAMPLE`, `__name__ = @id` and the other comparisons on `__name__`, the key of a subscript as in
+  `x[@key]`, and the arguments and distance of a search, as in `document_matches(@query)` or
+  `geo_distance(..) <= @metres`. Write the value in the text instead.
+
+### Row struct
+
+The struct holds the columns of the select list, in the order of the list. Without a select list, as in `SELECT *`,
+it holds the field names of the sample in alphabetical order, since the fields of a document have no order. Each
+field is typed from the values of its column across the whole sample:
+
+| Values in the sample | Field type |
+|---|---|
+| integer | `i64` |
+| double, or integer and double | `f64` |
+| string | `String` |
+| boolean | `bool` |
+| timestamp | `FirestoreTimestamp` |
+| vector | `FirestoreVector` |
+| reference | `FirestoreReference` |
+| geo point | `FirestoreLatLng` |
+| bytes | `Vec<u8>`, with `#[serde(with = "serde_bytes")]` |
+| map or array | `serde_json::Value` |
+| two kinds other than integer and double | `serde_json::Value`, with a doc comment naming the kinds |
+| absent or null in some rows | the type above in an `Option` |
+| absent or null in every row | `Option<serde_json::Value>`, with a doc comment that says so |
+
+`serde_json::Value` cannot hold bytes, so a column that mixes bytes with another kind, or holds them inside a map or
+an array, fails to read.
+
+A column that is present in every sampled row can still be absent from a document that the statement returns later,
+and a field has the type of the sampled values only. Check the types against the data before relying on them.
+
+With `--offline`, or a sample of no rows, every field is an `Option<serde_json::Value>`. Without a select list there
+is then nothing to type: the function returns `Vec<FirestoreDocument>` and the code has no struct.
+
+The struct has an `id: Option<String>` field that reads `_firestore_id` when the sampled rows carry a document name.
+With no sample, it has the field when the statement selects `__name__`.
+
+### Naming and arguments
+
+The struct and the function are named after the collection, `BooksRow` and `query_books` for `books`, and a field
+after its column in snake case, with a `serde` rename when the two differ. A name that Rust cannot use, such as a
+keyword or one that starts with a digit, is made valid, and a name that another one took gets a suffix, as `db_2`
+does for a parameter named `db`.
+
+The function takes `db: &FirestoreDb`, then one argument for each parameter, in the alphabetical order of the names.
+The JSON literal of a `--param` gives the type of its argument:
+
+| `--param` value | Argument type |
+|---|---|
+| integer, such as `4` | `i64` |
+| double, such as `4.0` | `f64` |
+| string | `&str` |
+| boolean | `bool` |
+| a vector as Firestore stores it, `{"__type__":"__vector__","value":[1.0,2.0]}` | `&FirestoreVector` |
+| null, an array or any other object | `&serde_json::Value` |
 
 ## Licence
 
