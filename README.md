@@ -717,11 +717,11 @@ field is typed from the values of its column across the whole sample:
 `serde_json::Value` cannot hold bytes, so a column that mixes bytes with another kind, or holds them inside a map or
 an array, fails to read.
 
-Firestore returns a nested column inside a map, `awards.hugo` as `{"awards": {"hugo": true}}`, and an alias with a dot
-does the same. The struct has one field for the map, `awards`, which all the columns under it share, and a row without
-the value still holds the map, empty. For a flat field, give the column an alias without a dot, as in
-`awards.hugo AS won_hugo`. A column in backticks, such as `` `my.field` ``, is one name, and its field reads that name
-without the backticks.
+Firestore returns a nested column inside a map, `awards.hugo` as `{"awards": {"hugo": true}}`. An alias with a dot does
+the same, although SQL needs backticks around it: ``pages AS `shelf.pages` `` comes back as `{"shelf": {"pages": 224}}`.
+The struct has one field for the map, `awards`, which all the columns under it share, and a row without the value still
+holds the map, empty. For a flat field, give the column an alias without a dot, as in `awards.hugo AS won_hugo`. A
+column in backticks, such as `` `my.field` ``, is one name, and its field reads that name without the backticks.
 
 A column that is present in every sampled row can still be absent from a document that the statement returns later,
 and a field has the type of the sampled values only. Check the types against the data before relying on them.
