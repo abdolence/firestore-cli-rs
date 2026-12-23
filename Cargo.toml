@@ -17,7 +17,7 @@ name = "fsq"
 path = "src/main.rs"
 
 [dependencies]
-firestore = { version = "0.70", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto", "sql", "admin", "json-conversion"] }
+firestore = { version = "0.70.1", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto", "sql", "admin", "json-conversion"] }
 clap = { version = "4.6", features = ["derive"] }
 # custom_styling measures cells by their visible width, so that coloured values line up.
 comfy-table = { version = "8", features = ["custom_styling"] }
