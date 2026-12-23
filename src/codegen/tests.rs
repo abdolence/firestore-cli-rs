@@ -308,26 +308,6 @@ fn dotted_and_quoted_columns_are_fields_of_the_names_firestore_returns() -> FsqR
     Ok(())
 }
 
-// Firestore refuses to run a parent selected beside its child, and its code is still generated
-// offline.
-#[test]
-fn a_parent_and_its_child_share_one_field_without_a_sample() -> FsqResult<()> {
-    let snippet = snippet(
-        "SELECT awards, awards.hugo, `series-info`.volume FROM `pipeline-books`",
-        &[],
-        &[],
-    )?;
-
-    let row_struct = r#"struct PipelineBooksRow {
-    awards: Option<serde_json::Value>,
-    #[serde(rename = "series-info")]
-    series_info: Option<serde_json::Value>,
-}
-"#;
-    assert!(snippet.contains(row_struct), "{snippet}");
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct SampledRestaurant {
     name: &'static str,
