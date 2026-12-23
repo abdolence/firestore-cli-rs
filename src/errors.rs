@@ -2,7 +2,7 @@ use crate::render::counted;
 use crate::script::Input;
 use firestore::errors::FirestoreError;
 use firestore::gcloud_sdk::tonic::Code;
-use firestore::{FirestoreCollectionId, FirestoreInstant};
+use firestore::{FirestoreCollectionId, FirestoreInstant, FirestoreValue};
 use std::fmt::{Display, Formatter};
 use std::num::{NonZeroUsize, ParseFloatError, ParseIntError};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,12 @@ pub enum FsqError {
     InvalidParameter(InvalidParameter),
     #[error("no SELECT has run yet: give \\gen one")]
     NoSelectToGenerate,
+    #[error("codegen shows the fluent code of a SELECT, and this statement is not one")]
+    CodegenNeedsSelect,
+    #[error("codegen does not show {0}")]
+    CodegenNotShown(UnshownConstruct),
+    #[error(transparent)]
+    InvalidGeneratedRust(InvalidGeneratedRust),
     #[error("no rows have been shown yet, so there is no row to show")]
     NoRowsToShow,
     #[error(transparent)]
@@ -210,6 +216,40 @@ impl Display for FileAccess {
             Self::Write => "write",
         })
     }
+}
+
+/// A part of a SELECT that `fsq codegen` has no fluent code for.
+#[derive(Debug, Error)]
+pub enum UnshownConstruct {
+    #[error("database()")]
+    DatabaseSource,
+    #[error("documents(..)")]
+    DocumentsSource,
+    #[error("a JOIN or a column beside `*`")]
+    ColumnBesideStar,
+    #[error("`* EXCEPT`")]
+    ExceptColumns,
+    #[error("UNION")]
+    Union,
+    #[error("UNNEST")]
+    Unnest,
+    #[error("a JOIN or a correlated subquery")]
+    Join,
+    #[error("a subquery")]
+    Subquery,
+    #[error("a construct that no SELECT translates to")]
+    NotFromASelect,
+    #[error("the constant {0:?}, which has no Rust literal")]
+    Constant(FirestoreValue),
+}
+
+/// A snippet that fsq wrote and that does not parse as Rust, which is a defect of fsq.
+#[derive(Debug, Error)]
+#[error("codegen wrote Rust that does not parse: {source}: {rust}")]
+pub struct InvalidGeneratedRust {
+    pub rust: String,
+    #[source]
+    pub source: syn::Error,
 }
 
 /// A line of an import file that is not a document.

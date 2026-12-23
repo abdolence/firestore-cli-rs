@@ -1,7 +1,24 @@
 use crate::describe::SampleSize;
-use crate::errors::{FsqError, FsqResult, InvalidParameter, ParameterProblem};
-use firestore::{FirestoreDb, FirestoreSqlOptions, FirestoreSqlParameters, FirestoreSqlStatement};
+use crate::errors::{
+    FsqError, FsqResult, InvalidGeneratedRust, InvalidParameter, ParameterProblem,
+};
+use firestore::{
+    FirestoreDb, FirestoreDocument, FirestoreExpr, FirestorePipeline, FirestorePipelineSource,
+    FirestoreSqlOptions, FirestoreSqlParameters, FirestoreSqlStatement, FirestoreVector,
+};
+use heck::{ToSnakeCase, ToUpperCamelCase};
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+
+mod emit;
+use emit::Emitter;
+
+mod row;
+use row::RowStruct;
+
+// The documents path a SELECT is translated against. The emitter writes paths relative to it,
+// and the snippet reads its own `db`'s documents path at run time.
+const CODEGEN_DOCUMENTS_PATH: &str = "projects/codegen/databases/(default)/documents";
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct CodegenArgs {
@@ -48,11 +65,7 @@ impl CodegenOptions {
 
     /// The code of `sql` with every field of the row struct typed as unknown, from the text alone.
     pub fn offline(&self, sql: &str) -> FsqResult<String> {
-        Ok(FirestoreSqlStatement::fluent_rust(
-            sql,
-            &FirestoreSqlParameters::from(self),
-            &[],
-        )?)
+        self.fluent_rust(sql, &[])
     }
 
     /// The code of `sql`, with the row struct typed from the first `rows` rows that `db` returns
@@ -64,8 +77,7 @@ impl CodegenOptions {
         sql: &str,
         rows: SampleSize,
     ) -> FsqResult<String> {
-        let parameters = FirestoreSqlParameters::from(self);
-        FirestoreSqlStatement::fluent_rust(sql, &parameters, &[])?;
+        self.offline(sql)?;
         let sample = self
             .parameters
             .iter()
@@ -75,11 +87,214 @@ impl CodegenOptions {
             .options(FirestoreSqlOptions::read_only().with_max_rows(rows.documents()))
             .query()
             .await?;
-        Ok(FirestoreSqlStatement::fluent_rust(
+        self.fluent_rust(sql, &sample)
+    }
+
+    /// The fluent pipeline code of `sql`, a `SELECT`, as a formatted Rust snippet: a row
+    /// struct, and an async function that runs the pipeline and takes the parameters as its
+    /// arguments, with the SQL in a comment on top.
+    ///
+    /// `sample` holds rows the statement returned, which type the fields of the row struct; with
+    /// no rows, every field is an `Option<serde_json::Value>`, and a statement without a select
+    /// list returns documents. Nothing is sent.
+    ///
+    /// Fails for a statement that the translator refuses, which includes a parameter whose value
+    /// the translation reads, with the firestore crate's error. Fails with
+    /// [`FsqError::CodegenNeedsSelect`] for any other statement than a `SELECT`, and with
+    /// [`FsqError::CodegenNotShown`] for a `SELECT` with a construct the snippet cannot show.
+    fn fluent_rust(&self, sql: &str, sample: &[FirestoreDocument]) -> FsqResult<String> {
+        let pipeline = self.pipeline(sql)?;
+        let arguments = Argument::all(&self.parameters);
+
+        let collection_id = source_collection_id(&pipeline);
+        let row_name = match collection_id.to_upper_camel_case() {
+            name if name.starts_with(|first: char| first.is_ascii_digit()) => {
+                format!("Collection{name}Row")
+            }
+            name => format!("{name}Row"),
+        };
+        let function_name = match collection_id.to_snake_case() {
+            name if name.is_empty() => "query".to_string(),
+            name => format!("query_{name}"),
+        };
+        let row = RowStruct::new(&row_name, &pipeline, sample)?;
+        let (rows_type, run) = match &row {
+            Some(_) => (
+                format!("Vec<{row_name}>"),
+                format!(".obj::<{row_name}>().query().await"),
+            ),
+            None => (
+                "Vec<FirestoreDocument>".to_string(),
+                ".query().await".to_string(),
+            ),
+        };
+        let body =
+            Emitter::new(&arguments).pipeline("db.fluent().pipeline().select()", &pipeline)?;
+        let signature: String = arguments
+            .iter()
+            .map(|argument| format!(", {}: {}", argument.identifier, argument.rust_type))
+            .collect();
+        let function = format!(
+            "async fn {function_name}(db: &FirestoreDb{signature}) -> FirestoreResult<{rows_type}> {{ {body}{run} }}"
+        );
+        let uses = match row {
+            Some(_) => "use firestore::*;\nuse serde::Deserialize;",
+            None => "use firestore::*;",
+        };
+
+        let mut snippet: String = sql
+            .lines()
+            .map(|line| format!("// {}\n", line.trim_end()))
+            .collect();
+        let items = [
+            Some(uses.to_string()),
+            row.map(|row| row.to_string()),
+            Some(function),
+        ];
+        for (index, item) in items.into_iter().flatten().enumerate() {
+            if index > 0 {
+                snippet.push('\n');
+            }
+            snippet.push_str(&formatted(&item)?);
+        }
+        Ok(snippet)
+    }
+
+    // The pipeline of `sql`, with each parameter left as a placeholder for the emitter to name.
+    fn pipeline(&self, sql: &str) -> FsqResult<FirestorePipeline> {
+        // The options guard statements that run, and this one does not, so they allow all that a
+        // SELECT can hold. No `with_max_rows`: it would add a `LIMIT` the snippet must not show.
+        let options = FirestoreSqlOptions::new()
+            .allow_subqueries()
+            .allow_index_statements();
+        let statement = FirestoreSqlStatement::translate_with_placeholders(
+            CODEGEN_DOCUMENTS_PATH,
             sql,
-            &parameters,
-            &sample,
-        )?)
+            &FirestoreSqlParameters::from(self),
+            &options,
+        )?;
+        match statement {
+            FirestoreSqlStatement::Query(pipeline) => Ok(pipeline),
+            _ => Err(FsqError::CodegenNeedsSelect),
+        }
+    }
+}
+
+fn source_collection_id(pipeline: &FirestorePipeline) -> &str {
+    match &pipeline.source {
+        FirestorePipelineSource::Collection(source) => &source.collection_id,
+        FirestorePipelineSource::CollectionGroup(source) => &source.collection_id,
+        _ => "",
+    }
+}
+
+// A parameter of the statement, as an argument of the snippet's function.
+struct Argument {
+    // What the pipeline holds in the parameter's place: `@name`.
+    placeholder: String,
+    identifier: String,
+    rust_type: &'static str,
+}
+
+impl Argument {
+    // In the order of the names. A name bound twice takes its last value, as in the translator.
+    fn all(parameters: &[ParameterBinding]) -> Vec<Self> {
+        let bound: BTreeMap<&str, &serde_json::Value> = parameters
+            .iter()
+            .map(|parameter| (parameter.name.as_str(), &parameter.value))
+            .collect();
+        // `db` is the function's own argument, and the others are the closure parameters that
+        // the emitted code binds, which an argument of the same name would shadow.
+        let mut identifiers = Identifiers::reserving(&["db", "e", "q", "s"]);
+        bound
+            .into_iter()
+            .map(|(name, value)| Self {
+                placeholder: format!("@{name}"),
+                identifier: identifiers.name(name),
+                rust_type: argument_type(value),
+            })
+            .collect()
+    }
+}
+
+// The type of an argument of the snippet's function, by the JSON value bound to the parameter.
+// A value that is not `Copy` is borrowed, so that more than one closure can use the argument.
+fn argument_type(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(number) if number.is_f64() => "f64",
+        serde_json::Value::Number(_) => "i64",
+        serde_json::Value::String(_) => "&str",
+        // An object can spell a vector as Firestore stores it, and the statement then receives a
+        // vector rather than a map.
+        serde_json::Value::Object(_)
+            if matches!(
+                FirestoreExpr::constant(value),
+                FirestoreExpr::Constant(constant) if FirestoreVector::is_vector(&constant.value)
+            ) =>
+        {
+            "&FirestoreVector"
+        }
+        // A null says nothing of the type, and JSON holds any value.
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            "&serde_json::Value"
+        }
+    }
+}
+
+// `rust`, one item group of the snippet, as prettyplease prints it. The parse also proves that
+// the emitter wrote valid Rust.
+fn formatted(rust: &str) -> FsqResult<String> {
+    syn::parse_file(rust)
+        .map(|file| prettyplease::unparse(&file))
+        .map_err(|source| {
+            FsqError::InvalidGeneratedRust(InvalidGeneratedRust {
+                rust: rust.to_string(),
+                source,
+            })
+        })
+}
+
+// The identifiers given out in one scope, the row struct's fields or the function's arguments,
+// so that no two names share one.
+#[derive(Debug, Default)]
+struct Identifiers(BTreeSet<String>);
+
+impl Identifiers {
+    fn reserving(identifiers: &[&str]) -> Self {
+        Self(identifiers.iter().map(|name| name.to_string()).collect())
+    }
+
+    // The snake_case identifier for `name`, a column or a parameter. A name that starts with a
+    // digit gets `field_` before it, a keyword is written raw, and a name that an earlier one
+    // took gets `_2`, `_3`...
+    fn name(&mut self, name: &str) -> String {
+        let base = match name.to_snake_case() {
+            base if base.is_empty() => "field".to_string(),
+            base if base.starts_with(|first: char| first.is_ascii_digit()) => {
+                format!("field_{base}")
+            }
+            base => base,
+        };
+        let mut candidate = escaped(base.clone());
+        let mut count = 1;
+        while !self.0.insert(candidate.clone()) {
+            count += 1;
+            candidate = escaped(format!("{base}_{count}"));
+        }
+        candidate
+    }
+}
+
+// `identifier` as Rust accepts it: a keyword is a raw identifier, Rust's `r#` form, except the
+// path keywords, which cannot be raw. `gen` is reserved from edition 2024 on but not by syn,
+// which parses the 2021 grammar, so it is written raw to build in both.
+fn escaped(identifier: String) -> String {
+    match identifier.as_str() {
+        "self" | "super" | "crate" => format!("{identifier}_"),
+        "gen" => format!("r#{identifier}"),
+        _ if syn::parse_str::<syn::Ident>(&identifier).is_err() => format!("r#{identifier}"),
+        _ => identifier,
     }
 }
 
@@ -140,35 +355,4 @@ pub struct GenerateCommand {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use serde_json::json;
-
-    pub(crate) fn binding(argument: &str) -> ParameterBinding {
-        argument.parse().expect(argument)
-    }
-
-    #[test]
-    fn a_parameter_value_is_a_json_literal_that_keeps_its_type() {
-        assert_eq!(binding("n=4").value, json!(4));
-        assert_eq!(binding("min=4.0").value, json!(4.0));
-        assert_eq!(binding("genre=\"sci fi\"").value, json!("sci fi"));
-        assert_eq!(binding("subtitle=null").value, json!(null));
-        assert_eq!(binding("min = 4.0").name, "min");
-    }
-
-    #[test]
-    fn a_parameter_needs_a_name_and_a_json_value() {
-        let problem = |argument: &str| match argument.parse::<ParameterBinding>() {
-            Err(FsqError::InvalidParameter(InvalidParameter { problem, .. })) => problem,
-            other => panic!("{other:?}"),
-        };
-
-        assert!(matches!(problem("min"), ParameterProblem::MissingValue));
-        assert!(matches!(problem("=4"), ParameterProblem::EmptyName));
-        assert!(matches!(
-            problem("genre=Dystopian"),
-            ParameterProblem::NotJson(_)
-        ));
-    }
-}
+pub(crate) mod tests;

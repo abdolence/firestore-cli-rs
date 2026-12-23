@@ -17,7 +17,7 @@ name = "fsq"
 path = "src/main.rs"
 
 [dependencies]
-firestore = { version = "0.69", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto", "sql", "admin", "json-conversion", "codegen"] }
+firestore = { version = "0.70", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto", "sql", "admin", "json-conversion"] }
 clap = { version = "4.6", features = ["derive"] }
 # custom_styling measures cells by their visible width, so that coloured values line up.
 comfy-table = { version = "8", features = ["custom_styling"] }
@@ -27,8 +27,10 @@ console = "0.16"
 crossterm = { version = "0.29", features = ["event-stream", "osc52"] }
 dirs = "7"
 futures = "0.3"
+heck = "0.5"
 indicatif = "0.18"
 nu-ansi-term = "0.50"
+prettyplease = "0.3"
 # The crossterm backend of 0.30 uses crossterm 0.29, the version reedline uses.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reedline = "0.53"
@@ -38,6 +40,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 shlex = "2"
 similar = "3.2"
+# Parses the code of `codegen`, to check that it is Rust and to format it.
+syn = { version = "3", default-features = false, features = ["full", "parsing"] }
 tempfile = "3"
 # Breaking at spaces is enough for the browser's error lines; the default line breaking pulls in
 # the ICU segmenter.
@@ -48,6 +52,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1"
 uuid = { version = "1.29", features = ["v7"] }
+
+[dev-dependencies]
+# The `codegen` snapshots read bytes through it.
+serde_bytes = "0.11"
 
 [features]
 # Runs the live tests, tests/live.rs and those beside the browser's code, against the Enterprise
