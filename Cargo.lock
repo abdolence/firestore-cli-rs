@@ -769,8 +769,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 [[package]]
 name = "firestore"
 version = "0.69.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7edd8d4c43a46803aa70f943abe3f5536fd79732049b81518595e8960f62bc7"
+source = "git+https://github.com/abdolence/firestore-rs?branch=refactor%2Fremove-codegen#08d859a7c9a504a013984383389a2e4e3b31cb88"
 dependencies = [
  "async-trait",
  "backon",
