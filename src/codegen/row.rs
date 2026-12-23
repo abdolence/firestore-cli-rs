@@ -130,9 +130,9 @@ impl RowStruct {
         }))
     }
 
-    // The columns in order: the names of the select list when the pipeline ends with one, and
-    // otherwise the sampled rows' field names alphabetically, since a document's fields have no
-    // order.
+    // The names the rows hold their values under, in order: those of the select list when the
+    // pipeline ends with one, and otherwise the sampled rows' field names alphabetically, since a
+    // document's fields have no order.
     fn columns(
         pipeline: &FirestorePipeline,
         sample: &[FirestoreDocument],
@@ -146,12 +146,17 @@ impl RowStruct {
             )
         });
         Ok(match projection {
-            Some(FirestorePipelineStage::Fields(FirestoreFieldsStage { fields })) => Some(
-                fields
-                    .iter()
-                    .map(|selection| column_name(selection).map(str::to_string))
-                    .collect::<FsqResult<_>>()?,
-            ),
+            Some(FirestorePipelineStage::Fields(FirestoreFieldsStage { fields })) => {
+                let mut names = Vec::new();
+                for selection in fields {
+                    let name = column_name(selection)?;
+                    // Columns under one parent, `a.b` and `a.c`, arrive in one map, `a`.
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                Some(names)
+            }
             _ if sample.is_empty() => None,
             _ => Some(
                 sample
@@ -165,13 +170,34 @@ impl RowStruct {
     }
 }
 
-// The name that the rows hold the value of `selection` under.
-fn column_name(selection: &FirestoreSelection) -> FsqResult<&str> {
+// The name that the rows hold the value of `selection` under. Firestore reads an alias as a field
+// path, just as it reads the path of a column without one.
+fn column_name(selection: &FirestoreSelection) -> FsqResult<String> {
     match (&selection.alias, &selection.expr) {
-        (Some(alias), _) => Ok(alias),
-        (None, FirestoreExpr::Field(path)) => Ok(path),
+        (Some(path), _) | (None, FirestoreExpr::Field(path)) => Ok(top_level_name(path)),
         (None, _) => Err(FsqError::CodegenNotShown(UnshownConstruct::NotFromASelect)),
     }
+}
+
+// The first name of the field path `path`, without its quotes. A dot outside backticks nests the
+// value in a map of that name, and a backslash inside them stands for the character after it.
+fn top_level_name(path: &str) -> String {
+    let Some(quoted) = path.strip_prefix('`') else {
+        return path
+            .split_once('.')
+            .map_or(path, |(name, _)| name)
+            .to_string();
+    };
+    let mut name = String::new();
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '`' => break,
+            '\\' => name.extend(characters.next()),
+            _ => name.push(character),
+        }
+    }
+    name
 }
 
 impl RowField {
