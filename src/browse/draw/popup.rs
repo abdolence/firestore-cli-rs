@@ -382,9 +382,7 @@ impl Stage {
                 "stopped reading the document again, and y tries the write again".yellow(),
             )],
             Self::Exists => vec![MarkedLine::note(
-                "nothing was written: a document of this name exists, and e gives the new one \
-                 another"
-                    .red(),
+                "a document of this name exists, and e gives the new one another name".red(),
             )],
             Self::Writing => vec![MarkedLine::note("writing…".yellow())],
             Self::DeletingRecursively(progress) => {

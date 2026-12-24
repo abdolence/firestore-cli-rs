@@ -115,8 +115,8 @@ pub enum Stage {
     DeletingRecursively(RecursiveProgress),
     /// A recursive delete ended before the document went, and only `n` is left.
     DeletedPartly(PartialDelete),
-    /// A document of the new one's name exists, and nothing was written: only `e` and `n` are
-    /// left.
+    /// A document of the new one's name exists, which the create does not replace: only `e` and
+    /// `n` are left.
     Exists,
     /// Reads the document again, after a write whose precondition did not hold.
     Reading,
