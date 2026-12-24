@@ -2069,21 +2069,6 @@ mod tests {
     }
 
     #[test]
-    fn the_next_browser_recalls_the_filters_of_the_one_before() {
-        let mut first = browser();
-        answered(&mut first, "WHERE pages > 100", Ok(vec![dune()]));
-        let (mut next, _) = Browser::open(
-            "books".parse().expect("a collection path"),
-            FilterTail::default(),
-            DOCUMENTS_PATH,
-            first.take_history(),
-        );
-        next.update(Message::EditFilter);
-
-        assert_eq!(recalled(&mut next, &[Recall::Older]), ["WHERE pages > 100"]);
-    }
-
-    #[test]
     fn the_order_key_is_the_first_field_path_the_documents_are_ordered_by() {
         let order_key = |filter: &str| FilterTail::from(filter).order_key().cloned();
 

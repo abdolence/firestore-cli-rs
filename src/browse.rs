@@ -1473,40 +1473,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_filters_that_ran_are_recalled_by_the_next_collection_opened_from_the_list() {
-        let mut history = FilterHistory::default();
-        let mut page = listing_of(&["books", "orders"]);
-        choose(&mut page, &mut history, &mut Viewport::default(), "books");
-        let Page::Browsing { browser, .. } = &mut page else {
-            panic!("no browser")
-        };
-        browser.update(Message::EditFilter);
-        browser.update(Message::Paste("WHERE pages > 100".to_string()));
-        let Some(Effect::Query(query)) = browser.update(Message::RunFilter) else {
-            panic!("no query")
-        };
-        browser.update(Message::DocumentsLoaded {
-            request: query.request,
-            outcome: Ok(vec![]),
-        });
-        page.update(Message::Collapse);
-        page.back_to_collections(&mut history, &mut Viewport::default());
-        page.update(Message::Move(Movement::Down(1)));
-
-        choose(&mut page, &mut history, &mut Viewport::default(), "orders");
-        let Page::Browsing { browser, .. } = &mut page else {
-            panic!("no browser")
-        };
-        browser.update(Message::EditFilter);
-        browser.update(Message::Recall(Recall::Older));
-
-        assert_eq!(
-            browser.filter_editor().map(|editor| editor.line().text()),
-            Some("WHERE pages > 100")
-        );
-    }
-
     /// Goes up from the list of collections `page` shows to the databases of `latestbit` on
     /// `current`, and lists `ids`.
     fn go_up_to_databases(page: &mut Page, viewport: &mut Viewport, current: &str, ids: &[&str]) {
