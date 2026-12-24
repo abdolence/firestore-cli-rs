@@ -7,7 +7,7 @@
 //! Firebase writes `ttl` on a field override only. Keys that neither Firebase nor `fsq` defines are
 //! refused rather than ignored, so that no setting is dropped without a word.
 
-use crate::errors::{IndexesFileProblem, InvalidFieldMode, UnsupportedSetting};
+use crate::errors::{IndexesFileProblem, UnsupportedSetting};
 use clap::ValueEnum;
 use firestore::{
     FirestoreCollectionId, FirestoreCompositeIndex, FirestoreFieldOverride,
@@ -99,18 +99,15 @@ pub struct FileIndexField {
     pub mode: FileMode,
 }
 
-/// How a field participates in an index. Exactly one of the four keys is set.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// How a field participates in an index, under the one of the four keys that the field sets. The
+/// export sorts fields in the order of the variants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FileMode {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order: Option<FileOrder>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub array_config: Option<FileArrayConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub search_config: Option<FileSearchConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_config: Option<FileVectorConfig>,
+pub enum FileMode {
+    VectorConfig(FileVectorConfig),
+    SearchConfig(FileSearchConfig),
+    ArrayConfig(FileArrayConfig),
+    Order(FileOrder),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -126,14 +123,13 @@ pub enum FileArrayConfig {
     Contains,
 }
 
-/// A text or a geo search field: exactly one of the two specs is set.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FileSearchConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_spec: Option<FileTextSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geo_spec: Option<FileGeoSpec>,
+/// A text or a geo search field, under the key of its spec. The export sorts fields in the order of
+/// the variants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileSearchConfig {
+    GeoSpec(FileGeoSpec),
+    TextSpec(FileTextSpec),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -261,7 +257,7 @@ impl TryFrom<IndexesFile> for Vec<FirestoreIndexParams> {
             if field_override.ttl == Some(true) {
                 params.ttl_fields.push(field_override.field_path.clone());
             }
-            params.field_overrides.push(field_override.try_into()?);
+            params.field_overrides.push(field_override.into());
         }
         for ttl in file.fsq.unwrap_or_default().ttl {
             group(&mut declarations, &ttl.collection_group)
@@ -293,11 +289,7 @@ impl TryFrom<FileIndex> for FirestoreCompositeIndex {
         }
         let extras = index.fsq.unwrap_or_default();
         Ok(Self {
-            fields: index
-                .fields
-                .into_iter()
-                .map(FirestoreIndexField::try_from)
-                .collect::<Result<_, _>>()?,
+            fields: index.fields.into_iter().map(Into::into).collect(),
             query_scope: index.query_scope.into(),
             search_options: extras.search.map(Into::into),
             unique: index.unique.or(extras.unique).unwrap_or(false),
@@ -306,91 +298,48 @@ impl TryFrom<FileIndex> for FirestoreCompositeIndex {
     }
 }
 
-impl TryFrom<FileIndexField> for FirestoreIndexField {
-    type Error = IndexesFileProblem;
-
-    fn try_from(field: FileIndexField) -> Result<Self, Self::Error> {
-        let mode = field
-            .mode
-            .try_into()
-            .map_err(|problem: NoSingleMode| problem.in_field(&field.field_path))?;
-        Ok(Self {
+impl From<FileIndexField> for FirestoreIndexField {
+    fn from(field: FileIndexField) -> Self {
+        Self {
             field_path: field.field_path,
-            mode,
-        })
+            mode: field.mode.into(),
+        }
     }
 }
 
-impl TryFrom<FileFieldOverride> for FirestoreFieldOverride {
-    type Error = IndexesFileProblem;
-
-    fn try_from(field_override: FileFieldOverride) -> Result<Self, Self::Error> {
+impl From<FileFieldOverride> for FirestoreFieldOverride {
+    fn from(field_override: FileFieldOverride) -> Self {
         let indexes = field_override
             .indexes
             .into_iter()
-            .map(|index| {
-                Ok(FirestoreFieldOverrideIndex {
-                    query_scope: index.query_scope.into(),
-                    mode: index.mode.try_into().map_err(|problem: NoSingleMode| {
-                        problem.in_field(&field_override.field_path)
-                    })?,
-                })
+            .map(|index| FirestoreFieldOverrideIndex {
+                query_scope: index.query_scope.into(),
+                mode: index.mode.into(),
             })
-            .collect::<Result<_, IndexesFileProblem>>()?;
+            .collect();
         let target = if field_override.field_path == ALL_FIELDS_PATH {
             FirestoreFieldOverrideTarget::AllFields
         } else {
             FirestoreFieldOverrideTarget::Field(field_override.field_path)
         };
-        Ok(Self { target, indexes })
+        Self { target, indexes }
     }
 }
 
-impl TryFrom<FileMode> for FirestoreIndexFieldMode {
-    type Error = NoSingleMode;
-
-    fn try_from(mode: FileMode) -> Result<Self, Self::Error> {
-        match (
-            mode.order,
-            mode.array_config,
-            mode.search_config,
-            mode.vector_config,
-        ) {
-            (Some(order), None, None, None) => Ok(Self::Order(order.into())),
-            (None, Some(FileArrayConfig::Contains), None, None) => Ok(Self::ArrayContains),
-            (None, None, Some(search), None) => search.try_into(),
-            (None, None, None, Some(vector)) => Ok(Self::Vector(FirestoreVectorIndexConfig::new(
-                vector.dimension,
-            ))),
-            _ => Err(NoSingleMode),
-        }
-    }
-}
-
-impl TryFrom<FileSearchConfig> for FirestoreIndexFieldMode {
-    type Error = NoSingleMode;
-
-    fn try_from(config: FileSearchConfig) -> Result<Self, Self::Error> {
-        match (config.text_spec, config.geo_spec) {
-            (Some(_), None) => Ok(Self::Text),
-            (None, Some(geo)) => Ok(Self::Geo(
+impl From<FileMode> for FirestoreIndexFieldMode {
+    fn from(mode: FileMode) -> Self {
+        match mode {
+            FileMode::Order(order) => Self::Order(order.into()),
+            FileMode::ArrayConfig(FileArrayConfig::Contains) => Self::ArrayContains,
+            FileMode::SearchConfig(FileSearchConfig::TextSpec(_)) => Self::Text,
+            FileMode::SearchConfig(FileSearchConfig::GeoSpec(geo)) => Self::Geo(
                 FirestoreGeoIndexConfig::new()
                     .with_geo_json_indexing_disabled(geo.geo_json_indexing_disabled == Some(true)),
-            )),
-            _ => Err(NoSingleMode),
+            ),
+            FileMode::VectorConfig(vector) => {
+                Self::Vector(FirestoreVectorIndexConfig::new(vector.dimension))
+            }
         }
-    }
-}
-
-/// A field sets no mode, or more than one.
-#[derive(Debug)]
-pub struct NoSingleMode;
-
-impl NoSingleMode {
-    fn in_field(self, field_path: &str) -> IndexesFileProblem {
-        IndexesFileProblem::FieldMode(InvalidFieldMode {
-            field_path: field_path.to_string(),
-        })
     }
 }
 
@@ -460,44 +409,32 @@ impl From<&FirestoreSearchIndexOptions> for FileSearchOptions {
 
 impl From<&FirestoreIndexFieldMode> for FileMode {
     fn from(mode: &FirestoreIndexFieldMode) -> Self {
-        let mut file_mode = Self::default();
         match mode {
             FirestoreIndexFieldMode::Order(FirestoreQueryDirection::Ascending) => {
-                file_mode.order = Some(FileOrder::Ascending)
+                Self::Order(FileOrder::Ascending)
             }
             FirestoreIndexFieldMode::Order(FirestoreQueryDirection::Descending) => {
-                file_mode.order = Some(FileOrder::Descending)
+                Self::Order(FileOrder::Descending)
             }
-            FirestoreIndexFieldMode::ArrayContains => {
-                file_mode.array_config = Some(FileArrayConfig::Contains)
-            }
-            FirestoreIndexFieldMode::Vector(vector) => {
-                file_mode.vector_config = Some(FileVectorConfig {
-                    dimension: vector.dimension,
-                    flat: FlatVectorIndex {},
-                })
-            }
+            FirestoreIndexFieldMode::ArrayContains => Self::ArrayConfig(FileArrayConfig::Contains),
+            FirestoreIndexFieldMode::Vector(vector) => Self::VectorConfig(FileVectorConfig {
+                dimension: vector.dimension,
+                flat: FlatVectorIndex {},
+            }),
             FirestoreIndexFieldMode::Text => {
-                file_mode.search_config = Some(FileSearchConfig {
-                    text_spec: Some(FileTextSpec {
-                        index_specs: vec![FileTextIndexSpec {
-                            index_type: FileTextIndexType::Tokenized,
-                            match_type: FileTextMatchType::MatchGlobally,
-                        }],
-                    }),
-                    geo_spec: None,
-                })
+                Self::SearchConfig(FileSearchConfig::TextSpec(FileTextSpec {
+                    index_specs: vec![FileTextIndexSpec {
+                        index_type: FileTextIndexType::Tokenized,
+                        match_type: FileTextMatchType::MatchGlobally,
+                    }],
+                }))
             }
             FirestoreIndexFieldMode::Geo(geo) => {
-                file_mode.search_config = Some(FileSearchConfig {
-                    text_spec: None,
-                    geo_spec: Some(FileGeoSpec {
-                        geo_json_indexing_disabled: geo.geo_json_indexing_disabled.then_some(true),
-                    }),
-                })
+                Self::SearchConfig(FileSearchConfig::GeoSpec(FileGeoSpec {
+                    geo_json_indexing_disabled: geo.geo_json_indexing_disabled.then_some(true),
+                }))
             }
         }
-        file_mode
     }
 }
 
@@ -881,15 +818,12 @@ mod tests {
 
     #[test]
     fn a_field_with_two_modes_is_refused() {
-        let problem = try_params_of(
-            r#"{"indexes": [{"collectionGroup": "cities", "queryScope": "COLLECTION",
-            "fields": [{"fieldPath": "name", "order": "ASCENDING", "arrayConfig": "CONTAINS"}]}]}"#,
-        )
-        .expect_err("two modes");
+        let problem = r#"{"indexes": [{"collectionGroup": "cities", "queryScope": "COLLECTION",
+            "fields": [{"fieldPath": "name", "order": "ASCENDING", "arrayConfig": "CONTAINS"}]}]}"#
+            .parse::<IndexesFile>()
+            .expect_err("two modes");
 
-        assert!(
-            matches!(problem, IndexesFileProblem::FieldMode(InvalidFieldMode { field_path }) if field_path == "name")
-        );
+        assert!(matches!(problem, IndexesFileProblem::Json(error) if error.is_data()));
     }
 
     #[test]

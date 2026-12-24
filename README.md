@@ -638,8 +638,9 @@ The Firebase CLI does not read the `fsq` keys. They hold what the Firebase forma
 }
 ```
 
-A key that neither the Firebase format nor `fsq` defines is refused with its path, so that no setting is dropped
-without notice. A key set to `null` counts as absent.
+A key that neither the Firebase format nor `fsq` defines is refused with its line and column, so that no setting is
+dropped without notice. A key set to `null` counts as absent, except for `order`, `arrayConfig`, `searchConfig`,
+`vectorConfig`, `textSpec` and `geoSpec`: a field leaves out the ones it does not set.
 
 </details>
 

@@ -273,8 +273,6 @@ pub enum IndexesFileProblem {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    FieldMode(InvalidFieldMode),
-    #[error(transparent)]
     UnsupportedSetting(UnsupportedSetting),
 }
 
@@ -284,12 +282,6 @@ pub enum IndexesFileProblem {
 pub struct UnsupportedSetting {
     pub collection_group: FirestoreCollectionId,
     pub setting: &'static str,
-}
-
-#[derive(Debug, Error)]
-#[error("the field `{field_path}` must set exactly one of order, arrayConfig, searchConfig and vectorConfig")]
-pub struct InvalidFieldMode {
-    pub field_path: String,
 }
 
 #[derive(Debug, Error)]
