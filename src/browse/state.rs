@@ -1147,19 +1147,14 @@ impl Browser {
 
     /// Takes the document as read again, unless the edit stopped waiting for it: the level shows
     /// it, as a new document when the level no longer did, or leaves it out when it no longer
-    /// exists, and the edit shows its change over it. For a new document found under its name,
-    /// one that holds the fields of the create is the create written, and any other waits for
-    /// `e` to give the new one another name.
+    /// exists, and the edit shows its change over it. A new document found under its name waits
+    /// for `e` to give the new one another name.
     fn document_read(&mut self, outcome: FsqResult<Option<FirestoreDocument>>) {
         let reading = |edit: &&mut Edit| matches!(edit.stage(), Some(Stage::Reading));
         let Some(edit) = self.edit.as_mut().filter(reading) else {
             return;
         };
         match outcome {
-            Ok(Some(stored)) if edit.created(&stored) => {
-                self.edit = None;
-                self.current.insert(stored);
-            }
             Ok(Some(_)) if edit.creates() => edit.refuse_existing(),
             Ok(read) => {
                 match (&read, edit.document()) {
@@ -3185,8 +3180,10 @@ mod tests {
 
     #[test]
     fn a_new_document_whose_id_exists_goes_back_to_the_editor_with_its_text_and_is_not_written() {
-        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
-        let text = r#"{"__name__": "books/dune", "title": "Dune Messiah"}"#;
+        let existing = stored(document("dune", vec![("title", string("Dune"))]), READ_AT);
+        let mut browser = browser_of("books", "", vec![existing.clone()]);
+        // The fields of the existing document, so that only its name is what refuses the create.
+        let text = r#"{"__name__": "books/dune", "title": "Dune"}"#;
         create(&mut browser, text);
         write_of(browser.update(Message::Confirm));
 
@@ -3197,7 +3194,7 @@ mod tests {
             panic!("no read: {reread:?}")
         };
         browser.update(Message::DocumentRead {
-            outcome: Ok(Some(stored(dune(), READ_AT))),
+            outcome: Ok(Some(existing.clone())),
         });
         let noted = matches!(
             browser
@@ -3206,45 +3203,13 @@ mod tests {
                 .map(Confirmation::stage),
             Some(Stage::Exists)
         );
+        assert!(noted, "{:?}", browser.edit());
         let again = browser.update(Message::Confirm);
         let reopened = editor_file(browser.update(Message::EditAgain));
 
-        assert!(noted);
         assert_eq!(again, None);
         assert_eq!(reopened.text, text);
-        assert_eq!(
-            browser.level().documents(),
-            Some(&[stored(dune(), READ_AT)][..])
-        );
-    }
-
-    #[test]
-    fn a_new_document_found_existing_with_the_fields_it_writes_is_taken_as_written() {
-        let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
-        create(
-            &mut browser,
-            r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
-        );
-        write_of(browser.update(Message::Confirm));
-
-        let reread = browser.update(Message::Written {
-            outcome: Ok(WriteOutcome::Stale),
-        });
-        let Some(Effect::ReadDocument { document: read }) = reread else {
-            panic!("no read: {reread:?}")
-        };
-        let created = stored(
-            document("dune-2", vec![("title", string("Dune"))]),
-            WRITTEN_AT,
-        );
-        browser.update(Message::DocumentRead {
-            outcome: Ok(Some(created.clone())),
-        });
-
-        assert_eq!(read, created.name);
-        assert!(browser.edit().is_none());
-        assert_eq!(browser.level().selected_document(), Some(&created));
-        assert!(browser.level().is_new(&created));
+        assert_eq!(browser.level().documents(), Some(&[existing][..]));
     }
 
     #[test]

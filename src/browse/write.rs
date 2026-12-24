@@ -195,17 +195,6 @@ impl Edit {
         self.read.as_ref()
     }
 
-    /// Whether `stored`, the document found under the name of the new one, holds the fields its
-    /// create writes, as it does once the create reached Firestore on an attempt whose answer did
-    /// not arrive. Any document with the same fields counts as the create. A NaN double never
-    /// matches, and nor does a timestamp finer than a microsecond, which Firestore truncates.
-    pub fn created(&self, stored: &FirestoreDocument) -> bool {
-        matches!(
-            self.confirmation().map(Confirmation::change),
-            Some(Change::NewDocument { fields, .. }) if *fields == stored.fields
-        )
-    }
-
     pub fn step(&self) -> &Step {
         &self.step
     }
