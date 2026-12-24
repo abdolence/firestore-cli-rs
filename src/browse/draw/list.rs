@@ -185,6 +185,7 @@ impl<Row: Named> ListPane<'_, Row> {
 #[cfg(test)]
 pub(super) mod fixtures {
     use super::*;
+    use crate::browse::fixtures::lines_of;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -200,13 +201,6 @@ pub(super) mod fixtures {
         terminal
             .draw(|frame| draw(frame, viewport, now))
             .expect("a frame");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect()
-            })
-            .collect()
+        lines_of(terminal.backend().buffer())
     }
 }

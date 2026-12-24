@@ -12,6 +12,7 @@ use firestore::gcloud_sdk::prost_types::Timestamp;
 use firestore::gcloud_sdk::tonic::{Code, Status};
 use firestore::timestamp_utils::from_timestamp;
 use firestore::{FirestoreDocument, FirestoreWritePrecondition};
+use ratatui::buffer::{Buffer, Cell};
 
 /// The update time the documents of a test were read with.
 pub const READ_AT: Timestamp = Timestamp {
@@ -24,6 +25,15 @@ pub const WRITTEN_AT: Timestamp = Timestamp {
     seconds: 1_700_000_200,
     nanos: 0,
 };
+
+/// The text of each line of `buffer`.
+pub fn lines_of(buffer: &Buffer) -> Vec<String> {
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .map(|line| line.iter().map(Cell::symbol).collect())
+        .collect()
+}
 
 /// `document` as stored with the update time `update_time`.
 pub fn stored(mut document: FirestoreDocument, update_time: Timestamp) -> FirestoreDocument {

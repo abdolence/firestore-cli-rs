@@ -745,7 +745,7 @@ mod tests {
     use crate::browse::editor::{LineEdit, ValueEditor};
     use crate::browse::external::{EditorOutcome, ExternalDraft};
     use crate::browse::fixtures::{
-        books, browser_of, firestore_error, opened, save, stored, READ_AT, WRITTEN_AT,
+        books, browser_of, firestore_error, lines_of, opened, save, stored, READ_AT, WRITTEN_AT,
     };
     use crate::browse::pressed;
     use crate::browse::state::{Effect, Message, Movement};
@@ -784,14 +784,7 @@ mod tests {
             self.terminal
                 .draw(|frame| browser.draw(frame, &mut self.viewport, self.now))
                 .expect("a frame");
-            let buffer = self.terminal.backend().buffer();
-            (0..buffer.area.height)
-                .map(|y| {
-                    (0..buffer.area.width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect()
-                })
-                .collect()
+            lines_of(self.terminal.backend().buffer())
         }
 
         fn cursor(&mut self) -> Position {
@@ -869,6 +862,23 @@ mod tests {
             .iter()
             .find(|line| line.contains(text))
             .unwrap_or_else(|| panic!("no `{text}` in\n{}", lines.join("\n")))
+    }
+
+    /// Asserts that the lines under the one `is_above` picks hold `text`, wrapped at words, and
+    /// nothing else, and returns the position of that line.
+    fn assert_under(lines: &[String], is_above: impl Fn(&str) -> bool, text: &str) -> usize {
+        let above = lines
+            .iter()
+            .position(|line| is_above(line))
+            .unwrap_or_else(|| panic!("no line above the text in\n{}", lines.join("\n")));
+        assert_eq!(
+            lines[above + 1..]
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            text.split_whitespace().collect::<Vec<_>>()
+        );
+        above
     }
 
     #[test]
@@ -1005,18 +1015,8 @@ mod tests {
 
         let lines = TestScreen::new(50, 20).draw(&browser);
 
-        let editor = lines
-            .iter()
-            .position(|line| line.starts_with("/ "))
-            .unwrap_or_else(|| panic!("no editor in\n{}", lines.join("\n")));
+        let editor = assert_under(&lines, |line| line.starts_with("/ "), &shown);
         assert!(lines[editor].contains("BY title"));
-        assert_eq!(
-            lines[editor + 1..]
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            shown.split_whitespace().collect::<Vec<_>>()
-        );
         line_with(&lines, "dune");
     }
 
@@ -1057,17 +1057,7 @@ mod tests {
 
         let lines = TestScreen::new(60, 20).draw(&browser);
 
-        let footer = lines
-            .iter()
-            .position(|line| line.trim_end().ends_with("q quit"))
-            .unwrap_or_else(|| panic!("no footer in\n{}", lines.join("\n")));
-        assert_eq!(
-            lines[footer + 1..]
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            shown.split_whitespace().collect::<Vec<_>>()
-        );
+        assert_under(&lines, |line| line.trim_end().ends_with("q quit"), &shown);
     }
 
     #[test]
@@ -1081,17 +1071,7 @@ mod tests {
 
         let lines = TestScreen::new(60, 20).draw(&browser);
 
-        let footer = lines
-            .iter()
-            .position(|line| line.trim_end().ends_with("q quit"))
-            .unwrap_or_else(|| panic!("no keys in\n{}", lines.join("\n")));
-        assert_eq!(
-            lines[footer + 1..]
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            shown.split_whitespace().collect::<Vec<_>>()
-        );
+        assert_under(&lines, |line| line.trim_end().ends_with("q quit"), &shown);
     }
 
     #[test]
@@ -1602,17 +1582,7 @@ mod tests {
             .and_then(ValueEditor::error)
             .expect("the error of the text");
         let shown = format!("error: {error}");
-        let editor = lines
-            .iter()
-            .position(|line| line.starts_with("pages = 412x"))
-            .unwrap_or_else(|| panic!("no editor in\n{}", lines.join("\n")));
-        assert_eq!(
-            lines[editor + 1..]
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            shown.split_whitespace().collect::<Vec<_>>()
-        );
+        assert_under(&lines, |line| line.starts_with("pages = 412x"), &shown);
     }
 
     /// A browser of `dune` at the confirmation of its delete, once its listing found
