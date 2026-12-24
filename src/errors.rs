@@ -41,10 +41,6 @@ pub enum FsqError {
     #[error(transparent)]
     InvalidCollectionPath(InvalidCollectionPath),
     #[error(transparent)]
-    InvalidSampleSize(InvalidSampleSize),
-    #[error(transparent)]
-    InvalidTreeDepth(InvalidTreeDepth),
-    #[error(transparent)]
     UnknownMetaCommand(UnknownMetaCommand),
     #[error(transparent)]
     InvalidMetaArgument(InvalidMetaArgument),
@@ -117,22 +113,6 @@ pub enum FsqError {
 pub struct InvalidCollectionPath {
     pub path: String,
     pub reason: &'static str,
-}
-
-#[derive(Debug, Error)]
-#[error("`{value}` is not a sample size: {source}")]
-pub struct InvalidSampleSize {
-    pub value: String,
-    #[source]
-    pub source: ParseIntError,
-}
-
-#[derive(Debug, Error)]
-#[error("`{value}` is not a depth: {source}")]
-pub struct InvalidTreeDepth {
-    pub value: String,
-    #[source]
-    pub source: ParseIntError,
 }
 
 #[derive(Debug, Error)]

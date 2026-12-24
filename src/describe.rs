@@ -1,7 +1,5 @@
 use crate::connection::Connection;
-use crate::errors::{
-    is_failed_precondition, FsqError, FsqResult, InvalidCollectionPath, InvalidSampleSize,
-};
+use crate::errors::{is_failed_precondition, FsqError, FsqResult, InvalidCollectionPath};
 use crate::field_path::FieldPath;
 use crate::render::{type_name, Cell, Grid};
 use crate::walk::Walk;
@@ -15,7 +13,7 @@ use firestore::{
 use futures::TryStreamExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, ParseIntError};
 use std::str::FromStr;
 
 /// A collection by its path from the documents root: `books`, or `users/alice/orders` for a
@@ -126,15 +124,10 @@ impl Default for SampleSize {
 }
 
 impl FromStr for SampleSize {
-    type Err = FsqError;
+    type Err = ParseIntError;
 
-    fn from_str(value: &str) -> FsqResult<Self> {
-        value.parse().map(Self).map_err(|source| {
-            FsqError::InvalidSampleSize(InvalidSampleSize {
-                value: value.to_string(),
-                source,
-            })
-        })
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
     }
 }
 
