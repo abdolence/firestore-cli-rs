@@ -500,10 +500,10 @@ pub enum Message {
     /// Shows an earlier filter that ran, or a later one, in the filter editor.
     Recall(Recall),
     /// Opens an editor on the value under the tree cursor, from the tree or from the popup that
-    /// shows the value whole: the one-line editor on a string on one line, a number, a boolean, a
-    /// timestamp, a reference or a geopoint, and the external editor on any other value but a
-    /// null, and on the whole array a value is inside. In the documents pane it opens the
-    /// external editor on the selected document.
+    /// shows the value whole. A value inside an array opens the external editor on the whole
+    /// array. Elsewhere, a string on one line, a number, a boolean, a timestamp, a reference or a
+    /// geopoint opens the one-line editor, and any other value but a null opens the external
+    /// editor. In the documents pane it opens the external editor on the selected document.
     EditValue,
     /// Opens the external editor on the value under the tree cursor as tagged JSON, which can
     /// change its type, also from its popup, or in the documents pane on the selected document.
@@ -1460,10 +1460,11 @@ impl Browser {
         }
     }
 
-    /// The fields `a` adds a field among: those of the map the value popup shows, of the open map
-    /// under the tree cursor, else those the row under the cursor, or in the popup of its value,
-    /// is one of, which for the group of subcollections are the document's own. `None` on an
-    /// open array and inside one, since an array is written whole, and on a subcollection.
+    /// Where `a` adds a field: in the map the value popup shows, or in the open map under the
+    /// tree cursor. Otherwise the field goes next to the row under the cursor, also while the
+    /// popup shows its value, and on the group of subcollections it goes among the document's own
+    /// fields. `None` on an open array and inside one, since an array is written whole, and on a
+    /// subcollection.
     pub fn new_field_parent(&self) -> Option<FieldParent> {
         match &self.popup {
             Some(Popup::Value { path, value }) if is_map(value) => {

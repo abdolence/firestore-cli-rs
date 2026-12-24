@@ -329,8 +329,9 @@ impl Session {
         }
     }
 
-    /// Starts listing the root collections for completion in the background, quietly: Firestore
-    /// can take seconds to list them, and completion works without them until they arrive.
+    /// Starts listing the root collections for completion in the background, since Firestore can
+    /// take seconds to list them. Completion works without them until they arrive, and a listing
+    /// that fails shows no error.
     pub fn start_loading_collections(&mut self) {
         let db = self.connection.db.clone();
         let vocabulary = self.vocabulary.clone();

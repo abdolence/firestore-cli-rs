@@ -56,9 +56,10 @@ const SELECTION_MARKER: &str = "▌";
 static PLAIN_THEME: Theme = Theme::new(false);
 
 /// What the browser keeps from one frame to the next: where each list and the popup are
-/// scrolled to, so that the cursor moves inside the visible rows rather than dragging them
-/// along, how many rows a page of the focused pane or the popup holds, where the line of the
-/// filter editor starts, the waits on Firestore that are drawn, and what the last key copied.
+/// scrolled to, how many rows a page of the focused pane or the popup holds, where the line of
+/// the filter editor starts, the waits on Firestore that are drawn, and what the last key
+/// copied. Because the scroll positions are kept, the cursor moves inside the visible rows
+/// rather than dragging them along.
 #[derive(Debug, Default)]
 pub struct Viewport {
     documents: ListState,
@@ -156,9 +157,9 @@ impl Wait {
 
 impl Browser {
     /// Draws the header with the collection and its filter, the documents and the tree of the
-    /// selected one side by side, the footer with the keys or an editor, under it the error of a
-    /// failed filter or listing, and over the panes the popup, the confirmation of a change, or
-    /// the error of a text the external editor saved, if one is open.
+    /// selected one side by side, then the footer with the keys or an editor, and under it the
+    /// error of a failed filter or listing. Over the panes it draws the popup, the confirmation
+    /// of a change, or the error of a text the external editor saved, if one is open.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let level = self.level();
         let pending_query = match level.load() {
