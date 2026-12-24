@@ -81,7 +81,8 @@ fsq -p my-project -d my-database sql -e 'SELECT title FROM books LIMIT 10'
 
 fsq authenticates with Application Default Credentials (ADC), the credentials Google client libraries look up
 on their own: the file `GOOGLE_APPLICATION_CREDENTIALS` names, the file `gcloud auth application-default login`
-writes, or the metadata server on Google Cloud. `gcloud auth login` authorises only the `gcloud` tool, not fsq.
+writes, or the metadata server on Google Cloud. `gcloud auth login` authorises only the `gcloud` tool, and fsq does not
+use that login.
 
 The prompt shows `project/database (edition)`, and `\c <database>` connects to another database of the project.
 
@@ -541,8 +542,9 @@ Failures:
 `CREATE INDEX`, `DROP INDEX`, `ALTER COLLECTION` and `SHOW INDEXES` run in the REPL and in scripts.
 
 `CREATE INDEX` and `ALTER COLLECTION` start a build that takes minutes even for an empty collection. fsq waits for it
-with a spinner and the elapsed time. Ctrl-C stops the wait, not the build, and `SHOW INDEXES FROM <collection>`
-shows its state afterwards. `--no-wait` and `\wait off` return as soon as the build starts.
+with a spinner and the elapsed time. Ctrl-C stops the wait and leaves the build running, and
+`SHOW INDEXES FROM <collection>` shows the state of the build afterwards. `--no-wait` and `\wait off` return as soon as
+the build starts.
 
 ```sql
 CREATE INDEX ON books (genre, rating DESC);
@@ -580,8 +582,8 @@ fsq -p my-project index delete books genre:asc rating:desc --if-exists
   state: `create`, `update`, `enable`, `delete`, `revert`, `disable`, `unchanged`, `pending`, `reverting`,
   `needs repair`, `undeclared`, `withheld` or `unrecognised`. An item that already matches the file shows as
   `unchanged`, and a field override that Firestore is still reverting shows as `reverting`;
-* `--no-wait` on `sync` returns once the last change is requested. Ctrl-C stops the wait, not the builds, and
-  `fsq index list` shows their state afterwards;
+* `--no-wait` on `sync` returns once the last change is requested. Ctrl-C stops the wait and leaves the builds running,
+  and `fsq index list` shows their state afterwards;
 * `export` names on stderr the items the firestore crate cannot represent, such as an index with `multikey`, and
   leaves them out of the file.
 
