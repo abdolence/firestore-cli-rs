@@ -143,10 +143,10 @@ struct BufferRun {
 }
 
 impl BufferRun {
-    /// Counts a failed input and lets the buffer carry on. An interrupt or a closed output pipe
-    /// ends it instead: the statements after it would run against Firestore for nobody.
+    /// Counts a failed input and lets the buffer carry on. An error that
+    /// [ends the run](FsqError::ends_the_run) ends the buffer instead.
     fn record_failure(&mut self, error: FsqError) -> FsqResult<()> {
-        if matches!(error, FsqError::Interrupted) || error.is_broken_pipe() {
+        if error.ends_the_run() {
             return Err(error);
         }
         self.failed += 1;

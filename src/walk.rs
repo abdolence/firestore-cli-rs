@@ -1,4 +1,4 @@
-use crate::describe::CollectionPath;
+use crate::collection_path::CollectionPath;
 use crate::errors::FsqResult;
 use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreResult};
 use futures::stream::BoxStream;

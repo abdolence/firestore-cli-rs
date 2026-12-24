@@ -1,4 +1,4 @@
-use super::{OutputFormat, Spinner, SpinnerSurroundings, Theme};
+use super::{OutputFormat, Spinner, Theme};
 use crate::errors::{FsqError, FsqResult, PagerFailed};
 use console::{Key, Term};
 use std::ffi::OsString;
@@ -42,20 +42,18 @@ impl Output {
 
     /// A spinner for a wait on Firestore, drawn on stderr once the wait has lasted a moment.
     pub fn spinner(&self, message: &str, format: OutputFormat) -> Spinner {
-        Spinner::start(
-            message,
-            SpinnerSurroundings {
-                stderr_is_terminal: self.stderr.is_term(),
-                json_to_pipe: !self.is_terminal && format != OutputFormat::Table,
-            },
-        )
+        // None beside JSON or JSON lines written to a pipe, where a reader expects nothing else.
+        Spinner::start(message, self.is_terminal || format == OutputFormat::Table)
     }
 
     pub fn print(&self, text: &str) -> FsqResult<()> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.is_terminal && !self.fits_height(text) {
+        if self
+            .height()
+            .is_some_and(|height| text.lines().count() >= height)
+        {
             if let Some(pager) = Pager::from_env() {
                 match pager.show(text) {
                     // No such pager installed, as `less` on Windows: print as without one.
@@ -101,10 +99,6 @@ impl Output {
         let key = self.stdout.read_key()?;
         self.stdout.clear_line()?;
         Ok(matches!(key, Key::Enter | Key::Char(' ')))
-    }
-
-    fn fits_height(&self, text: &str) -> bool {
-        text.lines().count() < usize::from(self.stdout.size().0)
     }
 }
 

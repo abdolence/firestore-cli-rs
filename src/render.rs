@@ -63,26 +63,13 @@ pub enum OutputFormat {
     Jsonl,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ExpandedMode {
     Off,
     On,
     Auto,
     /// Every field of every document, one row per leaf value, with its type and its whole value.
     Full,
-}
-
-impl ExpandedMode {
-    /// The mode a `\x` argument names, in any case.
-    pub fn from_argument(argument: &str) -> Option<Self> {
-        match argument.to_ascii_lowercase().as_str() {
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            "auto" => Some(Self::Auto),
-            "full" => Some(Self::Full),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for ExpandedMode {

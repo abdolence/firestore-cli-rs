@@ -41,15 +41,9 @@ pub enum FsqError {
     #[error(transparent)]
     InvalidCollectionPath(InvalidCollectionPath),
     #[error(transparent)]
-    InvalidSampleSize(InvalidSampleSize),
-    #[error(transparent)]
-    InvalidTreeDepth(InvalidTreeDepth),
-    #[error(transparent)]
     UnknownMetaCommand(UnknownMetaCommand),
     #[error(transparent)]
     InvalidMetaArgument(InvalidMetaArgument),
-    #[error(transparent)]
-    MissingMetaArgument(MissingMetaArgument),
     #[error(transparent)]
     UnclosedQuote(UnclosedQuote),
     #[error("{}", .0.to_string().trim().trim_start_matches("error: "))]
@@ -70,8 +64,6 @@ pub enum FsqError {
     RowOutOfRange(RowOutOfRange),
     #[error(transparent)]
     FileAccessFailed(FileAccessFailed),
-    #[error("export needs a collection or --sql")]
-    ExportWithoutSource,
     #[error("export --sql runs a SELECT, and this statement is not one")]
     ExportNeedsRows,
     #[error(transparent)]
@@ -124,22 +116,6 @@ pub struct InvalidCollectionPath {
 }
 
 #[derive(Debug, Error)]
-#[error("`{value}` is not a sample size: {source}")]
-pub struct InvalidSampleSize {
-    pub value: String,
-    #[source]
-    pub source: ParseIntError,
-}
-
-#[derive(Debug, Error)]
-#[error("`{value}` is not a depth: {source}")]
-pub struct InvalidTreeDepth {
-    pub value: String,
-    #[source]
-    pub source: ParseIntError,
-}
-
-#[derive(Debug, Error)]
 #[error("unknown command `{command}`, \\? lists the commands")]
 pub struct UnknownMetaCommand {
     pub command: String,
@@ -158,13 +134,6 @@ pub struct InvalidMetaArgument {
 pub struct RowOutOfRange {
     pub row: NonZeroUsize,
     pub rows: usize,
-}
-
-#[derive(Debug, Error)]
-#[error("{command} needs {expected}")]
-pub struct MissingMetaArgument {
-    pub command: &'static str,
-    pub expected: &'static str,
 }
 
 #[derive(Debug, Error)]
@@ -455,11 +424,10 @@ pub struct ScriptInputFailed {
 }
 
 impl FsqError {
-    /// This error as the failure of input `number` of a script. An interrupt and a closed output
-    /// pipe are not failures of the input, and the caller's exit code depends on seeing them as
-    /// they are.
+    /// This error as the failure of input `number` of a script. An error that ends the run is not
+    /// a failure of the input, and the caller's exit code depends on seeing it as it is.
     pub fn in_input(self, number: usize, input: &Input) -> Self {
-        if matches!(self, Self::Interrupted) || self.is_broken_pipe() {
+        if self.ends_the_run() {
             return self;
         }
         Self::ScriptInputFailed(ScriptInputFailed {
@@ -489,8 +457,10 @@ impl FsqError {
         })
     }
 
-    pub fn missing_meta_argument(command: &'static str, expected: &'static str) -> Self {
-        Self::MissingMetaArgument(MissingMetaArgument { command, expected })
+    /// An interrupt or a closed output pipe: the statements after it would run against Firestore
+    /// for nobody.
+    pub fn ends_the_run(&self) -> bool {
+        matches!(self, Self::Interrupted) || self.is_broken_pipe()
     }
 
     /// The reader of piped output, such as `head`, stopped reading.

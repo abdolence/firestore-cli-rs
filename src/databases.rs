@@ -27,8 +27,13 @@ impl DatabaseRow {
     }
 
     pub fn type_name(&self) -> Option<String> {
-        self.database_type
-            .map(|database_type| TypeName(database_type).to_string())
+        self.database_type.map(|database_type| match database_type {
+            FirestoreDatabaseType::FirestoreNative => "native".to_string(),
+            FirestoreDatabaseType::DatastoreMode => "datastore".to_string(),
+            FirestoreDatabaseType::Unknown(raw) => format!("type unknown (raw {raw})"),
+            // The crate may add types that this version of fsq has no name for.
+            _ => "type unknown".to_string(),
+        })
     }
 
     /// Orders rows by their IDs, which puts `(default)` first.
@@ -138,22 +143,6 @@ impl Display for EditionName {
             FirestoreDatabaseEdition::Unknown(raw) => write!(f, "edition unknown (raw {raw})"),
             // The crate may add editions that this version of fsq has no name for.
             _ => f.write_str("edition unknown"),
-        }
-    }
-}
-
-/// A database type as the lists name it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TypeName(pub FirestoreDatabaseType);
-
-impl Display for TypeName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            FirestoreDatabaseType::FirestoreNative => f.write_str("native"),
-            FirestoreDatabaseType::DatastoreMode => f.write_str("datastore"),
-            FirestoreDatabaseType::Unknown(raw) => write!(f, "type unknown (raw {raw})"),
-            // The crate may add types that this version of fsq has no name for.
-            _ => f.write_str("type unknown"),
         }
     }
 }

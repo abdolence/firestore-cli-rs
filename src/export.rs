@@ -1,5 +1,5 @@
+use crate::collection_path::CollectionPath;
 use crate::connection::Connection;
-use crate::describe::CollectionPath;
 use crate::errors::{FileAccess, FsqError, FsqResult, InvalidCollectionPath};
 use crate::render::{animated, counted, Output};
 use crate::walk::{DocumentStream, Walk};
@@ -222,11 +222,8 @@ impl TryFrom<&ExportArgs> for ExportSource {
 
     fn try_from(args: &ExportArgs) -> FsqResult<Self> {
         let Some(path) = &args.collection else {
-            return args
-                .sql
-                .clone()
-                .map(Self::Sql)
-                .ok_or(FsqError::ExportWithoutSource);
+            let sql = args.sql.clone();
+            return Ok(Self::Sql(sql.expect("clap requires a collection or --sql")));
         };
         if !args.group {
             return Ok(Self::Collection(path.clone()));

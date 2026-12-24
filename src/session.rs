@@ -11,11 +11,11 @@ use crate::describe::{DescribeTarget, Description};
 use crate::errors::{FsqError, FsqResult};
 use crate::meta::{meta_help, MetaCommand, Switch};
 use crate::render::{
-    counted, ExpandedMode, Footer, FooterNote, Grid, Output, OutputFormat, Sample, Theme, View,
-    NAME_COLUMN,
+    counted, ExpandedMode, Footer, Grid, Output, OutputFormat, Theme, View, NAME_COLUMN,
 };
 use crate::script::{Input, Script};
-use firestore::{FirestoreCollectionId, FirestoreSqlOutcome};
+use crate::walk::Walk;
+use firestore::FirestoreCollectionId;
 use rows::LastResult;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -221,7 +221,10 @@ impl Session {
         let footer = Footer {
             counted: counted(grid.len(), "field path", "field paths"),
             elapsed: started.elapsed(),
-            notes: vec![FooterNote::Sampled(Sample { documents })],
+            notes: vec![format!(
+                "from a sample of {}",
+                counted(documents, "document", "documents")
+            )],
         };
         self.print_grids(&[("", &grid)], &footer)
     }
@@ -288,7 +291,10 @@ impl Session {
             counted: counted(grid.len(), "collection", "collections"),
             elapsed: started.elapsed(),
             notes: sample
-                .map(FooterNote::SampledPerCollection)
+                .map(|sample| {
+                    let documents = counted(sample.documents(), "doc", "docs");
+                    format!("sampled {documents} per collection")
+                })
                 .into_iter()
                 .collect(),
         };
@@ -336,13 +342,12 @@ impl Session {
         let db = self.connection.db.clone();
         let vocabulary = self.vocabulary.clone();
         self.collections_loading = Some(tokio::spawn(async move {
-            match db.fluent().sql("SHOW COLLECTIONS").run().await {
-                Ok(FirestoreSqlOutcome::Collections(collection_ids)) => {
+            match Walk::new(&db).collection_ids(None).await {
+                Ok(collection_ids) => {
                     if let Ok(mut vocabulary) = vocabulary.lock() {
                         vocabulary.remember_collections(&collection_ids);
                     }
                 }
-                Ok(_) => {}
                 Err(error) => tracing::debug!(%error, "no collections listed for completion"),
             }
         }));

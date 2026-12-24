@@ -3,7 +3,7 @@
 
 use super::list::{ListPopup, Named, NarrowedList};
 use super::state::{Effect, Message, Mode};
-use crate::describe::CollectionPath;
+use crate::collection_path::CollectionPath;
 use firestore::FirestoreCollectionId;
 
 impl Named for FirestoreCollectionId {
