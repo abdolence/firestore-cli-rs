@@ -424,11 +424,10 @@ pub struct ScriptInputFailed {
 }
 
 impl FsqError {
-    /// This error as the failure of input `number` of a script. An interrupt and a closed output
-    /// pipe are not failures of the input, and the caller's exit code depends on seeing them as
-    /// they are.
+    /// This error as the failure of input `number` of a script. An error that ends the run is not
+    /// a failure of the input, and the caller's exit code depends on seeing it as it is.
     pub fn in_input(self, number: usize, input: &Input) -> Self {
-        if matches!(self, Self::Interrupted) || self.is_broken_pipe() {
+        if self.ends_the_run() {
             return self;
         }
         Self::ScriptInputFailed(ScriptInputFailed {
@@ -456,6 +455,12 @@ impl FsqError {
             argument: argument.to_string(),
             expected,
         })
+    }
+
+    /// An interrupt or a closed output pipe: the statements after it would run against Firestore
+    /// for nobody.
+    pub fn ends_the_run(&self) -> bool {
+        matches!(self, Self::Interrupted) || self.is_broken_pipe()
     }
 
     /// The reader of piped output, such as `head`, stopped reading.
