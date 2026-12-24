@@ -1,5 +1,5 @@
 use super::{counted, Cell, Grid, View};
-use std::fmt::{Display, Formatter, Write};
+use std::fmt::{Display, Formatter};
 
 /// Query Explain's text of a pipeline. Firestore documents neither the format nor its stability,
 /// so the text is shown as it comes, coloured line by line, and a line this does not recognise is
@@ -18,6 +18,13 @@ pub struct ExecutionStats {
 
 const TABLE_SCAN_NODE: &str = "TableScan";
 
+/// The name of the section that `line` opens, such as `Tree` for `Tree:`. A line of the tree
+/// opens none.
+fn section_header(line: &str) -> Option<&str> {
+    line.strip_suffix(':')
+        .filter(|_| !line.starts_with([' ', '|', '└', '├']))
+}
+
 impl QueryPlan {
     pub fn new(text: String) -> Self {
         Self { text }
@@ -27,7 +34,7 @@ impl QueryPlan {
         let mut stats = ExecutionStats::default();
         let mut section = "";
         for line in self.text.lines() {
-            if let Some(header) = line.strip_suffix(':').filter(|_| !line.starts_with(' ')) {
+            if let Some(header) = section_header(line) {
                 section = header;
                 continue;
             }
@@ -53,61 +60,6 @@ impl Grid {
     }
 }
 
-enum PlanLine<'a> {
-    Node(PlanNode<'a>),
-    Property(PlanProperty<'a>),
-    Other(PlanText<'a>),
-}
-
-/// The indentation and tree-drawing characters that start a line. Firestore draws the verticals
-/// with `|`, shown as `│` to join the `└──` corners.
-struct TreePrefix<'a>(&'a str);
-
-impl Display for TreePrefix<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.0
-            .chars()
-            .try_for_each(|c| f.write_char(if c == '|' { '│' } else { c }))
-    }
-}
-
-/// A `• Name rest` line, a node of the tree.
-struct PlanNode<'a> {
-    prefix: TreePrefix<'a>,
-    name: &'a str,
-    rest: &'a str,
-}
-
-/// A `key: value` line of a node.
-struct PlanProperty<'a> {
-    prefix: TreePrefix<'a>,
-    key: &'a str,
-    value: &'a str,
-}
-
-struct PlanText<'a> {
-    prefix: TreePrefix<'a>,
-    text: &'a str,
-}
-
-impl<'a> From<&'a str> for PlanLine<'a> {
-    fn from(line: &'a str) -> Self {
-        let text = line.trim_start_matches([' ', '|', '│', '└', '├', '─']);
-        let prefix = TreePrefix(&line[..line.len() - text.len()]);
-        if let Some(node) = text.strip_prefix("• ") {
-            let (name, rest) = node.split_at(node.find(' ').unwrap_or(node.len()));
-            return Self::Node(PlanNode { prefix, name, rest });
-        }
-        match text.split_once(": ") {
-            // `$name: expression` binds a variable, drawn as plain text rather than as a property.
-            Some((key, value)) if !key.contains(['(', '$']) => {
-                Self::Property(PlanProperty { prefix, key, value })
-            }
-            _ => Self::Other(PlanText { prefix, text }),
-        }
-    }
-}
-
 impl View<'_> {
     pub fn plan(&self, plan: &QueryPlan) -> String {
         let theme = self.theme;
@@ -117,9 +69,8 @@ impl View<'_> {
         let mut in_table_scan = false;
         let mut table_scans = Vec::new();
         for line in plan.text.lines() {
-            if !line.starts_with(' ') && line.ends_with(':') && !line.starts_with(['|', '└', '├'])
-            {
-                in_tree = line == "Tree:";
+            if let Some(section) = section_header(line) {
+                in_tree = section == "Tree";
                 out.push_str(&theme.header.apply_to(line).to_string());
                 out.push('\n');
                 continue;
@@ -129,59 +80,50 @@ impl View<'_> {
                 out.push('\n');
                 continue;
             }
-            let line = PlanLine::from(line);
-            if let PlanLine::Property(PlanProperty {
-                key: "source",
-                value,
-                ..
-            }) = &line
-            {
-                if in_table_scan {
-                    table_scans.push(*value);
+            let text = line.trim_start_matches([' ', '|', '│', '└', '├', '─']);
+            // Firestore draws the verticals with `|`, shown as `│` to join the `└──` corners.
+            let prefix = line[..line.len() - text.len()].replace('|', "│");
+            // `$name: expression` binds a variable, drawn as plain text rather than as a property.
+            let property = text
+                .split_once(": ")
+                .filter(|(key, _)| !key.contains(['(', '$']));
+            let rendered = if let Some(node) = text.strip_prefix("• ") {
+                let (name, rest) = node.split_at(node.find(' ').unwrap_or(node.len()));
+                in_node_execution = false;
+                in_table_scan = name == TABLE_SCAN_NODE;
+                let style = if in_table_scan {
+                    &theme.warning
+                } else {
+                    &theme.plan_node
+                };
+                format!("{prefix}{}{rest}", style.apply_to(format!("• {name}")))
+            } else if text == "Execution:" {
+                in_node_execution = true;
+                format!("{prefix}{}", theme.muted.apply_to(text))
+            } else if text.is_empty() {
+                in_node_execution = false;
+                prefix.trim_end().to_string()
+            } else if let Some((key, value)) = property {
+                if key == "source" && in_table_scan {
+                    table_scans.push(value);
                     in_table_scan = false;
                 }
-            }
-            let rendered = match line {
-                PlanLine::Node(PlanNode { prefix, name, rest }) => {
-                    in_node_execution = false;
-                    in_table_scan = name == TABLE_SCAN_NODE;
-                    let style = if in_table_scan {
-                        &theme.warning
-                    } else {
-                        &theme.plan_node
-                    };
-                    format!("{prefix}{}{rest}", style.apply_to(format!("• {name}")))
-                }
-                PlanLine::Other(PlanText { prefix, text }) if text == "Execution:" => {
-                    in_node_execution = true;
+                if in_node_execution {
                     format!("{prefix}{}", theme.muted.apply_to(text))
-                }
-                PlanLine::Other(PlanText { prefix, text: "" }) => {
-                    in_node_execution = false;
-                    prefix.to_string().trim_end().to_string()
-                }
-                PlanLine::Property(PlanProperty { prefix, key, value }) if in_node_execution => {
+                } else if key == "index" {
                     format!(
-                        "{prefix}{}",
-                        theme.muted.apply_to(format!("{key}: {value}"))
+                        "{prefix}{} {}",
+                        theme.muted.apply_to("index:"),
+                        theme.success.apply_to(value)
                     )
-                }
-                PlanLine::Property(PlanProperty {
-                    prefix,
-                    key: "index",
-                    value,
-                }) => format!(
-                    "{prefix}{} {}",
-                    theme.muted.apply_to("index:"),
-                    theme.success.apply_to(value)
-                ),
-                PlanLine::Property(PlanProperty { prefix, key, value }) => {
+                } else {
                     format!(
                         "{prefix}{} {value}",
                         theme.muted.apply_to(format!("{key}:"))
                     )
                 }
-                PlanLine::Other(PlanText { prefix, text }) => format!("{prefix}{text}"),
+            } else {
+                format!("{prefix}{text}")
             };
             out.push_str(&rendered);
             out.push('\n');
@@ -225,7 +167,8 @@ impl Display for ExecutionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{ExpandedMode, OutputFormat, Theme};
+    use crate::render::fixtures::table_view;
+    use crate::render::Theme;
 
     /// `EXPLAIN SELECT title FROM books WHERE pages > 10`, which no index serves.
     const TABLE_SCAN_PLAN: &str = r#"Tree:
@@ -284,25 +227,25 @@ Tree:
             records scanned: 2
 "#;
 
-    fn rendered(text: &str) -> String {
-        View {
-            theme: &Theme::new(false),
-            format: OutputFormat::Table,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: "",
-        }
-        .plan(&QueryPlan::new(text.to_string()))
+    fn rendered(text: &str, colour: bool) -> String {
+        table_view(&Theme::new(colour)).plan(&QueryPlan::new(text.to_string()))
     }
 
     #[test]
     fn a_table_scan_plan_renders_as_a_tree_with_a_warning_naming_its_source() {
-        assert_eq!(rendered(TABLE_SCAN_PLAN), RENDERED_TABLE_SCAN_PLAN);
+        assert_eq!(rendered(TABLE_SCAN_PLAN, false), RENDERED_TABLE_SCAN_PLAN);
     }
 
     #[test]
     fn an_indexed_plan_has_no_table_scan_to_warn_about() {
-        assert!(!rendered(INDEXED_ANALYZE_PLAN).contains("Warning:"));
+        assert!(!rendered(INDEXED_ANALYZE_PLAN, false).contains("Warning:"));
+    }
+
+    #[test]
+    fn an_analyze_plan_is_coloured_by_what_each_line_says() {
+        let coloured = rendered(INDEXED_ANALYZE_PLAN, true).replace('\x1b', "\\e");
+
+        assert_eq!(coloured, COLOURED_INDEXED_ANALYZE_PLAN);
     }
 
     #[test]
@@ -319,6 +262,45 @@ Tree:
             ExecutionStats::default()
         );
     }
+
+    /// The escape character is written as `\e`.
+    const COLOURED_INDEXED_ANALYZE_PLAN: &str = r#"\e[1mExecution:\e[0m
+\e[2m results returned:\e[0m 2
+\e[2m query id:\e[0m d4205b232de07783
+\e[2m data bytes read:\e[0m 879 B
+\e[2m entity row scanned:\e[0m 1,502
+\e[2m index row scanned:\e[0m 2
+
+\e[1mBilling:\e[0m
+\e[2m read units:\e[0m 3
+
+\e[1mTree:\e[0m
+\e[36m\e[1m• Compute\e[0m
+│  $out_1: map("title", $title_1)
+│  \e[2mis query result:\e[0m true
+│
+│  \e[2mExecution:\e[0m
+│   \e[2mrecords returned: 2\e[0m
+│   \e[2mlatency: 8.63 ms (local 1.31 ms)\e[0m
+│
+└── \e[36m\e[1m• Fetch\e[0m
+    │  \e[2morder:\e[0m UNDEFINED
+    │  \e[2msource:\e[0m /books
+    │  \e[2minput record id:\e[0m $rid_1
+    │
+    │  \e[2mExecution:\e[0m
+    │   \e[2mrecords returned: 2\e[0m
+    │   \e[2mdata bytes read: 669 B\e[0m
+    │
+    └── \e[36m\e[1m• SequentialScan\e[0m
+           \e[2mindex:\e[0m \e[32m\e[1m/books (genre ASC, rating DESC)@[id = CICAgPifq5IJ]\e[0m
+           \e[2mranges:\e[0m /
+                   │----["Dystopian"]
+
+           \e[2mExecution:\e[0m
+            \e[2mrecords returned: 2\e[0m
+            \e[2mrecords scanned: 2\e[0m
+"#;
 
     const RENDERED_TABLE_SCAN_PLAN: &str = r#"Tree:
 • Compute

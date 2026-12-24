@@ -3,16 +3,18 @@
 //! document one level further down. The collections of the database, and above them the databases
 //! of the project, are lists to choose from one level up.
 
+mod calls;
 mod collections;
 mod databases;
 mod draw;
 mod editor;
 mod external;
+mod filter;
 #[cfg(test)]
 mod fixtures;
 mod hex;
+mod keys;
 mod list;
-mod matching;
 mod narrowing;
 mod new_field;
 mod recursive;
@@ -20,42 +22,33 @@ mod state;
 mod tree;
 mod write;
 
+use crate::collection_path::CollectionPath;
 use crate::connection::{Connection, DatabaseId, MissingDatabase, ProjectId};
-use crate::databases::DatabaseListing;
-use crate::describe::CollectionPath;
-use crate::errors::{is_existing_document, is_failed_precondition, FsqError, FsqResult};
+use crate::errors::{FsqError, FsqResult};
 use crate::render::ANIMATION_TICK;
-use crate::walk::Walk;
+use calls::{Answer, Calls};
 use collections::Collections;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEvent, KeyEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use databases::Databases;
 use draw::Viewport;
 pub use editor::FilterHistory;
-use editor::{LineEdit, Recall};
 use external::{EditorCommand, EditorFile, EditorOutcome};
-use firestore::{FirestoreCollectionId, FirestoreDb, FirestoreDocument, FirestoreSqlOptions};
-use futures::channel::mpsc::{self, UnboundedReceiver};
+pub use filter::FilterTail;
+use firestore::FirestoreDb;
 use futures::StreamExt;
+use keys::{message_for, movement_for};
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Frame, Terminal};
-pub use state::FilterTail;
-use state::{
-    Browser, Copied, DocumentsQuery, Effect, Message, Mode, Movement, RequestId,
-    BROWSE_DOCUMENT_LIMIT,
-};
-use std::future::Future;
+use state::{Browser, Effect, Message, Mode};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Once;
 use std::time::{Duration, Instant};
-use tokio::task::JoinHandle;
-use write::{DocumentWrite, RecursiveDelete, RecursiveOutcome, WriteOperation, WriteOutcome};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct BrowseTarget {
@@ -83,27 +76,7 @@ pub async fn run(
 ) -> FsqResult<()> {
     require_terminal()?;
     let documents_path = connection.db.get_documents_path();
-    let (page, first_effect) = match target.collection {
-        Some(collection) => {
-            let (browser, query) = Browser::open(
-                collection,
-                target.filter,
-                documents_path,
-                std::mem::take(history),
-            );
-            (
-                Page::Browsing {
-                    browser: Box::new(browser),
-                    list: None,
-                },
-                query,
-            )
-        }
-        None => {
-            let (list, listing) = Collections::open(documents_path);
-            (Page::Collections(list), listing)
-        }
-    };
+    let (page, first_effect) = Page::open(target, documents_path, history);
     let on = Origin {
         project: &connection.project,
         database: &connection.database,
@@ -173,6 +146,31 @@ enum Page {
 }
 
 impl Page {
+    /// Opens the collection of `target`, with the filters of `history` to recall, which it takes,
+    /// else the list of the root collections.
+    fn open(
+        target: BrowseTarget,
+        documents_path: &str,
+        history: &mut FilterHistory,
+    ) -> (Self, Effect) {
+        let Some(collection) = target.collection else {
+            let (list, listing) = Collections::open(documents_path, None);
+            return (Self::Collections(list), listing);
+        };
+        let (browser, query) = Browser::open(
+            collection,
+            target.filter,
+            documents_path,
+            std::mem::take(history),
+        );
+        let browser = Box::new(browser);
+        let browsing = Self::Browsing {
+            browser,
+            list: None,
+        };
+        (browsing, query)
+    }
+
     fn update(&mut self, message: Message) -> Option<Effect> {
         match self {
             Self::Databases(databases) => databases.update(message),
@@ -189,18 +187,16 @@ impl Page {
         }
     }
 
-    fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+    fn mode(&self) -> Mode {
         match self {
-            Self::Databases(databases) => {
-                let message = list_message_for(viewport, databases.mode(), key)?;
-                databases.update(message)
-            }
-            Self::Collections(collections) => {
-                let message = list_message_for(viewport, collections.mode(), key)?;
-                collections.update(message)
-            }
-            Self::Browsing { browser, .. } => pressed(browser, viewport, key),
+            Self::Databases(databases) => databases.mode(),
+            Self::Collections(list) => list.mode(),
+            Self::Browsing { browser, .. } => browser.mode(),
         }
+    }
+
+    fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+        pressed(viewport, self.mode(), key, |message| self.update(message))
     }
 
     /// Opens the collection chosen from the list, with the filters of `history` to recall, which it
@@ -209,27 +205,20 @@ impl Page {
         &mut self,
         collection: CollectionPath,
         history: &mut FilterHistory,
-        viewport: &mut Viewport,
     ) -> Option<Effect> {
         let Self::Collections(list) = self else {
             return None;
         };
-        let (browser, query) = Browser::open(
-            collection,
-            FilterTail::default(),
-            list.documents_path(),
-            std::mem::take(history),
-        );
-        let browsing = Self::Browsing {
-            browser: Box::new(browser),
-            list: None,
+        let target = BrowseTarget {
+            collection: Some(collection),
+            filter: FilterTail::default(),
         };
+        let (browsing, query) = Self::open(target, list.documents_path(), history);
         if let Self::Collections(chosen_from) = std::mem::replace(self, browsing) {
             if let Self::Browsing { list, .. } = self {
                 *list = Some(chosen_from);
             }
         }
-        viewport.end_waits();
         Some(query)
     }
 
@@ -238,11 +227,7 @@ impl Page {
     /// had been read. A list that was still being read when the collection opened is read again,
     /// since the call for it was cancelled when going up. The filters of the browser go back to
     /// `history`.
-    fn back_to_collections(
-        &mut self,
-        history: &mut FilterHistory,
-        viewport: &mut Viewport,
-    ) -> Option<Effect> {
+    fn back_to_collections(&mut self, history: &mut FilterHistory) -> Option<Effect> {
         let Self::Browsing { browser, list } = self else {
             return None;
         };
@@ -253,65 +238,40 @@ impl Page {
                 (list, listing)
             }
             None => {
-                let (list, listing) = Collections::open(browser.documents_path());
                 let named = browser.level().path().collection_id().clone();
-                (list.coming_from(named), Some(listing))
+                let (list, listing) = Collections::open(browser.documents_path(), Some(named));
+                (list, Some(listing))
             }
         };
         *self = Self::Collections(list);
-        viewport.end_waits();
         listing
     }
 
-    fn back_to_databases(
-        &mut self,
-        project: ProjectId,
-        current: DatabaseId,
-        viewport: &mut Viewport,
-    ) -> Option<Effect> {
+    fn back_to_databases(&mut self, project: ProjectId, current: DatabaseId) -> Option<Effect> {
         if !matches!(self, Self::Collections(_)) {
             return None;
         }
         let (databases, listing) = Databases::open(project, current);
         *self = Self::Databases(Box::new(databases));
-        viewport.end_waits();
         Some(listing)
     }
 
     /// Opens what the page was asked to open in the database under `documents_path`: the
     /// collection of the target of the databases, else the list of the root collections. `None`
-    /// when this page does not wait for the client the call `request` made.
+    /// when this page does not wait for a client.
     fn open_database(
         &mut self,
         documents_path: &str,
-        request: RequestId,
         history: &mut FilterHistory,
-        viewport: &mut Viewport,
     ) -> Option<Effect> {
         let Self::Databases(databases) = self else {
             return None;
         };
-        if !databases.awaits_client(request) {
+        if !databases.is_connecting() {
             return None;
         }
-        let BrowseTarget { collection, filter } = databases.target().clone();
-        let (page, first_effect) = match collection {
-            Some(collection) => {
-                let (browser, query) =
-                    Browser::open(collection, filter, documents_path, std::mem::take(history));
-                let browsing = Self::Browsing {
-                    browser: Box::new(browser),
-                    list: None,
-                };
-                (browsing, query)
-            }
-            None => {
-                let (list, listing) = Collections::open(documents_path);
-                (Self::Collections(list), listing)
-            }
-        };
+        let (page, first_effect) = Self::open(databases.target().clone(), documents_path, history);
         *self = page;
-        viewport.end_waits();
         Some(first_effect)
     }
 
@@ -324,9 +284,9 @@ impl Page {
     }
 
     /// Gives the filters of the browser, if one is open, back to `history`.
-    fn return_history(self, history: &mut FilterHistory) {
+    fn return_history(&mut self, history: &mut FilterHistory) {
         if let Self::Browsing { browser, .. } = self {
-            *history = browser.into_history();
+            *history = browser.take_history();
         }
     }
 }
@@ -349,40 +309,33 @@ async fn browse(
     loop {
         match effect {
             Some(Effect::Query(query)) => calls.query(&db, query),
-            Some(Effect::ListSubcollections { request, document }) => {
-                calls.list_collections(&db, request, Some(document))
+            Some(Effect::ListSubcollections { document }) => {
+                calls.list_collections(&db, Some(document))
             }
-            Some(Effect::ListRootCollections { request }) => {
-                calls.list_collections(&db, request, None)
-            }
-            Some(Effect::ListDatabases { request }) => calls.list_databases(&db, request),
-            Some(Effect::OpenDatabase { request, database }) if database == current => {
-                effect =
-                    page.open_database(db.get_documents_path(), request, history, &mut viewport);
+            Some(Effect::ListRootCollections) => calls.list_collections(&db, None),
+            Some(Effect::ListDatabases) => calls.list_databases(&db),
+            Some(Effect::OpenDatabase { database }) if database == current => {
+                effect = page.open_database(db.get_documents_path(), history);
                 continue;
             }
-            Some(Effect::OpenDatabase { request, database }) => {
-                calls.connect(project, database, request)
-            }
+            Some(Effect::OpenDatabase { database }) => calls.connect(project, database),
             Some(Effect::BackToDatabases) => {
                 calls.cancel();
-                effect = page.back_to_databases(project.clone(), current.clone(), &mut viewport);
+                effect = page.back_to_databases(project.clone(), current.clone());
                 continue;
             }
             Some(Effect::OpenCollection(collection)) => {
-                effect = page.open_collection(collection, history, &mut viewport);
+                effect = page.open_collection(collection, history);
                 continue;
             }
             Some(Effect::BackToCollections) => {
                 calls.cancel();
-                effect = page.back_to_collections(history, &mut viewport);
+                effect = page.back_to_collections(history);
                 continue;
             }
             Some(Effect::Write(write)) => calls.write(&db, write),
             Some(Effect::DeleteRecursively(delete)) => calls.delete_recursively(&db, delete),
-            Some(Effect::ReadDocument { request, document }) => {
-                calls.read_document(&db, request, document)
-            }
+            Some(Effect::ReadDocument { document }) => calls.read_document(&db, document),
             Some(Effect::OpenEditor(file)) => {
                 let outcome;
                 (screen, outcome) = screen.hand_over(&file)?;
@@ -400,17 +353,16 @@ async fn browse(
             tokio::select! {
                 answer = calls.answer() => break match answer {
                     Answer::Message(message) => page.update(message),
-                    Answer::Connected { request, outcome: Ok((opened, client)) } => {
-                        let listing =
-                            page.open_database(client.get_documents_path(), request, history, &mut viewport);
+                    Answer::Connected(Ok((opened, client))) => {
+                        let listing = page.open_database(client.get_documents_path(), history);
                         if listing.is_some() {
                             db = client;
                             current = opened;
                         }
                         listing
                     }
-                    Answer::Connected { request, outcome: Err(error) } => {
-                        page.update(Message::DatabaseNotOpened { request, error })
+                    Answer::Connected(Err(error)) => {
+                        page.update(Message::DatabaseNotOpened { error })
                     }
                 },
                 event = screen.next_event() => {
@@ -429,22 +381,16 @@ async fn browse(
     }
 }
 
-/// What `key` asks of a list in `mode`: while its popup is open, a move scrolls the popup and asks
-/// nothing of the list.
-fn list_message_for(viewport: &mut Viewport, mode: Mode, key: KeyEvent) -> Option<Message> {
-    let page_rows = viewport.page_rows();
-    if let (Mode::Popup, Some(movement)) = (mode, movement_for(key, page_rows)) {
-        viewport.scroll_popup(movement);
-        return None;
-    }
-    message_for(key, mode, page_rows)
-}
-
-/// Takes `key`: while a box is open over the panes, a move scrolls its text, and any other key
-/// goes to the browser as the message it stands for. The note of a copy shows until the next key.
-fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+/// Takes `key` in `mode`: while a box is open over the page, a move scrolls its text, and any
+/// other key goes to `update` as the message it stands for. The note of a copy shows until the
+/// next key.
+fn pressed(
+    viewport: &mut Viewport,
+    mode: Mode,
+    key: KeyEvent,
+    update: impl FnOnce(Message) -> Option<Effect>,
+) -> Option<Effect> {
     viewport.copied = None;
-    let mode = browser.mode();
     let page_rows = viewport.page_rows();
     if let (Mode::Popup | Mode::Confirmation | Mode::ExternalEditor, Some(movement)) =
         (mode, movement_for(key, page_rows))
@@ -452,179 +398,11 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
         viewport.scroll_popup(movement);
         return None;
     }
-    let effect = browser.update(message_for(key, mode, page_rows)?);
+    let effect = update(message_for(key, mode, page_rows)?);
     if let Some(Effect::Copy { copied, .. }) = &effect {
         viewport.copied = Some(*copied);
     }
     effect
-}
-
-/// What `key` asks of the browser in `mode`. A letter with Ctrl is a key of its own, which does
-/// nothing unless it is bound, as Ctrl-C is. Raw mode delivers Ctrl-C as a key rather than a
-/// signal.
-fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let boxed = matches!(
-        mode,
-        Mode::Popup | Mode::Confirmation | Mode::ExternalEditor | Mode::FieldType
-    );
-    match key.code {
-        KeyCode::Char('c') if control => return Some(Message::Interrupt),
-        // Ctrl-G rather than a letter, which the filter editor would take as text. less and vim
-        // show what they know about the file on Ctrl-G. A box shows its own error.
-        KeyCode::Char('g') if control && !boxed => return Some(Message::ShowError),
-        _ => {}
-    }
-    match mode {
-        Mode::Popup => match key.code {
-            KeyCode::Esc => Some(Message::ClosePopup),
-            KeyCode::Char('y') if !control => Some(Message::Copy(Copied::Value)),
-            KeyCode::Char('Y') if !control => Some(Message::Copy(Copied::Path)),
-            KeyCode::Char('e') if !control => Some(Message::EditValue),
-            KeyCode::Char('E') if !control => Some(Message::EditExternally),
-            KeyCode::Char('a') if !control => Some(Message::AddField),
-            KeyCode::Char('d') if !control => Some(Message::Delete),
-            _ => None,
-        },
-        Mode::Confirmation | Mode::ExternalEditor => confirmation_message_for(key, control),
-        Mode::FilterEditor => filter_message_for(key, control),
-        Mode::Narrowing => narrowing_message_for(key, control),
-        Mode::ValueEditor => value_message_for(key, control),
-        Mode::FieldName => field_name_message_for(key, control),
-        Mode::FieldType => field_type_message_for(key, page_rows),
-        Mode::Panes => pane_message_for(key, control, page_rows),
-    }
-}
-
-fn field_name_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::SubmitFieldName),
-        KeyCode::Esc => Some(Message::CancelNewField),
-        _ => line_edit_for(key, control).map(Message::Edit),
-    }
-}
-
-fn field_type_message_for(key: KeyEvent, page_rows: usize) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::PickFieldType),
-        KeyCode::Esc => Some(Message::CancelNewField),
-        _ => movement_for(key, page_rows).map(Message::Move),
-    }
-}
-
-fn filter_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::RunFilter),
-        KeyCode::Esc => Some(Message::CancelFilter),
-        KeyCode::Up => Some(Message::Recall(Recall::Older)),
-        KeyCode::Down => Some(Message::Recall(Recall::Newer)),
-        _ => line_edit_for(key, control).map(Message::Edit),
-    }
-}
-
-/// Like the filter editor, except that ↑ and ↓ move through the names the text leaves.
-fn narrowing_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::RunFilter),
-        KeyCode::Esc => Some(Message::CancelFilter),
-        KeyCode::Up => Some(Message::Move(Movement::Up(1))),
-        KeyCode::Down => Some(Message::Move(Movement::Down(1))),
-        _ => line_edit_for(key, control).map(Message::Edit),
-    }
-}
-
-fn value_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::SubmitValue),
-        KeyCode::Esc => Some(Message::CancelValue),
-        _ => line_edit_for(key, control).map(Message::Edit),
-    }
-}
-
-/// The edit of the line being typed that `key` asks for, in either editor.
-fn line_edit_for(key: KeyEvent, control: bool) -> Option<LineEdit> {
-    let edit = match key.code {
-        KeyCode::Char('w') if control => LineEdit::DeleteWordBefore,
-        KeyCode::Char('u') if control => LineEdit::DeleteToStart,
-        KeyCode::Char(typed) if !control => LineEdit::Insert(typed),
-        KeyCode::Backspace => LineEdit::DeleteBefore,
-        KeyCode::Delete => LineEdit::DeleteAfter,
-        KeyCode::Left => LineEdit::Left,
-        KeyCode::Right => LineEdit::Right,
-        KeyCode::Home => LineEdit::Start,
-        KeyCode::End => LineEdit::End,
-        _ => return None,
-    };
-    Some(edit)
-}
-
-/// What `key` asks of a confirmation: `y` writes, `R` deletes a document with everything under
-/// it, `e` edits again, and `n` or Esc discards. A text the external editor saved that did not
-/// read takes the same keys, and has nothing for `y` and `R` to write.
-fn confirmation_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Esc => Some(Message::Discard),
-        KeyCode::Char(_) if control => None,
-        KeyCode::Char('y') => Some(Message::Confirm),
-        KeyCode::Char('R') => Some(Message::ConfirmRecursive),
-        KeyCode::Char('e') => Some(Message::EditAgain),
-        KeyCode::Char('n') => Some(Message::Discard),
-        _ => None,
-    }
-}
-
-fn pane_message_for(key: KeyEvent, control: bool, page_rows: usize) -> Option<Message> {
-    if let Some(movement) = movement_for(key, page_rows) {
-        return Some(Message::Move(movement));
-    }
-    let message = match key.code {
-        KeyCode::Char(_) if control => return None,
-        KeyCode::Right | KeyCode::Char('l') => Message::Expand,
-        KeyCode::Enter => Message::Open,
-        KeyCode::Char(' ') => Message::Toggle,
-        KeyCode::Left | KeyCode::Char('h') => Message::Collapse,
-        KeyCode::Tab | KeyCode::BackTab => Message::SwitchPane,
-        KeyCode::Char('/') => Message::EditFilter,
-        KeyCode::Char('f') => Message::FilterOnValue,
-        KeyCode::Char('e') => Message::EditValue,
-        KeyCode::Char('E') => Message::EditExternally,
-        KeyCode::Char('d') => Message::Delete,
-        KeyCode::Char('a') => Message::AddField,
-        KeyCode::Char('n') => Message::NewDocument,
-        KeyCode::Char('D') => Message::DuplicateDocument,
-        KeyCode::Char('y') => Message::Copy(Copied::Value),
-        KeyCode::Char('Y') => Message::Copy(Copied::Path),
-        KeyCode::Char('r') => Message::Reload,
-        KeyCode::Char('?') => Message::ShowHelp,
-        KeyCode::Esc | KeyCode::Backspace => Message::Back,
-        KeyCode::Char('q') => Message::Quit,
-        _ => return None,
-    };
-    Some(message)
-}
-
-/// The move of the cursor, or of the text of a popup, that `key` asks for, where a page is
-/// `page_rows` rows.
-fn movement_for(key: KeyEvent, page_rows: usize) -> Option<Movement> {
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let half_page = (page_rows / 2).max(1);
-    let movement = match key.code {
-        KeyCode::Up => Movement::Up(1),
-        KeyCode::Down => Movement::Down(1),
-        KeyCode::PageUp => Movement::Up(page_rows),
-        KeyCode::PageDown => Movement::Down(page_rows),
-        KeyCode::Home => Movement::First,
-        KeyCode::End => Movement::Last,
-        KeyCode::Char('u') if control => Movement::Up(half_page),
-        KeyCode::Char('d') if control => Movement::Down(half_page),
-        _ if control => return None,
-        KeyCode::Char('k') => Movement::Up(1),
-        KeyCode::Char('j') => Movement::Down(1),
-        KeyCode::Char('g') => Movement::First,
-        KeyCode::Char('G') => Movement::Last,
-        _ => return None,
-    };
-    Some(movement)
 }
 
 tokio::task_local! {
@@ -784,328 +562,22 @@ impl Drop for Screen {
     }
 }
 
-/// The Firestore calls the browser waits for. A call replaces the call of its kind before it,
-/// since the browser only waits for the latest of each.
-#[derive(Default)]
-struct Calls {
-    query: Option<Call<Vec<FirestoreDocument>>>,
-    listing: Option<Call<Vec<FirestoreCollectionId>>>,
-    databases: Option<Call<DatabaseListing>>,
-    /// The client of a database the browser is about to move to, with its ID.
-    connecting: Option<Call<(DatabaseId, FirestoreDb)>>,
-    write: Option<Call<WriteOutcome>>,
-    recursive: Option<RecursiveCall>,
-    read: Option<Call<Option<FirestoreDocument>>>,
-}
-
-impl Calls {
-    fn query(&mut self, db: &FirestoreDb, query: DocumentsQuery) {
-        let db = db.clone();
-        self.query = Some(Call::spawn(query.request, async move {
-            query.documents(&db).await
-        }));
-    }
-
-    /// Lists the collections under the document `parent`, a full resource name, or under the root
-    /// when there is none.
-    fn list_collections(&mut self, db: &FirestoreDb, request: RequestId, parent: Option<String>) {
-        let db = db.clone();
-        self.listing = Some(Call::spawn(request, async move {
-            Walk::new(&db).collection_ids(parent.as_deref()).await
-        }));
-    }
-
-    fn list_databases(&mut self, db: &FirestoreDb, request: RequestId) {
-        let db = db.clone();
-        self.databases = Some(Call::spawn(request, async move {
-            DatabaseListing::read(&db).await
-        }));
-    }
-
-    fn connect(&mut self, project: &ProjectId, database: DatabaseId, request: RequestId) {
-        let project = project.clone();
-        self.connecting = Some(Call::spawn(request, async move {
-            let client = Connection::client(&project, &database).await?;
-            Ok((database, client))
-        }));
-    }
-
-    fn write(&mut self, db: &FirestoreDb, write: DocumentWrite) {
-        let db = db.clone();
-        self.write = Some(Call::spawn(
-            write.request,
-            async move { write.send(&db).await },
-        ));
-    }
-
-    fn delete_recursively(&mut self, db: &FirestoreDb, delete: RecursiveDelete) {
-        let db = db.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (counts, progress) = mpsc::unbounded();
-        let stopped = Arc::clone(&stop);
-        let call = Call::spawn(delete.request, async move {
-            let count = |deleted| {
-                // Fails only once the browser dropped the receiver, and with it the call.
-                let _ = counts.unbounded_send(deleted);
-            };
-            Ok(delete.run(&db, &stopped, count).await)
-        });
-        self.recursive = Some(RecursiveCall {
-            call,
-            progress,
-            stop,
-        });
-    }
-
-    fn read_document(&mut self, db: &FirestoreDb, request: RequestId, document: String) {
-        let db = db.clone();
-        self.read = Some(Call::spawn(request, async move {
-            read_document(&db, &document).await
-        }));
-    }
-
-    fn cancel(&mut self) {
-        self.query = None;
-        self.listing = None;
-        self.databases = None;
-        self.connecting = None;
-        self.write = None;
-        self.read = None;
-        if let Some(recursive) = &self.recursive {
-            recursive.stop.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// The answer of the first pending call to end, which never comes while none is pending.
-    async fn answer(&mut self) -> Answer {
-        tokio::select! {
-            (request, outcome) = Call::ended(&mut self.query) => {
-                Answer::Message(Message::DocumentsLoaded { request, outcome })
-            }
-            (request, outcome) = Call::ended(&mut self.listing) => {
-                Answer::Message(Message::CollectionsListed { request, outcome })
-            }
-            (request, outcome) = Call::ended(&mut self.databases) => {
-                Answer::Message(Message::DatabasesListed { request, outcome })
-            }
-            (request, outcome) = Call::ended(&mut self.connecting) => {
-                Answer::Connected { request, outcome }
-            }
-            (request, outcome) = Call::ended(&mut self.write) => {
-                Answer::Message(Message::Written { request, outcome })
-            }
-            message = RecursiveCall::answer(&mut self.recursive) => Answer::Message(message),
-            (request, outcome) = Call::ended(&mut self.read) => {
-                Answer::Message(Message::DocumentRead { request, outcome })
-            }
-        }
-    }
-}
-
-enum Answer {
-    Message(Message),
-    /// The client of a database the browser asked to move to, or why there is none. The browser
-    /// keeps the client itself, since the page does not hold a connection.
-    Connected {
-        request: RequestId,
-        outcome: FsqResult<(DatabaseId, FirestoreDb)>,
-    },
-}
-
-/// A Firestore call the browser waits for, stopped when it is dropped.
-struct Call<T> {
-    request: RequestId,
-    task: JoinHandle<FsqResult<T>>,
-}
-
-impl<T: Send + 'static> Call<T> {
-    fn spawn(
-        request: RequestId,
-        call: impl Future<Output = FsqResult<T>> + Send + 'static,
-    ) -> Self {
-        Self {
-            request,
-            task: tokio::spawn(call),
-        }
-    }
-}
-
-impl<T> Call<T> {
-    /// Waits for the call in `slot` to end and empties the slot. Never ends while the slot is
-    /// empty.
-    async fn ended(slot: &mut Option<Self>) -> (RequestId, FsqResult<T>) {
-        let Some(call) = slot else {
-            return std::future::pending().await;
-        };
-        let outcome = call.outcome().await;
-        let request = call.request;
-        *slot = None;
-        (request, outcome)
-    }
-
-    /// Waits for the call to end. A call that panicked fails with [`FsqError::CallPanicked`].
-    async fn outcome(&mut self) -> FsqResult<T> {
-        (&mut self.task)
-            .await
-            .unwrap_or_else(|error| Err(FsqError::CallPanicked(error)))
-    }
-}
-
-/// A recursive delete the browser waits for, with the counts of documents it reports as it goes
-/// and the flag that stops it between two requests. Dropping it aborts the delete at once, even
-/// with a request in flight, whose deletes may still reach Firestore.
-struct RecursiveCall {
-    call: Call<RecursiveOutcome>,
-    progress: UnboundedReceiver<usize>,
-    stop: Arc<AtomicBool>,
-}
-
-impl RecursiveCall {
-    /// The next count the delete in `slot` reports, and once they are all taken, how it ended,
-    /// which empties the slot. Never ends while the slot is empty.
-    async fn answer(slot: &mut Option<Self>) -> Message {
-        let Some(recursive) = slot else {
-            return std::future::pending().await;
-        };
-        let request = recursive.call.request;
-        // The delete holds the sender until it ends, so the counts run out only then.
-        if let Some(deleted) = recursive.progress.next().await {
-            return Message::RecursiveProgress { request, deleted };
-        }
-        let outcome = recursive.call.outcome().await;
-        *slot = None;
-        Message::RecursivelyDeleted { request, outcome }
-    }
-}
-
-impl<T> Drop for Call<T> {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl DocumentsQuery {
-    /// Runs the query. Without a filter, a database that refuses pipelines, as a Standard edition
-    /// one does, gets the first documents by ID from a listing instead.
-    async fn documents(&self, db: &FirestoreDb) -> FsqResult<Vec<FirestoreDocument>> {
-        let outcome = db
-            .fluent()
-            .sql(self.sql())
-            .options(FirestoreSqlOptions::read_only())
-            .query()
-            .await;
-        match outcome {
-            Err(error) if self.filter.is_empty() && is_failed_precondition(&error) => {
-                Walk::new(db)
-                    .first_documents(&self.collection, BROWSE_DOCUMENT_LIMIT)
-                    .await
-            }
-            outcome => Ok(outcome?),
-        }
-    }
-}
-
-impl DocumentWrite {
-    /// Sends the write. A precondition that does not hold is the outcome [`WriteOutcome::Stale`],
-    /// not a failure.
-    async fn send(self, db: &FirestoreDb) -> FsqResult<WriteOutcome> {
-        let name = DocumentName::split(&self.document);
-        let precondition = self.precondition;
-        let sent = match self.operation {
-            WriteOperation::Update { fields, mask } => {
-                let update = db.fluent().update();
-                let update = match mask {
-                    Some(mask) => update.fields([mask.to_string()]),
-                    None => update,
-                };
-                let document = FirestoreDocument {
-                    name: self.document.clone(),
-                    fields,
-                    create_time: None,
-                    update_time: None,
-                };
-                update
-                    .in_col(name.collection_id)
-                    .precondition(precondition)
-                    .document(document)
-                    .execute()
-                    .await
-                    .map(WriteOutcome::Written)
-            }
-            WriteOperation::Delete => db
-                .fluent()
-                .delete()
-                .from(name.collection_id)
-                .parent(name.parent)
-                .precondition(precondition)
-                .document_id(name.document_id)
-                .execute()
-                .await
-                .map(|()| WriteOutcome::Deleted),
-        };
-        match sent {
-            Err(error) if is_failed_precondition(&error) || is_existing_document(&error) => {
-                Ok(WriteOutcome::Stale)
-            }
-            sent => Ok(sent?),
-        }
-    }
-}
-
-/// The document named `document`, a full resource name, as stored now, `None` when it does not
-/// exist.
-async fn read_document(db: &FirestoreDb, document: &str) -> FsqResult<Option<FirestoreDocument>> {
-    let name = DocumentName::split(document);
-    Ok(db
-        .fluent()
-        .select()
-        .by_id_in(name.collection_id)
-        .parent(name.parent)
-        .one(name.document_id)
-        .await?)
-}
-
-/// The full resource name of a document, in the parts the firestore crate's calls take it in.
-struct DocumentName<'a> {
-    /// The documents path of the database, or the full resource name of the document the
-    /// collection is under.
-    parent: &'a str,
-    collection_id: &'a str,
-    document_id: &'a str,
-}
-
-impl<'a> DocumentName<'a> {
-    fn split(name: &'a str) -> Self {
-        let (collection, document_id) = name
-            .rsplit_once('/')
-            .expect("Firestore names a document <parent>/<collection ID>/<document ID>");
-        let (parent, collection_id) = collection
-            .rsplit_once('/')
-            .expect("Firestore names a document <parent>/<collection ID>/<document ID>");
-        Self {
-            parent,
-            collection_id,
-            document_id,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::browse::databases::tests::listing;
+    use crate::browse::editor::Recall;
     use crate::browse::fixtures::{
         books, browser_of, field_path, firestore_error, opened, save, stored, READ_AT,
     };
-    #[cfg(feature = "ci-live")]
-    use crate::browse::fixtures::{live_collection, point_at};
-    use crate::browse::state::{Load, Pane};
+    use crate::browse::state::{Movement, Pane};
+    use crate::browse::tree::Listing;
     use crate::browse::write::{Change, Confirmation, Edit};
-    use crate::render::fixtures::DOCUMENTS_PATH;
-    use crate::render::fixtures::{document, draft, dune, value};
+    use crate::render::fixtures::{document, draft, dune, value, DOCUMENTS_PATH};
+    use crossterm::event::{KeyCode, KeyModifiers};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
+    use firestore::FirestoreDocument;
     use ratatui::backend::TestBackend;
-    use std::time::Duration;
 
     /// A browser of `books` that has read `documents`, and the viewport of a frame of it at
     /// 80 by 24, which sizes its pages.
@@ -1133,7 +605,10 @@ mod tests {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<Effect> {
-        let effect = pressed(browser, viewport, KeyEvent::new(code, modifiers));
+        let key = KeyEvent::new(code, modifiers);
+        let effect = pressed(viewport, browser.mode(), key, |message| {
+            browser.update(message)
+        });
         drawn(browser, viewport);
         effect
     }
@@ -1207,13 +682,12 @@ mod tests {
         press(&mut browser, &mut viewport, KeyCode::Down);
         press(&mut browser, &mut viewport, KeyCode::Right);
         press(&mut browser, &mut viewport, KeyCode::Char('G'));
-        let Some(Effect::ListSubcollections { request, .. }) =
+        let Some(Effect::ListSubcollections { .. }) =
             press(&mut browser, &mut viewport, KeyCode::Right)
         else {
             panic!("no listing")
         };
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Ok(vec!["reviews".parse().expect("a collection ID")]),
         });
         press(&mut browser, &mut viewport, KeyCode::Char('G'));
@@ -1255,12 +729,8 @@ mod tests {
 
     /// A page of the list of the collections `ids`, listed, with the cursor on the first.
     fn listing_of(ids: &[&str]) -> Page {
-        let (mut list, Effect::ListRootCollections { request }) = Collections::open(DOCUMENTS_PATH)
-        else {
-            panic!("no listing")
-        };
+        let (mut list, _) = Collections::open(DOCUMENTS_PATH, None);
         list.update(Message::CollectionsListed {
-            request,
             outcome: Ok(ids
                 .iter()
                 .map(|id| id.parse().expect("a collection ID"))
@@ -1269,7 +739,7 @@ mod tests {
         Page::Collections(list)
     }
 
-    fn choose(page: &mut Page, history: &mut FilterHistory, viewport: &mut Viewport, id: &str) {
+    fn choose(page: &mut Page, history: &mut FilterHistory, id: &str) {
         let Some(effect) = page.update(Message::Open) else {
             panic!("nothing opens")
         };
@@ -1277,8 +747,7 @@ mod tests {
             effect,
             Effect::OpenCollection(id.parse().expect("a collection path"))
         );
-        let Some(Effect::Query(query)) =
-            page.open_collection(id.parse().expect("a path"), history, viewport)
+        let Some(Effect::Query(query)) = page.open_collection(id.parse().expect("a path"), history)
         else {
             panic!("no query")
         };
@@ -1289,12 +758,7 @@ mod tests {
     fn going_up_from_a_chosen_collection_returns_to_the_list_where_it_was_left() {
         let mut page = listing_of(&["authors", "books", "orders"]);
         page.update(Message::Move(Movement::Down(1)));
-        choose(
-            &mut page,
-            &mut FilterHistory::default(),
-            &mut Viewport::default(),
-            "books",
-        );
+        choose(&mut page, &mut FilterHistory::default(), "books");
         assert!(matches!(page, Page::Browsing { .. }));
 
         assert_eq!(
@@ -1302,7 +766,7 @@ mod tests {
             Some(Effect::BackToCollections)
         );
         assert_eq!(
-            page.back_to_collections(&mut FilterHistory::default(), &mut Viewport::default()),
+            page.back_to_collections(&mut FilterHistory::default()),
             None
         );
 
@@ -1317,23 +781,25 @@ mod tests {
     fn going_up_to_a_list_that_was_still_being_read_reads_it_again() {
         let mut page = listing_of(&["authors", "books"]);
         page.update(Message::Reload);
-        choose(
-            &mut page,
-            &mut FilterHistory::default(),
-            &mut Viewport::default(),
-            "authors",
-        );
+        choose(&mut page, &mut FilterHistory::default(), "authors");
+        // The listing of the list left pending may answer while its collection is browsed.
+        page.update(Message::CollectionsListed {
+            outcome: Ok(Vec::new()),
+        });
+        assert!(matches!(
+            &page,
+            Page::Browsing { browser, .. }
+                if matches!(browser.level().tree().listing(), Listing::NotListed)
+        ));
         page.update(Message::Collapse);
 
-        let Some(Effect::ListRootCollections { request }) =
-            page.back_to_collections(&mut FilterHistory::default(), &mut Viewport::default())
-        else {
-            panic!("no listing")
-        };
+        assert_eq!(
+            page.back_to_collections(&mut FilterHistory::default()),
+            Some(Effect::ListRootCollections)
+        );
 
         assert!(page.is_waiting());
         page.update(Message::CollectionsListed {
-            request,
             outcome: Ok(vec!["authors".parse().expect("a collection ID")]),
         });
         assert!(!page.is_waiting());
@@ -1352,14 +818,12 @@ mod tests {
             page.update(Message::Collapse),
             Some(Effect::BackToCollections)
         );
-        let Some(Effect::ListRootCollections { request }) =
-            page.back_to_collections(&mut FilterHistory::default(), &mut Viewport::default())
-        else {
-            panic!("no listing")
-        };
+        assert_eq!(
+            page.back_to_collections(&mut FilterHistory::default()),
+            Some(Effect::ListRootCollections)
+        );
         assert!(page.is_waiting());
         page.update(Message::CollectionsListed {
-            request,
             outcome: Ok(["authors", "books", "orders", "reviews"]
                 .iter()
                 .map(|id| id.parse().expect("a collection ID"))
@@ -1370,64 +834,6 @@ mod tests {
             page.update(Message::Open),
             Some(Effect::OpenCollection("orders".parse().expect("a path")))
         );
-    }
-
-    fn text_of(page: &Page, viewport: &mut Viewport, now: Instant) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(70, 12)).expect("a test terminal");
-        terminal
-            .draw(|frame| page.draw(frame, viewport, now))
-            .expect("a frame");
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
-    }
-
-    #[test]
-    fn a_wait_for_the_documents_of_a_collection_left_does_not_pass_for_the_wait_of_the_next() {
-        let mut page = listing_of(&["books", "orders"]);
-        let mut viewport = Viewport::default();
-        let start = Instant::now();
-        choose(
-            &mut page,
-            &mut FilterHistory::default(),
-            &mut viewport,
-            "books",
-        );
-        text_of(&page, &mut viewport, start);
-        page.update(Message::Collapse);
-        page.back_to_collections(&mut FilterHistory::default(), &mut viewport);
-        page.update(Message::Move(Movement::Down(1)));
-        choose(
-            &mut page,
-            &mut FilterHistory::default(),
-            &mut viewport,
-            "orders",
-        );
-
-        let later = text_of(&page, &mut viewport, start + Duration::from_secs(41));
-
-        assert!(later.contains("loading"), "{later}");
-        assert!(!later.contains("41 s"), "{later}");
-    }
-
-    #[test]
-    fn a_wait_for_a_list_left_does_not_pass_for_the_wait_of_the_next() {
-        let mut page = listing_of(&["books"]);
-        let mut viewport = Viewport::default();
-        let start = Instant::now();
-        page.update(Message::Reload);
-        text_of(&page, &mut viewport, start);
-
-        go_up_to_databases(&mut page, &mut viewport, "(default)", &["(default)"]);
-        page.update(Message::Reload);
-        let later = text_of(&page, &mut viewport, start + Duration::from_secs(3));
-
-        assert!(later.contains("listing"), "{later}");
-        assert!(!later.contains("3 s"), "{later}");
     }
 
     fn list_key(page: &mut Page, code: KeyCode) -> Option<Effect> {
@@ -1499,56 +905,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_filters_that_ran_are_recalled_by_the_next_collection_opened_from_the_list() {
-        let mut history = FilterHistory::default();
-        let mut page = listing_of(&["books", "orders"]);
-        choose(&mut page, &mut history, &mut Viewport::default(), "books");
-        let Page::Browsing { browser, .. } = &mut page else {
-            panic!("no browser")
-        };
-        browser.update(Message::EditFilter);
-        browser.update(Message::Paste("WHERE pages > 100".to_string()));
-        let Some(Effect::Query(query)) = browser.update(Message::RunFilter) else {
-            panic!("no query")
-        };
-        browser.update(Message::DocumentsLoaded {
-            request: query.request,
-            outcome: Ok(vec![]),
-        });
-        page.update(Message::Collapse);
-        page.back_to_collections(&mut history, &mut Viewport::default());
-        page.update(Message::Move(Movement::Down(1)));
-
-        choose(&mut page, &mut history, &mut Viewport::default(), "orders");
-        let Page::Browsing { browser, .. } = &mut page else {
-            panic!("no browser")
-        };
-        browser.update(Message::EditFilter);
-        browser.update(Message::Recall(Recall::Older));
-
-        assert_eq!(
-            browser.filter_editor().map(|editor| editor.line().text()),
-            Some("WHERE pages > 100")
-        );
-    }
-
     /// Goes up from the list of collections `page` shows to the databases of `latestbit` on
     /// `current`, and lists `ids`.
-    fn go_up_to_databases(page: &mut Page, viewport: &mut Viewport, current: &str, ids: &[&str]) {
+    fn go_up_to_databases(page: &mut Page, current: &str, ids: &[&str]) {
         assert_eq!(
             page.update(Message::Collapse),
             Some(Effect::BackToDatabases)
         );
-        let Some(Effect::ListDatabases { request }) = page.back_to_databases(
-            ProjectId::from("latestbit"),
-            DatabaseId::from(current),
-            viewport,
-        ) else {
-            panic!("no listing")
-        };
+        assert_eq!(
+            page.back_to_databases(ProjectId::from("latestbit"), DatabaseId::from(current)),
+            Some(Effect::ListDatabases)
+        );
         page.update(Message::DatabasesListed {
-            request,
             outcome: Ok(listing(ids)),
         });
     }
@@ -1558,12 +926,7 @@ mod tests {
     ) {
         let mut page = listing_of(&["books"]);
 
-        go_up_to_databases(
-            &mut page,
-            &mut Viewport::default(),
-            "orders",
-            &["(default)", "orders", "stock"],
-        );
+        go_up_to_databases(&mut page, "orders", &["(default)", "orders", "stock"]);
 
         assert!(matches!(page, Page::Databases(_)));
         let Some(Effect::OpenDatabase { database, .. }) = page.update(Message::Open) else {
@@ -1576,34 +939,18 @@ mod tests {
     fn opening_a_database_lists_its_collections_and_ignores_a_client_nobody_waits_for() {
         const ORDERS_DOCUMENTS: &str = "projects/latestbit/databases/orders/documents";
         let mut page = listing_of(&["books"]);
-        go_up_to_databases(
-            &mut page,
-            &mut Viewport::default(),
-            "(default)",
-            &["(default)", "orders"],
-        );
-        let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
-            panic!("no database opened")
-        };
-
+        go_up_to_databases(&mut page, "(default)", &["(default)", "orders"]);
         assert_eq!(
-            page.open_database(
-                ORDERS_DOCUMENTS,
-                request.following(),
-                &mut FilterHistory::default(),
-                &mut Viewport::default()
-            ),
+            page.open_database(ORDERS_DOCUMENTS, &mut FilterHistory::default()),
             None
         );
         assert!(matches!(page, Page::Databases(_)));
-        let listing = page.open_database(
-            ORDERS_DOCUMENTS,
-            request,
-            &mut FilterHistory::default(),
-            &mut Viewport::default(),
-        );
+        let Some(Effect::OpenDatabase { .. }) = page.update(Message::Open) else {
+            panic!("no database opened")
+        };
+        let listing = page.open_database(ORDERS_DOCUMENTS, &mut FilterHistory::default());
 
-        assert!(matches!(listing, Some(Effect::ListRootCollections { .. })));
+        assert!(matches!(listing, Some(Effect::ListRootCollections)));
         let Page::Collections(list) = &page else {
             panic!("no list of collections")
         };
@@ -1614,17 +961,17 @@ mod tests {
     fn the_filters_that_ran_go_back_to_the_history_when_the_browser_closes() {
         let mut history = FilterHistory::default();
         let mut page = listing_of(&["books"]);
-        choose(&mut page, &mut history, &mut Viewport::default(), "books");
+        choose(&mut page, &mut history, "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
         browser.update(Message::EditFilter);
         browser.update(Message::Paste("WHERE pages > 100".to_string()));
-        let Some(Effect::Query(query)) = browser.update(Message::RunFilter) else {
-            panic!("no query")
-        };
+        assert!(matches!(
+            browser.update(Message::RunFilter),
+            Some(Effect::Query(_))
+        ));
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(vec![]),
         });
 
@@ -1646,7 +993,7 @@ mod tests {
 
     #[test]
     fn a_database_chosen_after_a_missing_one_opens_the_collection_asked_for_with_its_filter() {
-        let (mut databases, Effect::ListDatabases { request }) = Databases::missing(
+        let (mut databases, Effect::ListDatabases) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-db does not exist"),
             BrowseTarget {
@@ -1657,20 +1004,14 @@ mod tests {
             panic!("no listing")
         };
         databases.update(Message::DatabasesListed {
-            request,
             outcome: Ok(listing(&["(default)"])),
         });
         let mut page = Page::Databases(Box::new(databases));
-        let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
+        let Some(Effect::OpenDatabase { .. }) = page.update(Message::Open) else {
             panic!("no database opened")
         };
 
-        let query = page.open_database(
-            DOCUMENTS_PATH,
-            request,
-            &mut FilterHistory::default(),
-            &mut Viewport::default(),
-        );
+        let query = page.open_database(DOCUMENTS_PATH, &mut FilterHistory::default());
 
         let Some(Effect::Query(query)) = query else {
             panic!("no query: {query:?}")
@@ -1684,43 +1025,33 @@ mod tests {
     fn the_filters_that_ran_survive_a_visit_to_the_databases() {
         let mut history = FilterHistory::default();
         let mut page = listing_of(&["books"]);
-        choose(&mut page, &mut history, &mut Viewport::default(), "books");
+        choose(&mut page, &mut history, "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
         browser.update(Message::EditFilter);
         browser.update(Message::Paste("WHERE pages > 100".to_string()));
-        let Some(Effect::Query(query)) = browser.update(Message::RunFilter) else {
-            panic!("no query")
-        };
+        assert!(matches!(
+            browser.update(Message::RunFilter),
+            Some(Effect::Query(_))
+        ));
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(vec![]),
         });
         page.update(Message::Collapse);
-        page.back_to_collections(&mut history, &mut Viewport::default());
-        go_up_to_databases(
-            &mut page,
-            &mut Viewport::default(),
-            "(default)",
-            &["(default)"],
-        );
-        let Some(Effect::OpenDatabase { request, .. }) = page.update(Message::Open) else {
+        page.back_to_collections(&mut history);
+        go_up_to_databases(&mut page, "(default)", &["(default)"]);
+        let Some(Effect::OpenDatabase { .. }) = page.update(Message::Open) else {
             panic!("no database opened")
         };
-        let Some(Effect::ListRootCollections { request }) = page.open_database(
-            DOCUMENTS_PATH,
-            request,
-            &mut history,
-            &mut Viewport::default(),
-        ) else {
+        let Some(Effect::ListRootCollections) = page.open_database(DOCUMENTS_PATH, &mut history)
+        else {
             panic!("no listing")
         };
         page.update(Message::CollectionsListed {
-            request,
             outcome: Ok(vec!["books".parse().expect("a collection ID")]),
         });
-        choose(&mut page, &mut history, &mut Viewport::default(), "books");
+        choose(&mut page, &mut history, "books");
         let Page::Browsing { browser, .. } = &mut page else {
             panic!("no browser")
         };
@@ -1746,7 +1077,6 @@ mod tests {
             panic!("no query")
         };
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(vec![document("prologue", Vec::new()), draft(), dune()]),
         });
 
@@ -1870,35 +1200,6 @@ mod tests {
             browser.filter_editor().map(|editor| editor.line().text()),
             Some("WHERE pages = 412")
         );
-    }
-
-    async fn panicking_query() -> FsqResult<Vec<FirestoreDocument>> {
-        panic!("a bug in the query")
-    }
-
-    #[tokio::test]
-    async fn a_call_that_panics_fails_its_load() {
-        let (mut browser, query) = opened("books", "");
-        let mut calls = Calls {
-            query: Some(Call::spawn(query.request, panicking_query())),
-            ..Calls::default()
-        };
-
-        let answer = tokio::time::timeout(Duration::from_secs(5), calls.answer())
-            .await
-            .expect("an answer from the call");
-        let Answer::Message(answer) = answer else {
-            panic!("a call of the browser's own")
-        };
-        browser.update(answer);
-
-        assert!(matches!(
-            browser.level().load(),
-            Load::Failed {
-                error: FsqError::CallPanicked(_),
-                ..
-            }
-        ));
     }
 
     #[test]
@@ -2094,13 +1395,12 @@ mod tests {
     fn shift_r_at_the_delete_of_a_document_deletes_it_recursively_only_with_subcollections() {
         for (collection_ids, recursive) in [(Vec::new(), false), (vec!["orders"], true)] {
             let (mut browser, mut viewport) = on_screen(vec![stored(dune(), READ_AT)]);
-            let Some(Effect::ListSubcollections { request, .. }) =
+            let Some(Effect::ListSubcollections { .. }) =
                 press(&mut browser, &mut viewport, KeyCode::Char('d'))
             else {
                 panic!("no listing")
             };
             browser.update(Message::CollectionsListed {
-                request,
                 outcome: Ok(collection_ids
                     .iter()
                     .map(|id| id.parse().expect("a collection ID"))
@@ -2121,356 +1421,5 @@ mod tests {
             );
             assert_eq!(browser.mode(), Mode::Confirmation);
         }
-    }
-
-    #[cfg(feature = "ci-live")]
-    #[tokio::test]
-    async fn a_write_over_a_document_changed_since_it_was_read_is_stale_and_writes_nothing() {
-        use crate::browse::fixtures::field_path;
-        use crate::browse::write::{Change, Edit};
-        use crate::render::fixtures::string;
-
-        let (db, collection) = live_collection("stale").await;
-        let name = format!("{}/{collection}/dune", db.get_documents_path());
-        let dune = |title: &str| FirestoreDocument {
-            name: name.clone(),
-            fields: [
-                ("title".to_string(), string(title)),
-                ("pages".to_string(), string("412")),
-            ]
-            .into(),
-            create_time: None,
-            update_time: None,
-        };
-        db.fluent()
-            .update()
-            .in_col(&collection)
-            .document(dune("Dune"))
-            .execute()
-            .await
-            .expect("the document is written");
-        let browsed = DocumentsQuery {
-            request: RequestId::default(),
-            collection: collection.parse().expect("a collection path"),
-            filter: FilterTail::default(),
-        };
-        let read = browsed.documents(&db).await.expect("the browser's read");
-        db.fluent()
-            .update()
-            .fields(["title"])
-            .in_col(&collection)
-            .document(dune("Dune Messiah"))
-            .execute()
-            .await
-            .expect("the document changes after the read");
-        let delete_pages = Change::Field {
-            path: field_path(&["pages"]).mask().expect("a top-level field"),
-            value: None,
-        };
-
-        let mut edit = Edit::confirming(&read[0], delete_pages);
-        let stale = edit.write(RequestId::default()).expect("a write");
-        let stale = stale.send(&db).await;
-        let unchanged = read_document(&db, &name).await;
-        db.fluent()
-            .delete()
-            .from(&collection)
-            .document_id("dune")
-            .execute()
-            .await
-            .expect("the document is deleted");
-
-        assert!(matches!(stale, Ok(WriteOutcome::Stale)), "{stale:?}");
-        let unchanged = unchanged.expect("a read").expect("the document");
-        assert!(unchanged.fields.contains_key("pages"));
-        assert_eq!(unchanged.fields.get("title"), Some(&string("Dune Messiah")));
-    }
-
-    #[cfg(feature = "ci-live")]
-    #[tokio::test]
-    async fn a_new_document_with_the_id_of_one_that_exists_writes_nothing() {
-        use crate::render::fixtures::string;
-
-        let (db, collection) = live_collection("exists").await;
-        let (mut browser, Effect::Query(query)) = Browser::open(
-            collection.parse().expect("a collection path"),
-            FilterTail::default(),
-            db.get_documents_path(),
-            FilterHistory::default(),
-        ) else {
-            panic!("no query")
-        };
-        let name = format!("{}/{collection}/dune", db.get_documents_path());
-        let stored = FirestoreDocument {
-            name: name.clone(),
-            fields: [("title".to_string(), string("Dune"))].into(),
-            create_time: None,
-            update_time: None,
-        };
-        db.fluent()
-            .update()
-            .in_col(&collection)
-            .document(stored)
-            .execute()
-            .await
-            .expect("the document is written");
-        let read = query.documents(&db).await;
-        browser.update(Message::DocumentsLoaded {
-            request: query.request,
-            outcome: read,
-        });
-        browser.update(Message::NewDocument);
-        let text = format!(r#"{{"__name__": "{collection}/dune", "title": "Dune Messiah"}}"#);
-        browser.update(Message::EditorClosed(Ok(EditorOutcome::Saved(text))));
-        let write = match browser.update(Message::Confirm) {
-            Some(Effect::Write(write)) => Some(write),
-            _ => None,
-        };
-
-        let outcome = match write {
-            Some(write) => Some(write.send(&db).await),
-            None => None,
-        };
-        let unchanged = read_document(&db, &name).await;
-        db.fluent()
-            .delete()
-            .from(&collection)
-            .document_id("dune")
-            .execute()
-            .await
-            .expect("the document is deleted");
-
-        assert!(
-            matches!(outcome, Some(Ok(WriteOutcome::Stale))),
-            "{outcome:?}"
-        );
-        let unchanged = unchanged.expect("a read").expect("the document");
-        assert_eq!(unchanged.fields.get("title"), Some(&string("Dune")));
-    }
-
-    #[cfg(feature = "ci-live")]
-    #[tokio::test]
-    async fn a_write_over_a_document_deleted_since_it_was_read_is_stale_and_writes_nothing() {
-        use crate::render::fixtures::string;
-
-        let (db, collection) = live_collection("deleted").await;
-        let name = format!("{}/{collection}/dune", db.get_documents_path());
-        let read = db
-            .fluent()
-            .update()
-            .in_col(&collection)
-            .document(FirestoreDocument {
-                name: name.clone(),
-                fields: [("title".to_string(), string("Dune"))].into(),
-                create_time: None,
-                update_time: None,
-            })
-            .execute()
-            .await
-            .expect("the document is written");
-        db.fluent()
-            .delete()
-            .from(&collection)
-            .document_id("dune")
-            .execute()
-            .await
-            .expect("the document is deleted");
-        let retitle = Change::Field {
-            path: field_path(&["title"]).mask().expect("a top-level field"),
-            value: Some(string("Dune Messiah")),
-        };
-
-        let mut changes =
-            [retitle, Change::Document(None)].map(|change| Edit::confirming(&read, change));
-        let mut outcomes = Vec::new();
-        for edit in &mut changes {
-            let write = edit.write(RequestId::default()).expect("a write");
-            outcomes.push(write.send(&db).await);
-        }
-        let after = read_document(&db, &name).await;
-        db.fluent()
-            .delete()
-            .from(&collection)
-            .document_id("dune")
-            .execute()
-            .await
-            .expect("the document is deleted");
-
-        assert!(
-            outcomes
-                .iter()
-                .all(|outcome| matches!(outcome, Ok(WriteOutcome::Stale))),
-            "{outcomes:?}"
-        );
-        assert!(matches!(after, Ok(None)), "{after:?}");
-    }
-
-    #[cfg(feature = "ci-live")]
-    #[tokio::test]
-    async fn a_stale_field_delete_read_again_and_confirmed_deletes_that_field_alone() {
-        use crate::render::fixtures::string;
-
-        let (db, collection) = live_collection("stale-then-written").await;
-        let name = format!("{}/{collection}/dune", db.get_documents_path());
-        let dune = |title: &str| FirestoreDocument {
-            name: name.clone(),
-            fields: [
-                ("title".to_string(), string(title)),
-                ("pages".to_string(), string("412")),
-            ]
-            .into(),
-            create_time: None,
-            update_time: None,
-        };
-        db.fluent()
-            .update()
-            .in_col(&collection)
-            .document(dune("Dune"))
-            .execute()
-            .await
-            .expect("the document is written");
-        let (mut browser, Effect::Query(query)) = Browser::open(
-            collection.parse().expect("a collection path"),
-            FilterTail::default(),
-            db.get_documents_path(),
-            FilterHistory::default(),
-        ) else {
-            panic!("no query")
-        };
-        let read = query.documents(&db).await;
-        browser.update(Message::DocumentsLoaded {
-            request: query.request,
-            outcome: read,
-        });
-        db.fluent()
-            .update()
-            .fields(["title"])
-            .in_col(&collection)
-            .document(dune("Dune Messiah"))
-            .execute()
-            .await
-            .expect("the document changes after the read");
-        browser.update(Message::Expand);
-        point_at(&mut browser, &field_path(&["pages"]));
-
-        browser.update(Message::Delete);
-        let Some(Effect::Write(stale)) = browser.update(Message::Confirm) else {
-            panic!("no write")
-        };
-        let request = stale.request;
-        let outcome = stale.send(&db).await;
-        let Some(Effect::ReadDocument { request, document }) =
-            browser.update(Message::Written { request, outcome })
-        else {
-            panic!("no read")
-        };
-        let outcome = read_document(&db, &document).await;
-        browser.update(Message::DocumentRead { request, outcome });
-        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
-            panic!("no write over the document read again")
-        };
-        let request = write.request;
-        let outcome = write.send(&db).await;
-        browser.update(Message::Written { request, outcome });
-        let stored = read_document(&db, &name).await;
-        db.fluent()
-            .delete()
-            .from(&collection)
-            .document_id("dune")
-            .execute()
-            .await
-            .expect("the document is deleted");
-
-        let stored = stored.expect("a read").expect("the document");
-        assert_eq!(
-            stored.fields,
-            [("title".to_string(), string("Dune Messiah"))].into()
-        );
-        assert_eq!(browser.level().selected_document(), Some(&stored));
-    }
-
-    /// Sends the write `y` asks for at the confirmation on show, and gives the browser its answer.
-    #[cfg(feature = "ci-live")]
-    async fn confirm_live(browser: &mut Browser, db: &FirestoreDb) {
-        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
-            panic!("no write")
-        };
-        let request = write.request;
-        let outcome = write.send(db).await;
-        browser.update(Message::Written { request, outcome });
-    }
-
-    #[cfg(feature = "ci-live")]
-    #[tokio::test]
-    async fn a_create_a_replace_and_a_delete_write_what_their_confirmations_show() {
-        use crate::render::fixtures::string;
-
-        let (db, collection) = live_collection("written").await;
-        let name = format!("{}/{collection}/dune", db.get_documents_path());
-        let (mut browser, Effect::Query(query)) = Browser::open(
-            collection.parse().expect("a collection path"),
-            FilterTail::default(),
-            db.get_documents_path(),
-            FilterHistory::default(),
-        ) else {
-            panic!("no query")
-        };
-        let read = query.documents(&db).await;
-        browser.update(Message::DocumentsLoaded {
-            request: query.request,
-            outcome: read,
-        });
-
-        browser.update(Message::NewDocument);
-        let text =
-            format!(r#"{{"__name__": "{collection}/dune", "title": "Dune", "author": "Herbert"}}"#);
-        save(&mut browser, &text);
-        confirm_live(&mut browser, &db).await;
-        let created = read_document(&db, &name).await;
-        let created_on_show = browser.level().selected_document().cloned();
-        browser.update(Message::EditValue);
-        save(
-            &mut browser,
-            &format!(r#"{{"__name__": "{collection}/dune", "title": "Dune Messiah"}}"#),
-        );
-        confirm_live(&mut browser, &db).await;
-        let replaced = read_document(&db, &name).await;
-        let replaced_on_show = browser.level().selected_document().cloned();
-        let Some(Effect::ListSubcollections { request, document }) =
-            browser.update(Message::Delete)
-        else {
-            panic!("no listing")
-        };
-        let outcome = Walk::new(&db).collection_ids(Some(&document)).await;
-        browser.update(Message::CollectionsListed { request, outcome });
-        confirm_live(&mut browser, &db).await;
-        let deleted = read_document(&db, &name).await;
-        db.fluent()
-            .delete()
-            .from(&collection)
-            .document_id("dune")
-            .execute()
-            .await
-            .expect("nothing is left");
-
-        let created = created.expect("a read").expect("the document created");
-        assert_eq!(
-            created.fields,
-            [
-                ("title".to_string(), string("Dune")),
-                ("author".to_string(), string("Herbert"))
-            ]
-            .into()
-        );
-        assert_eq!(created_on_show, Some(created));
-        let replaced = replaced.expect("a read").expect("the document replaced");
-        assert_eq!(
-            replaced.fields,
-            [("title".to_string(), string("Dune Messiah"))].into()
-        );
-        assert_eq!(replaced_on_show, Some(replaced));
-        assert!(matches!(deleted, Ok(None)), "{deleted:?}");
-        assert_eq!(browser.level().documents().map(<[_]>::len), Some(0));
-        assert!(browser.edit().is_none());
     }
 }

@@ -1,4 +1,5 @@
 use crate::browse::state::Browser;
+use crate::render::widest;
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 
@@ -38,12 +39,7 @@ impl OrderColumn {
 
     /// The columns the widest value takes.
     fn widest(&self) -> usize {
-        self.values
-            .iter()
-            .flatten()
-            .map(|value| console::measure_text_width(value))
-            .max()
-            .unwrap_or_default()
+        widest(self.values.iter().flatten())
     }
 
     /// The columns the widest value takes, with the gap before it.

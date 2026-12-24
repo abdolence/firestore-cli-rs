@@ -1,6 +1,7 @@
 mod args;
 mod browse;
 mod codegen;
+mod collection_path;
 mod collection_tree;
 mod connection;
 mod databases;
@@ -124,17 +125,13 @@ async fn run(args: CliArgs) -> FsqResult<()> {
         }
         CliCommand::Codegen(codegen_args) => {
             let options = &codegen_args.options;
-            let snippet = match options.sample_rows() {
-                Some(rows) => {
-                    let connection = connect(args.project, args.database, args.format).await?;
-                    options
-                        .sampled(&connection.db, &codegen_args.sql, rows)
-                        .await?
-                }
-                None => options.offline(&codegen_args.sql)?,
-            };
-            let output = Output::detect();
-            output.print(&snippet)
+            if options.sample_rows().is_none() {
+                return Output::detect().print(&options.offline(&codegen_args.sql)?);
+            }
+            let connection = connect(args.project, args.database, args.format).await?;
+            Session::new(connection, settings, Interaction::Script)
+                .codegen(Some(&codegen_args.sql), options)
+                .await
         }
         CliCommand::Index(command) => {
             let connection = connect(args.project, args.database, args.format).await?;

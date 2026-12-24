@@ -2,7 +2,7 @@ use super::{Interaction, Session};
 use crate::errors::{FsqError, FsqResult, RowOutOfRange};
 use crate::field_path::returned_name;
 use crate::meta::Switch;
-use crate::render::{counted, Footer, FooterNote, Grid, OutputFormat, QueryPlan, View};
+use crate::render::{counted, DurationText, Footer, Grid, OutputFormat, QueryPlan, View};
 use firestore::{
     FirestoreDocument, FirestorePipelineExplainStats, FirestorePipelineStage, FirestoreResult,
     FirestoreSqlStatement, FirestoreWithPipelineMetadata,
@@ -214,7 +214,7 @@ impl Session {
                 let footer = Footer {
                     counted: counted(shown, "row", "rows"),
                     elapsed,
-                    notes: vec![FooterNote::MorePages],
+                    notes: vec!["more rows remain".to_string()],
                 };
                 self.output
                     .print(&format!("{page_text}{}{hint}", view.footer(&footer)))?;
@@ -267,19 +267,21 @@ impl Session {
         Some(height.saturating_sub(PAGE_CHROME_LINES).max(MIN_PAGE_ROWS))
     }
 
+    /// The notes `\timing` adds. The round trip is from sending the statement to the first
+    /// response.
     fn timing_notes(
         &self,
         first_response: Option<Instant>,
         started: Instant,
         plan: Option<&QueryPlan>,
-    ) -> Vec<FooterNote> {
+    ) -> Vec<String> {
         if self.settings.timing == Switch::Off {
             return Vec::new();
         }
         first_response
-            .map(|first| FooterNote::RoundTrip(first.duration_since(started)))
+            .map(|first| format!("round trip {}", DurationText(first.duration_since(started))))
             .into_iter()
-            .chain(plan.map(|plan| FooterNote::Stats(plan.stats())))
+            .chain(plan.map(|plan| plan.stats().to_string()))
             .collect()
     }
 }
@@ -287,8 +289,8 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::fixtures::{document, string, value, DOCUMENTS_PATH};
-    use crate::render::{ExpandedMode, Theme};
+    use crate::render::fixtures::{document, string, table_view, value, DOCUMENTS_PATH};
+    use crate::render::Theme;
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::MapValue;
     use firestore::{
@@ -489,12 +491,10 @@ mod tests {
 
         let grid = Grid::from_documents(vec![row], &ResultShape::from(&statement).column_order);
 
+        let theme = Theme::new(false);
         let view = View {
-            theme: &Theme::new(false),
             format: OutputFormat::Jsonl,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: DOCUMENTS_PATH,
+            ..table_view(&theme)
         };
         assert_eq!(
             view.grid(&grid),

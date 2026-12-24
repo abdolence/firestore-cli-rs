@@ -1,12 +1,13 @@
-use crate::describe::{CollectionPath, SampleSize};
-use crate::errors::{FsqError, FsqResult, InvalidTreeDepth};
-use crate::render::{Cell, Grid, Sample};
+use crate::collection_path::CollectionPath;
+use crate::describe::SampleSize;
+use crate::errors::FsqResult;
+use crate::render::{Cell, Grid};
 use crate::walk::{Walk, COLLECTION_ID_CALLS_IN_FLIGHT};
 use firestore::{FirestoreCollectionId, FirestoreDb};
 use futures::{StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, ParseIntError};
 use std::str::FromStr;
 
 /// How many levels of collections `\l --recursive` lists: 1 is the root collections alone.
@@ -34,15 +35,10 @@ impl Display for TreeDepth {
 }
 
 impl FromStr for TreeDepth {
-    type Err = FsqError;
+    type Err = ParseIntError;
 
-    fn from_str(value: &str) -> FsqResult<Self> {
-        value.parse().map(Self).map_err(|source| {
-            FsqError::InvalidTreeDepth(InvalidTreeDepth {
-                value: value.to_string(),
-                source,
-            })
-        })
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
     }
 }
 
@@ -191,10 +187,8 @@ impl CollectionTree {
 
     /// The sample every collection above the last level was walked with; none when the depth
     /// is 1 and nothing was sampled.
-    pub fn sample(&self) -> Option<Sample> {
-        (self.target.depth.levels() > 1).then(|| Sample {
-            documents: self.target.sample.documents() as usize,
-        })
+    pub fn sample(&self) -> Option<SampleSize> {
+        (self.target.depth.levels() > 1).then_some(self.target.sample)
     }
 
     /// One row per collection, level by level.

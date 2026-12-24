@@ -2,8 +2,9 @@
 //! with a cursor.
 
 use super::narrowing::Narrowing;
-use super::state::{Effect, Message, Mode, RequestId};
+use super::state::{Effect, Message, Mode};
 use crate::errors::{FsqError, FsqResult};
+use std::time::Instant;
 
 /// What a list shows as a row. The name is what the narrowing matches and the cursor finds the row
 /// by, so it is unique in its list.
@@ -15,7 +16,7 @@ pub trait Named {
 pub enum Reading {
     #[default]
     Stopped,
-    Pending(RequestId),
+    Pending(Instant),
     Read,
     Failed(FsqError),
 }
@@ -33,36 +34,26 @@ pub enum ListPopup {
 pub struct NarrowedList<Row> {
     rows: Vec<Row>,
     reading: Reading,
-    last_request: RequestId,
     /// The position of the cursor among the rows [`Self::shown`] returns.
     selected: usize,
     narrowing: Option<Narrowing>,
-    /// The row the user came from: the cursor goes to it when the rows are first read, and it is the
-    /// only row when they cannot be read.
+    /// The row the user came from: the cursor goes to it when rows are read while it is on none, and
+    /// it is the only row when they cannot be read.
     came_from: Option<Row>,
-    landed: bool,
     popup: Option<ListPopup>,
 }
 
 impl<Row: Named> NarrowedList<Row> {
-    pub fn open(came_from: Option<Row>) -> (Self, RequestId) {
-        let request = RequestId::default().following();
-        let list = Self {
+    /// A list whose first reading is pending.
+    pub fn open(came_from: Option<Row>) -> Self {
+        Self {
             rows: Vec::new(),
-            reading: Reading::Pending(request),
-            last_request: request,
+            reading: Reading::Pending(Instant::now()),
             selected: 0,
             narrowing: None,
             came_from,
-            landed: false,
             popup: None,
-        };
-        (list, request)
-    }
-
-    pub fn coming_from(mut self, row: Row) -> Self {
-        self.came_from = Some(row);
-        self
+        }
     }
 
     pub fn came_from(&self) -> Option<&Row> {
@@ -143,30 +134,22 @@ impl<Row: Named> NarrowedList<Row> {
         matches!(self.reading, Reading::Pending(_))
     }
 
-    pub fn awaits(&self, request: RequestId) -> bool {
-        matches!(self.reading, Reading::Pending(pending) if pending == request)
+    /// Waits for another reading.
+    pub fn reload(&mut self) {
+        self.reading = Reading::Pending(Instant::now());
     }
 
-    /// A request that no earlier one of this list shares.
-    pub fn next_request(&mut self) -> RequestId {
-        self.last_request = self.last_request.following();
-        self.last_request
-    }
-
-    /// Waits for another reading, which the request returned names.
-    pub fn reload(&mut self) -> RequestId {
-        let request = self.next_request();
-        self.reading = Reading::Pending(request);
-        request
-    }
-
-    /// Takes the outcome of the reading `request`, unless the list stopped waiting for it. The
-    /// cursor stays on its row, and else keeps its position among the rows.
-    pub fn listed(&mut self, request: RequestId, outcome: FsqResult<Vec<Row>>) {
-        if !self.awaits(request) {
+    /// Takes the outcome of the reading, unless the list stopped waiting for it. The cursor stays
+    /// on its row, or goes to the row the user came from when it is on none, and else keeps its
+    /// position among the rows.
+    pub fn listed(&mut self, outcome: FsqResult<Vec<Row>>) {
+        if !self.is_waiting() {
             return;
         }
-        let kept = self.selected_row().map(|row| row.name().to_string());
+        let kept = self
+            .selected_row()
+            .or(self.came_from.as_ref())
+            .map(|row| row.name().to_string());
         match outcome {
             Ok(rows) => {
                 self.rows = rows;
@@ -177,21 +160,6 @@ impl<Row: Named> NarrowedList<Row> {
         self.selected = kept
             .and_then(|kept| self.position_of(&kept))
             .unwrap_or_else(|| self.selected.min(self.shown().len().saturating_sub(1)));
-        if matches!(self.reading, Reading::Read) {
-            self.land();
-        }
-    }
-
-    /// Puts the cursor on the row the user came from, once, when the first rows arrive.
-    fn land(&mut self) {
-        if std::mem::replace(&mut self.landed, true) {
-            return;
-        }
-        let position = self
-            .came_from
-            .as_ref()
-            .and_then(|came_from| self.position_of(came_from.name()));
-        self.selected = position.unwrap_or(self.selected);
     }
 
     pub fn clear_narrowing(&mut self) {
@@ -287,8 +255,8 @@ mod tests {
     }
 
     fn listed(read: &[&str]) -> NarrowedList<String> {
-        let (mut list, request) = NarrowedList::open(None);
-        list.listed(request, Ok(names(read)));
+        let mut list = NarrowedList::open(None);
+        list.listed(Ok(names(read)));
         list
     }
 
@@ -304,21 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_to_a_reading_that_was_started_again_is_ignored() {
-        let (mut list, first) = NarrowedList::<String>::open(None);
-        let second = list.reload();
-
-        list.listed(first, Ok(names(&["stale"])));
-        assert!(list.is_waiting());
-        list.listed(second, Ok(names(&["books"])));
-
-        assert!(!list.is_waiting());
-        assert_eq!(shown(&list), ["books"]);
-    }
-
-    #[test]
     fn ctrl_c_stops_waiting_for_the_reading_and_then_quits() {
-        let (mut list, _) = NarrowedList::<String>::open(None);
+        let mut list = NarrowedList::<String>::open(None);
 
         assert_eq!(list.update(Message::Interrupt), Some(Effect::Cancel));
         assert!(!list.is_waiting());
@@ -414,9 +369,9 @@ mod tests {
         narrow(&mut list, "o");
         list.update(Message::RunFilter);
         list.update(Message::Move(Movement::Last));
-        let request = list.reload();
+        list.reload();
 
-        list.listed(request, Ok(names(&["authors", "books", "reviews"])));
+        list.listed(Ok(names(&["authors", "books", "reviews"])));
 
         assert_eq!(shown(&list), ["authors", "books"]);
         assert_eq!(list.selected(), 1);
@@ -427,15 +382,12 @@ mod tests {
         let mut list = listed(&["authors", "books", "orders"]);
         list.update(Message::Move(Movement::Last));
 
-        let request = list.reload();
-        list.listed(
-            request,
-            Ok(names(&["accounts", "authors", "books", "orders"])),
-        );
+        list.reload();
+        list.listed(Ok(names(&["accounts", "authors", "books", "orders"])));
         assert_eq!(list.selected_row().map(String::as_str), Some("orders"));
 
-        let request = list.reload();
-        list.listed(request, Ok(names(&["authors", "books"])));
+        list.reload();
+        list.listed(Ok(names(&["authors", "books"])));
         assert_eq!(list.selected_row().map(String::as_str), Some("books"));
     }
 
@@ -453,9 +405,9 @@ mod tests {
     #[test]
     fn the_cursor_goes_to_the_row_the_user_came_from_once_it_is_read_and_else_stays_on_the_first() {
         for (left, position) in [("orders", 2), ("empty", 0)] {
-            let (mut list, request) = NarrowedList::open(Some(left.to_string()));
+            let mut list = NarrowedList::open(Some(left.to_string()));
 
-            list.listed(request, Ok(names(&["authors", "books", "orders"])));
+            list.listed(Ok(names(&["authors", "books", "orders"])));
 
             assert_eq!(list.selected(), position, "{left}");
         }
@@ -463,14 +415,11 @@ mod tests {
 
     #[test]
     fn a_reading_that_failed_first_still_puts_the_cursor_on_the_row_the_user_came_from() {
-        let (mut list, request) = NarrowedList::open(Some("books".to_string()));
-        list.listed(
-            request,
-            Err(firestore_error("Missing or insufficient permissions")),
-        );
-        let request = list.reload();
+        let mut list = NarrowedList::open(Some("books".to_string()));
+        list.listed(Err(firestore_error("Missing or insufficient permissions")));
+        list.reload();
 
-        list.listed(request, Ok(names(&["authors", "books"])));
+        list.listed(Ok(names(&["authors", "books"])));
 
         assert_eq!(list.selected(), 1);
     }
@@ -479,12 +428,9 @@ mod tests {
     fn a_reading_that_failed_or_stopped_leaves_the_row_the_user_came_from_and_else_none() {
         for left in [Some("books".to_string()), None] {
             let held: Vec<&str> = left.as_deref().into_iter().collect();
-            let (mut failed, request) = NarrowedList::open(left.clone());
-            failed.listed(
-                request,
-                Err(firestore_error("Missing or insufficient permissions")),
-            );
-            let (mut stopped, _) = NarrowedList::open(left.clone());
+            let mut failed = NarrowedList::open(left.clone());
+            failed.listed(Err(firestore_error("Missing or insufficient permissions")));
+            let mut stopped = NarrowedList::open(left.clone());
             stopped.update(Message::Interrupt);
 
             assert_eq!(shown(&failed), held);
@@ -497,18 +443,17 @@ mod tests {
         let mut list = listed(&["authors", "books"]);
         list.update(Message::Move(Movement::Last));
 
-        let request = list.reload();
+        list.reload();
         assert_eq!(shown(&list), ["authors", "books"]);
-        list.listed(
-            request,
-            Err(firestore_error("The database is not reachable from here")),
-        );
+        list.listed(Err(firestore_error(
+            "The database is not reachable from here",
+        )));
         assert_eq!(shown(&list), ["authors", "books"]);
 
-        let request = list.reload();
+        list.reload();
         list.update(Message::Interrupt);
         assert_eq!(shown(&list), ["authors", "books"]);
-        assert!(!list.awaits(request));
+        assert!(!list.is_waiting());
         assert_eq!(list.selected(), 1);
     }
 

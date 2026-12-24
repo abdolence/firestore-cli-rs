@@ -1,12 +1,13 @@
 use super::fit::TableText;
 use super::value::is_summarised;
-use super::{ExpandedMode, OutputFormat, View};
+use super::{widest, ExpandedMode, OutputFormat, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::FirestoreDocument;
 use std::collections::BTreeSet;
 
-/// The column a document's name is shown under, as SQL selects it.
+/// The column a document's name is shown under, as SQL selects it, and its key in the text of a
+/// document that the browser edits.
 pub const NAME_COLUMN: &str = "__name__";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,12 +240,7 @@ impl View<'_> {
     }
 
     fn expanded_text(&self, grid: &Grid) -> String {
-        let key_width = grid
-            .columns
-            .iter()
-            .map(|column| console::measure_text_width(column))
-            .max()
-            .unwrap_or_default();
+        let key_width = widest(&grid.columns);
         let mut out = String::new();
         for (position, row) in grid.rows.iter().enumerate() {
             let mut lines = Vec::new();
@@ -264,25 +260,8 @@ impl View<'_> {
                     ));
                 }
             }
-            let widest = lines
-                .iter()
-                .map(|line| console::measure_text_width(line))
-                .max()
-                .unwrap_or_default();
-            let title = format!("-[ RECORD {} ]", position + 1);
-            let padding = widest.saturating_sub(title.len()).max(1);
-            out.push_str(
-                &self
-                    .theme
-                    .muted
-                    .apply_to(format!("{title}{}", "-".repeat(padding)))
-                    .to_string(),
-            );
-            out.push('\n');
-            for line in lines {
-                out.push_str(&line);
-                out.push('\n');
-            }
+            let title = format!("RECORD {}", position + 1);
+            out.push_str(&self.titled_block("-", &title, &lines));
         }
         out
     }
@@ -338,7 +317,7 @@ enum CellLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::fixtures::{document, draft, dune, string, value, vector, DOCUMENTS_PATH};
+    use crate::render::fixtures::{document, draft, dune, string, table_view, value, vector};
     use crate::render::Theme;
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue};
@@ -348,11 +327,9 @@ mod tests {
 
     fn view(theme: &Theme, format: OutputFormat, expanded: ExpandedMode) -> View<'_> {
         View {
-            theme,
             format,
             expanded,
-            width: None,
-            documents_path: DOCUMENTS_PATH,
+            ..table_view(theme)
         }
     }
 
@@ -539,20 +516,7 @@ mod tests {
                 seconds: 1_700_000_000,
                 nanos: 500_000_000,
             })))),
-            Some(Cell::Value(value(ValueType::MapValue(MapValue {
-                fields: HashMap::from([
-                    ("__type__".to_string(), string("__vector__")),
-                    (
-                        "value".to_string(),
-                        value(ValueType::ArrayValue(ArrayValue {
-                            values: vec![
-                                value(ValueType::DoubleValue(1.0)),
-                                value(ValueType::DoubleValue(2.5)),
-                            ],
-                        })),
-                    ),
-                ]),
-            })))),
+            Some(Cell::Value(vector(&[1.0, 2.5]))),
         ]);
 
         let lines = view(&theme, OutputFormat::Jsonl, ExpandedMode::Off).grid(&grid);

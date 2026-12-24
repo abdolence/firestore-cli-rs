@@ -5,11 +5,11 @@ use super::hex::{hex_lines, HexDump, HEX_BYTES_PER_LINE};
 use super::state::EditorChoice;
 use super::tree::MaskPath;
 use super::write::Change;
-use crate::describe::CollectionPath;
+use crate::collection_path::CollectionPath;
 use crate::errors::{
     EditorFailed, FileAccess, FsqError, FsqResult, InvalidEditedText, UnclosedQuote,
 };
-use crate::render::View;
+use crate::render::{View, NAME_COLUMN};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{FirestoreDb, FirestoreDocument};
@@ -17,8 +17,6 @@ use std::io::Write;
 use std::process::Command;
 use tempfile::TempPath;
 use uuid::Uuid;
-
-const DOCUMENT_NAME_KEY: &str = "__name__";
 
 /// A field or a whole document in the external editor, with the text the editor saved last,
 /// which it opens with again.
@@ -45,17 +43,11 @@ enum Subject {
     NewDocument {
         collection: CollectionPath,
         id: String,
-        template: Template,
+        /// The text the editor of a document without fields first opens with, which saved as it
+        /// is writes nothing. `None` for a copy of another document, which saved as it is writes
+        /// the copy.
+        empty_template: Option<String>,
     },
-}
-
-/// What the editor of a new document first opens with.
-#[derive(Debug)]
-enum Template {
-    /// No fields: this text, which saved as it is writes nothing.
-    Empty(String),
-    /// The fields of another document, which saved as they are write the copy.
-    Copy,
 }
 
 /// The form the external editor shows the value of a field in.
@@ -122,10 +114,7 @@ impl ExternalDraft {
         let subject = Subject::NewDocument {
             collection: collection.clone(),
             id: Uuid::now_v7().to_string(),
-            template: match copied {
-                Some(_) => Template::Copy,
-                None => Template::Empty(text.clone()),
-            },
+            empty_template: copied.is_none().then(|| text.clone()),
         };
         Self::new(subject, text, view)
     }
@@ -183,7 +172,7 @@ impl ExternalDraft {
     pub fn is_untouched_template(&self) -> bool {
         matches!(
             &self.subject,
-            Subject::NewDocument { template: Template::Empty(opened), .. } if *opened == self.text
+            Subject::NewDocument { empty_template: Some(opened), .. } if *opened == self.text
         )
     }
 
@@ -244,7 +233,7 @@ impl ExternalDraft {
     ) -> Result<Change, InvalidEditedText> {
         let mut json = serde_json::from_str(&self.text).map_err(InvalidEditedText::NotJson)?;
         if let serde_json::Value::Object(object) = &mut json {
-            let named = match object.get(DOCUMENT_NAME_KEY) {
+            let named = match object.get(NAME_COLUMN) {
                 None => Some(id),
                 Some(serde_json::Value::String(name)) => {
                     Some(self.new_document_id(collection, name)?.unwrap_or(id))
@@ -253,7 +242,7 @@ impl ExternalDraft {
             };
             if let Some(named) = named {
                 let name = format!("{}/{collection}/{named}", self.documents_path);
-                object.insert(DOCUMENT_NAME_KEY.to_string(), name.into());
+                object.insert(NAME_COLUMN.to_string(), name.into());
             }
         }
         let document = FirestoreDb::deserialize_doc_from_json(&self.documents_path, json)

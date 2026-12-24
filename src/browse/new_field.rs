@@ -114,31 +114,20 @@ impl NewField {
         let NewFieldStep::Typing { path, selected } = &self.step else {
             return None;
         };
-        let kind = match selected {
-            FieldType::String => ScalarKind::String,
-            FieldType::Integer => ScalarKind::Integer,
-            FieldType::Double => ScalarKind::Double,
-            FieldType::Boolean => ScalarKind::Boolean,
-            FieldType::Timestamp => ScalarKind::Timestamp,
-            FieldType::Reference => ScalarKind::Reference {
-                documents_path: view.documents_path.to_string(),
-            },
-            FieldType::GeoPoint => ScalarKind::GeoPoint,
-            FieldType::Bytes => {
-                let empty = selected.empty_value();
-                let draft = ExternalDraft::field(path.clone(), &empty, EditorChoice::Fitting, view);
-                return Some(Edit::editing(&self.document, Draft::External(draft)));
-            }
-            FieldType::Null | FieldType::Map | FieldType::Array => {
-                let change = Change::Field {
-                    path: path.clone(),
-                    value: Some(selected.empty_value()),
-                };
-                return Some(Edit::confirming(&self.document, change));
-            }
+        let empty = selected.empty_value();
+        let draft = if let Some(kind) = ScalarKind::of(&empty, view.documents_path) {
+            Draft::Value(ValueEditor::empty(path.clone(), kind))
+        } else if *selected == FieldType::Bytes {
+            let choice = EditorChoice::Fitting;
+            Draft::External(ExternalDraft::field(path.clone(), &empty, choice, view))
+        } else {
+            let change = Change::Field {
+                path: path.clone(),
+                value: Some(empty),
+            };
+            return Some(Edit::confirming(&self.document, change));
         };
-        let editor = ValueEditor::empty(path.clone(), kind);
-        Some(Edit::editing(&self.document, Draft::Value(editor)))
+        Some(Edit::editing(&self.document, draft))
     }
 }
 

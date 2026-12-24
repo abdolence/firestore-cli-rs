@@ -1,8 +1,9 @@
 //! Browsers, documents and paths for the browser's tests.
 
+use super::calls::DocumentsQuery;
 use super::editor::FilterHistory;
 use super::external::EditorOutcome;
-use super::state::{Browser, DocumentsQuery, Effect, Message, Movement};
+use super::state::{Browser, Effect, Message, Movement};
 use super::tree::{NodePath, Row};
 use super::FilterTail;
 use crate::errors::FsqError;
@@ -12,6 +13,7 @@ use firestore::gcloud_sdk::prost_types::Timestamp;
 use firestore::gcloud_sdk::tonic::{Code, Status};
 use firestore::timestamp_utils::from_timestamp;
 use firestore::{FirestoreDocument, FirestoreWritePrecondition};
+use ratatui::buffer::{Buffer, Cell};
 
 /// The update time the documents of a test were read with.
 pub const READ_AT: Timestamp = Timestamp {
@@ -24,6 +26,15 @@ pub const WRITTEN_AT: Timestamp = Timestamp {
     seconds: 1_700_000_200,
     nanos: 0,
 };
+
+/// The text of each line of `buffer`.
+pub fn lines_of(buffer: &Buffer) -> Vec<String> {
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .map(|line| line.iter().map(Cell::symbol).collect())
+        .collect()
+}
 
 /// `document` as stored with the update time `update_time`.
 pub fn stored(mut document: FirestoreDocument, update_time: Timestamp) -> FirestoreDocument {
@@ -57,9 +68,8 @@ pub fn opened(collection: &str, filter: &str) -> (Browser, DocumentsQuery) {
 
 /// A browser of `collection` read with `filter` that has read `documents`.
 pub fn browser_of(collection: &str, filter: &str, documents: Vec<FirestoreDocument>) -> Browser {
-    let (mut browser, query) = opened(collection, filter);
+    let (mut browser, _) = opened(collection, filter);
     browser.update(Message::DocumentsLoaded {
-        request: query.request,
         outcome: Ok(documents),
     });
     browser

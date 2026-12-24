@@ -23,7 +23,7 @@ pub use index_changes::*;
 pub use output::*;
 pub use plan::*;
 pub use spinner::*;
-pub use value::{sorted_keys, type_name};
+pub use value::{sorted_keys, type_name, Inside};
 
 use clap::ValueEnum;
 use console::Style;
@@ -41,6 +41,15 @@ pub fn animated(bar: ProgressBar, template: &str) -> ProgressBar {
     );
     bar.enable_steady_tick(ANIMATION_TICK);
     bar
+}
+
+/// The columns the widest of `texts` takes in a terminal, ANSI codes left out.
+pub fn widest<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) -> usize {
+    texts
+        .into_iter()
+        .map(|text| console::measure_text_width(text.as_ref()))
+        .max()
+        .unwrap_or_default()
 }
 
 /// `count` and the noun that fits it: `1 row`, `2 rows`.
@@ -63,26 +72,13 @@ pub enum OutputFormat {
     Jsonl,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ExpandedMode {
     Off,
     On,
     Auto,
     /// Every field of every document, one row per leaf value, with its type and its whole value.
     Full,
-}
-
-impl ExpandedMode {
-    /// The mode a `\x` argument names, in any case.
-    pub fn from_argument(argument: &str) -> Option<Self> {
-        match argument.to_ascii_lowercase().as_str() {
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            "auto" => Some(Self::Auto),
-            "full" => Some(Self::Full),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for ExpandedMode {
@@ -143,4 +139,25 @@ pub struct View<'a> {
     pub width: Option<usize>,
     /// The documents path of the database, which names and references are shown relative to.
     pub documents_path: &'a str,
+}
+
+impl View<'_> {
+    /// `lines` under a line that holds `title` and runs on in `rule` as far as the widest of them,
+    /// and at least one column past the title.
+    fn titled_block(&self, rule: &str, title: &str, lines: &[impl AsRef<str>]) -> String {
+        let title = format!("{rule}[ {title} ]");
+        let padding = widest(lines)
+            .saturating_sub(console::measure_text_width(&title))
+            .max(1);
+        let head = self
+            .theme
+            .muted
+            .apply_to(format!("{title}{}", rule.repeat(padding)));
+        let mut out = format!("{head}\n");
+        for line in lines {
+            out.push_str(line.as_ref());
+            out.push('\n');
+        }
+        out
+    }
 }

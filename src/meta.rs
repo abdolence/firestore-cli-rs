@@ -5,7 +5,7 @@ use crate::connection::DatabaseId;
 use crate::describe::DescribeTarget;
 use crate::errors::{FsqError, FsqResult, UnclosedQuote, UnknownMetaCommand};
 use crate::render::{ExpandedMode, TableText, Theme};
-use clap::{Args, Command, FromArgMatches};
+use clap::{Args, Command, FromArgMatches, ValueEnum};
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 
@@ -33,7 +33,7 @@ pub enum MetaCommand {
     Generate(GenerateCommand),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Switch {
     On,
     Off,
@@ -177,12 +177,7 @@ impl FromStr for MetaCommand {
                         FsqError::invalid_meta_argument("\\x", row, "a row number, counting from 1")
                     })?)
                 }
-                _ => Self::Expanded(optional_argument(
-                    "\\x",
-                    rest,
-                    "on, off, auto or full",
-                    ExpandedMode::from_argument,
-                )?),
+                _ => Self::Expanded(optional_argument("\\x", rest, "on, off, auto or full")?),
             },
             "\\c" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
                 [database] => Self::Connect(DatabaseId::from(*database)),
@@ -195,18 +190,8 @@ impl FromStr for MetaCommand {
                     ))
                 }
             },
-            "\\timing" => Self::Timing(optional_argument(
-                "\\timing",
-                rest,
-                "on or off",
-                Switch::from_argument,
-            )?),
-            "\\wait" => Self::Wait(optional_argument(
-                "\\wait",
-                rest,
-                "on or off",
-                Switch::from_argument,
-            )?),
+            "\\timing" => Self::Timing(optional_argument("\\timing", rest, "on or off")?),
+            "\\wait" => Self::Wait(optional_argument("\\wait", rest, "on or off")?),
             "\\gen" => Self::Generate(parse_arguments("\\gen", rest)?),
             other => {
                 return Err(FsqError::UnknownMetaCommand(UnknownMetaCommand {
@@ -249,17 +234,6 @@ fn parse_arguments<A: Args + FromArgMatches>(
     Ok(A::from_arg_matches(&matches)?)
 }
 
-impl Switch {
-    /// The switch a `\timing` or `\wait` argument names, in any case.
-    fn from_argument(argument: &str) -> Option<Self> {
-        match argument.to_ascii_lowercase().as_str() {
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-}
-
 fn no_arguments(command: &'static str, rest: &str, parsed: MetaCommand) -> FsqResult<MetaCommand> {
     match rest.split_whitespace().next() {
         None => Ok(parsed),
@@ -271,17 +245,17 @@ fn no_arguments(command: &'static str, rest: &str, parsed: MetaCommand) -> FsqRe
     }
 }
 
-fn optional_argument<T>(
+/// The one argument a command may take, a value of `T` in any case.
+fn optional_argument<T: ValueEnum>(
     command: &'static str,
     rest: &str,
     expected: &'static str,
-    from_argument: fn(&str) -> Option<T>,
 ) -> FsqResult<Option<T>> {
     match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
         [] => Ok(None),
-        [argument] => from_argument(argument)
+        [argument] => T::from_str(argument, true)
             .map(Some)
-            .ok_or_else(|| FsqError::invalid_meta_argument(command, argument, expected)),
+            .map_err(|_| FsqError::invalid_meta_argument(command, argument, expected)),
         [_, extra, ..] => Err(FsqError::invalid_meta_argument(command, extra, expected)),
     }
 }

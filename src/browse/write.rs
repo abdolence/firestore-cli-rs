@@ -1,6 +1,6 @@
+use super::calls::DocumentWrite;
 use super::editor::ValueEditor;
 use super::external::ExternalDraft;
-use super::state::RequestId;
 use super::tree::{MaskPath, NodePath};
 use crate::errors::{FsqError, FsqResult, NoUpdateTime};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
@@ -112,12 +112,15 @@ impl Confirmation {
 #[derive(Debug)]
 pub enum Stage {
     Asking(Option<Note>),
-    Writing(RequestId),
+    Writing,
     DeletingRecursively(RecursiveProgress),
     /// A recursive delete ended before the document went, and only `n` is left.
     DeletedPartly(PartialDelete),
+    /// A document of the new one's name exists, which the create does not replace: only `e` and
+    /// `n` are left.
+    Exists,
     /// Reads the document again, after a write whose precondition did not hold.
-    Reading(RequestId),
+    Reading,
     Failed(FsqError),
 }
 
@@ -128,8 +131,6 @@ pub enum Note {
     WriteStopped,
     /// Ctrl-C stopped waiting for the read again, so the change shows over the earlier read.
     ReadStopped,
-    /// A document of the new one's name exists, and nothing was written.
-    Exists,
 }
 
 /// The value a change replaces and the value it writes, of a field or of the document as a map.
@@ -191,30 +192,17 @@ impl Edit {
         )
     }
 
-    pub fn exists_already(&self) -> bool {
-        matches!(
-            self.confirmation().map(Confirmation::stage),
-            Some(Stage::Asking(Some(Note::Exists)))
-        )
-    }
-
     pub fn last_read(&self) -> Option<&FirestoreDocument> {
         self.read.as_ref()
     }
 
-    /// Whether `stored`, the document found under the name of the new one, holds the fields its
-    /// create writes, as it does once the create reached Firestore on an attempt whose answer did
-    /// not arrive. Any document with the same fields counts as the create. A NaN double never
-    /// matches, and nor does a timestamp finer than a microsecond, which Firestore truncates.
-    pub fn created(&self, stored: &FirestoreDocument) -> bool {
-        matches!(
-            self.confirmation().map(Confirmation::change),
-            Some(Change::NewDocument { fields, .. }) if *fields == stored.fields
-        )
-    }
-
     pub fn step(&self) -> &Step {
         &self.step
+    }
+
+    /// The stage of the confirmation, `None` while the change is in an editor.
+    pub fn stage(&self) -> Option<&Stage> {
+        self.confirmation().map(Confirmation::stage)
     }
 
     pub fn confirmation(&self) -> Option<&Confirmation> {
@@ -255,17 +243,9 @@ impl Edit {
 
     pub fn is_waiting(&self) -> bool {
         matches!(
-            self.confirmation().map(Confirmation::stage),
-            Some(Stage::Writing(_) | Stage::DeletingRecursively(_) | Stage::Reading(_))
+            self.stage(),
+            Some(Stage::Writing | Stage::DeletingRecursively(_) | Stage::Reading)
         )
-    }
-
-    pub fn waits_for(&self, request: RequestId) -> bool {
-        match self.confirmation().map(Confirmation::stage) {
-            Some(Stage::Writing(waited) | Stage::Reading(waited)) => *waited == request,
-            Some(Stage::DeletingRecursively(progress)) => progress.request == request,
-            _ => false,
-        }
     }
 
     pub fn deletes_document(&self) -> bool {
@@ -276,11 +256,8 @@ impl Edit {
     }
 
     pub fn can_write(&self) -> bool {
-        let answered = matches!(
-            self.confirmation().map(Confirmation::stage),
-            Some(Stage::Asking(_) | Stage::Failed(_))
-        );
-        answered && !self.is_gone() && !self.exists_already()
+        let answered = matches!(self.stage(), Some(Stage::Asking(_) | Stage::Failed(_)));
+        answered && !self.is_gone()
     }
 
     pub fn is_gone(&self) -> bool {
@@ -318,7 +295,7 @@ impl Edit {
         let step = match self.step {
             Step::Confirming(Confirmation {
                 draft: Some(draft),
-                stage: Stage::Asking(_) | Stage::Failed(_),
+                stage: Stage::Asking(_) | Stage::Failed(_) | Stage::Exists,
                 ..
             }) => Step::Editing(draft),
             step => step,
@@ -348,34 +325,31 @@ impl Edit {
     /// Starts the write of the change over the document as last read. `None` unless
     /// [`Edit::can_write`]; a document read without its update time fails the change instead,
     /// since its write would have no precondition.
-    pub fn write(&mut self, request: RequestId) -> Option<DocumentWrite> {
+    pub fn write(&mut self) -> Option<DocumentWrite> {
         let precondition = self.precondition()?;
         let document = self.document()?.to_string();
         let Step::Confirming(confirmation) = &mut self.step else {
             return None;
         };
-        confirmation.stage = Stage::Writing(request);
+        confirmation.stage = Stage::Writing;
         Some(DocumentWrite {
-            request,
             document,
             operation: confirmation.change.operation(),
             precondition,
         })
     }
 
-    pub fn delete_recursively(&mut self, request: RequestId) -> Option<RecursiveDelete> {
+    pub fn delete_recursively(&mut self) -> Option<RecursiveDelete> {
         if !self.deletes_document() || !self.can_write() {
             return None;
         }
         let update_time = self.update_time()?;
         let document = self.document.clone()?;
         self.set_stage(Stage::DeletingRecursively(RecursiveProgress {
-            request,
             deleted: 0,
             stopping: false,
         }));
         Some(RecursiveDelete {
-            request,
             document,
             update_time,
         })
@@ -426,8 +400,8 @@ impl Edit {
         self.set_stage(Stage::DeletedPartly(partial));
     }
 
-    pub fn wait_for_read(&mut self, request: RequestId) {
-        self.set_stage(Stage::Reading(request));
+    pub fn wait_for_read(&mut self) {
+        self.set_stage(Stage::Reading);
     }
 
     pub fn read_again(&mut self, read: Option<FirestoreDocument>) {
@@ -440,7 +414,7 @@ impl Edit {
     }
 
     pub fn refuse_existing(&mut self) {
-        self.set_stage(Stage::Asking(Some(Note::Exists)));
+        self.set_stage(Stage::Exists);
     }
 
     /// Stops waiting for the write or the read, and asks a recursive delete to stop, which it
@@ -451,7 +425,7 @@ impl Edit {
         }
         match self.stage_mut() {
             Some(Stage::DeletingRecursively(progress)) => progress.stopping = true,
-            Some(Stage::Reading(_)) => self.set_stage(Stage::Asking(Some(Note::ReadStopped))),
+            Some(Stage::Reading) => self.set_stage(Stage::Asking(Some(Note::ReadStopped))),
             _ => self.set_stage(Stage::Asking(Some(Note::WriteStopped))),
         }
         true
@@ -495,15 +469,6 @@ fn map_value(fields: HashMap<String, Value>) -> Value {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct DocumentWrite {
-    pub request: RequestId,
-    /// The full resource name of the document.
-    pub document: String,
-    pub operation: WriteOperation,
-    pub precondition: FirestoreWritePrecondition,
-}
-
-#[derive(Debug, PartialEq)]
 pub enum WriteOperation {
     /// With a `mask`, writes only the field the mask names, or deletes it where `fields` lack
     /// it, and every other field stays as stored.
@@ -519,7 +484,7 @@ pub enum WriteOutcome {
     /// The document as stored, with its new update time and any value the server set.
     Written(FirestoreDocument),
     Deleted,
-    /// The precondition did not hold, so nothing was written.
+    /// The precondition did not hold, so this write changed nothing.
     Stale,
 }
 
@@ -527,14 +492,12 @@ pub enum WriteOutcome {
 /// at any depth, while the document still has `update_time`, the update time it was read with.
 #[derive(Debug, PartialEq)]
 pub struct RecursiveDelete {
-    pub request: RequestId,
     pub document: String,
     pub update_time: Timestamp,
 }
 
 #[derive(Debug)]
 pub struct RecursiveProgress {
-    pub request: RequestId,
     pub deleted: usize,
     /// Whether Ctrl-C asked the delete to stop, which it does once its request in flight answers.
     pub stopping: bool,

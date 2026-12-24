@@ -1,10 +1,79 @@
-use super::state::FilterTail;
+//! The filter of a level, the end of a `SELECT` after its `FROM`: what the browser reads from
+//! one, and the one it writes for a value.
+
+use super::state::BROWSE_DOCUMENT_LIMIT;
 use super::tree::NodePath;
 use crate::field_path::FieldPath;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
+use sqlparser::ast::{self, Expr, LimitClause, OrderByKind, Query, Statement, ValueWithSpan};
+use sqlparser::dialect::BigQueryDialect;
+use sqlparser::parser::Parser;
+use std::fmt::{Display, Formatter};
+
+/// The end of a `SELECT` after its `FROM`, such as `WHERE …`, `ORDER BY …` and `LIMIT …`, as
+/// typed, without the `;` that ends a statement, and what the browser reads from it. An empty one
+/// reads the collection as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterTail {
+    pub(super) text: String,
+    /// The `LIMIT` of the query this filter ends, `None` when it has none.
+    limit: Option<Limit>,
+    /// The field the documents are ordered by first, when the first key of the `ORDER BY` of the
+    /// query is a field path, such as `rating` or `address.city`.
+    order_key: Option<NodePath>,
+}
+
+/// The `LIMIT` of the query a filter ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Count(usize),
+    /// A limit that is not a number, such as `LIMIT 2 + 3`.
+    Uncounted,
+}
+
+impl Limit {
+    /// The `LIMIT` of `query`. A field named `limit`, the `LIMIT` of a subquery and an `OFFSET`
+    /// alone bound nothing.
+    fn of(query: &Query) -> Option<Self> {
+        let limit = match query.limit_clause.as_ref()? {
+            LimitClause::LimitOffset { limit, .. } => limit.as_ref()?,
+            LimitClause::OffsetCommaLimit { limit, .. } => limit,
+        };
+        Some(match limit {
+            Expr::Value(ValueWithSpan {
+                value: ast::Value::Number(count, _),
+                ..
+            }) => count.parse().map_or(Self::Uncounted, Self::Count),
+            _ => Self::Uncounted,
+        })
+    }
+}
 
 impl FilterTail {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Whether the query this filter ends has a `LIMIT` of its own.
+    pub fn has_limit(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    /// The most documents the query of this filter reads: its own `LIMIT` when that is a number,
+    /// else [`BROWSE_DOCUMENT_LIMIT`] when it has none. `None` for a `LIMIT` that is not a number.
+    pub fn effective_limit(&self) -> Option<usize> {
+        match self.limit {
+            None => Some(BROWSE_DOCUMENT_LIMIT),
+            Some(Limit::Count(count)) => Some(count),
+            Some(Limit::Uncounted) => None,
+        }
+    }
+
+    pub fn order_key(&self) -> Option<&NodePath> {
+        self.order_key.as_ref()
+    }
+
     /// The filter of the documents whose field at `path` holds `value`: `WHERE <path> = <value>`,
     /// or `WHERE <path> IS NULL`. `None` for a value SQL has no literal for, such as a map, an
     /// array, bytes, a reference, a double that is not finite or a string with a control
@@ -34,6 +103,49 @@ impl FilterTail {
     }
 }
 
+/// The field path of the first key of the `ORDER BY` of `query`.
+fn first_order_key(query: &Query) -> Option<NodePath> {
+    let OrderByKind::Expressions(keys) = &query.order_by.as_ref()?.kind else {
+        return None;
+    };
+    let names = match &keys.first()?.expr {
+        Expr::Identifier(name) => std::slice::from_ref(name),
+        Expr::CompoundIdentifier(names) => names.as_slice(),
+        _ => return None,
+    };
+    Some(
+        names
+            .iter()
+            .fold(NodePath::default(), |path, name| path.field(&name.value)),
+    )
+}
+
+impl From<&str> for FilterTail {
+    /// The filter `text`, read as the parser the firestore crate translates with reads it. A
+    /// filter that does not parse has no limit and no order key.
+    fn from(text: &str) -> Self {
+        let text = text.trim();
+        let text = text.strip_suffix(';').unwrap_or(text).trim_end();
+        let statement = format!("SELECT * FROM t\n{text}");
+        let parsed = Parser::parse_sql(&BigQueryDialect {}, &statement);
+        let query = match parsed.as_deref() {
+            Ok([Statement::Query(query)]) => Some(query.as_ref()),
+            _ => None,
+        };
+        Self {
+            text: text.to_string(),
+            limit: query.and_then(Limit::of),
+            order_key: query.and_then(first_order_key),
+        }
+    }
+}
+
+impl Display for FilterTail {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// `text` as a string literal on one line, with the backslash escapes of the BigQuery dialect the
 /// firestore crate parses with. `None` for a text with a control character other than a line
 /// break or a tab: the dialect has no escape for most of them, and the line of the filter editor
@@ -60,12 +172,11 @@ fn quoted(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browse::fixtures::field_path;
     use crate::render::fixtures::{string, value};
     use firestore::gcloud_sdk::google::firestore::v1::MapValue;
     use firestore::gcloud_sdk::prost_types::Timestamp;
-    use sqlparser::ast::{self, BinaryOperator, Expr, SetExpr, Statement};
-    use sqlparser::dialect::BigQueryDialect;
-    use sqlparser::parser::Parser;
+    use sqlparser::ast::{BinaryOperator, SetExpr};
 
     fn matching(field: &str, value: &Value) -> Option<String> {
         FilterTail::matching(&NodePath::default().field(field), value)
@@ -162,5 +273,48 @@ mod tests {
             matching("cover", &value(ValueType::BytesValue(vec![1, 2]))),
             None
         );
+    }
+
+    #[test]
+    fn the_effective_limit_is_the_count_of_the_filter_else_the_default() {
+        assert_eq!(FilterTail::default().effective_limit(), Some(100));
+        assert_eq!(
+            FilterTail::from("WHERE quota.limit > 5").effective_limit(),
+            Some(100)
+        );
+        assert_eq!(
+            FilterTail::from("ORDER BY title LIMIT 5").effective_limit(),
+            Some(5)
+        );
+        assert_eq!(
+            FilterTail::from("ORDER BY title LIMIT 2 + 3").effective_limit(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_order_key_is_the_first_field_path_the_documents_are_ordered_by() {
+        let order_key = |filter: &str| FilterTail::from(filter).order_key().cloned();
+
+        assert_eq!(
+            order_key("WHERE pages > 100 ORDER BY rating DESC, title LIMIT 5"),
+            Some(field_path(&["rating"]))
+        );
+        assert_eq!(
+            order_key("ORDER BY address.city"),
+            Some(field_path(&["address", "city"]))
+        );
+        assert_eq!(
+            order_key("ORDER BY `unit-price`"),
+            Some(field_path(&["unit-price"]))
+        );
+        for unordered in [
+            "",
+            "WHERE note = 'ORDER BY rating'",
+            "ORDER BY LENGTH(title)",
+            "ORDER BY",
+        ] {
+            assert_eq!(order_key(unordered), None, "{unordered}");
+        }
     }
 }

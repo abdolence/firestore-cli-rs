@@ -365,8 +365,9 @@ The main keys are below, and `?` in the browser lists them all:
 * `D` in the documents opens the same editor on the fields of the selected document, with `__name__` left for a new
   ID. A file saved as it opened writes the copy, while the `n` template saved as it opened writes nothing;
 * a new document is written only while no document has its name, so it never replaces one. When the ID is taken,
-  nothing is written, and `e` goes back to the editor with the text as it was left. The confirmation shows no value
-  before the change;
+  the stored document stays as it is, and `e` goes back to the editor with the text as it was left. After a write whose
+  answer was lost, or that Ctrl-C stopped waiting for, that document can be the new one itself, which `r` shows. The
+  confirmation shows no value before the change;
 * after the write the new document shows below the cursor and takes the selection, or takes the place of a row of the
   same name. Its tree is marked "new, may not match the filter" until `r` reads the documents again;
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not

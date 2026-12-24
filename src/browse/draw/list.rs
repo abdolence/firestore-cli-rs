@@ -1,11 +1,10 @@
 use super::footer::{draw_list_footer, Hint};
 use super::popup::draw_list_popup;
 use super::{
-    pane_title, ListLevel, Viewport, Wait, WaitLabel, BROWSE_SCROLL_PADDING, CURSOR_BAR,
+    pane_title, wait_label, ListLevel, Viewport, BROWSE_SCROLL_PADDING, CURSOR_BAR,
     SELECTION_MARKER,
 };
 use crate::browse::list::{Named, NarrowedList, Reading};
-use crate::browse::state::RequestId;
 use crate::errors::FsqError;
 use crate::render::cut_middle;
 use ratatui::layout::{Constraint, Layout};
@@ -30,9 +29,9 @@ pub(super) struct ListPane<'a, Row> {
     pub list: &'a NarrowedList<Row>,
     pub header: String,
     pub words: ListWords,
-    /// The call that makes the client of a database being opened, which the title shows before
-    /// the listing.
-    pub opening: Option<RequestId>,
+    /// Since when the client of a database being opened has been waited for, which the title
+    /// shows before the listing.
+    pub opening: Option<Instant>,
     pub errors: Vec<&'a FsqError>,
     /// What the reader should know about the rows, such as the places that could not be listed.
     /// Any makes the title say the list is incomplete.
@@ -47,15 +46,10 @@ impl<Row: Named> ListPane<'_, Row> {
     pub(super) fn draw(self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let list = self.list;
         let pending = match (self.opening, list.reading()) {
-            (Some(request), _) => Some((request, "opening")),
-            (None, Reading::Pending(request)) => Some((*request, "listing")),
+            (Some(since), _) => Some((since, "opening")),
+            (None, Reading::Pending(since)) => Some((*since, "listing")),
             _ => None,
         };
-        let waited = Wait::track(
-            &mut viewport.list(self.level).wait,
-            pending.map(|(request, _)| request),
-            now,
-        );
 
         let area = frame.area();
         let width = usize::from(area.width);
@@ -93,9 +87,10 @@ impl<Row: Named> ListPane<'_, Row> {
                 shown.len()
             )),
         };
-        let state = match (pending.zip(waited), list.reading()) {
-            (Some(((_, what), waited)), _) => {
-                Some(Span::from(WaitLabel { what, waited }.to_string()).yellow())
+        let state = match (pending, list.reading()) {
+            (Some((since, what)), _) => {
+                let waited = now.saturating_duration_since(since);
+                Some(wait_label(what, waited))
             }
             (None, Reading::Stopped) => Some(Span::from("stopped").dim()),
             (None, Reading::Failed(_)) => Some(Span::from("failed").red()),
@@ -121,7 +116,7 @@ impl<Row: Named> ListPane<'_, Row> {
                 let room = usize::from(block.inner(body).width)
                     .saturating_sub(Span::from(SELECTION_MARKER).width());
                 let items = (self.items)(&shown, room);
-                let selection = &mut viewport.list(self.level).selection;
+                let selection = viewport.list(self.level);
                 selection.select(Some(list.selected()));
                 frame.render_stateful_widget(
                     List::new(items)
@@ -190,6 +185,7 @@ impl<Row: Named> ListPane<'_, Row> {
 #[cfg(test)]
 pub(super) mod fixtures {
     use super::*;
+    use crate::browse::fixtures::lines_of;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -205,13 +201,6 @@ pub(super) mod fixtures {
         terminal
             .draw(|frame| draw(frame, viewport, now))
             .expect("a frame");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect()
-            })
-            .collect()
+        lines_of(terminal.backend().buffer())
     }
 }

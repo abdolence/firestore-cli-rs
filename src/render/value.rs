@@ -1,6 +1,6 @@
 use super::{counted, cut_middle, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
-use firestore::gcloud_sdk::google::firestore::v1::Value;
+use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
 use firestore::gcloud_sdk::prost_types::Timestamp;
 use firestore::timestamp_utils::from_timestamp;
 use firestore::{
@@ -41,7 +41,38 @@ impl View<'_> {
                     .apply_to(format!("{{{}}}", cut(&keys)))
                     .to_string()
             }
-            Some(_) => self.scalar(value),
+            Some(ValueType::BooleanValue(flag)) => theme.boolean.apply_to(flag).to_string(),
+            Some(ValueType::IntegerValue(number)) => theme.number.apply_to(number).to_string(),
+            Some(ValueType::DoubleValue(number)) => {
+                theme.number.apply_to(format!("{number:?}")).to_string()
+            }
+            Some(ValueType::TimestampValue(timestamp)) => theme
+                .timestamp
+                .apply_to(TimestampText(timestamp))
+                .to_string(),
+            Some(ValueType::BytesValue(bytes)) => theme
+                .muted
+                .apply_to(counted(bytes.len(), "byte", "bytes"))
+                .to_string(),
+            Some(ValueType::ReferenceValue(name)) => theme
+                .reference
+                .apply_to(FirestoreDb::relative_document_name(
+                    self.documents_path,
+                    name,
+                ))
+                .to_string(),
+            Some(ValueType::GeoPointValue(point)) => theme
+                .number
+                .apply_to(format!("({:?}, {:?})", point.latitude, point.longitude))
+                .to_string(),
+            Some(
+                ValueType::FieldReferenceValue(text) | ValueType::VariableReferenceValue(text),
+            ) => theme.muted.apply_to(text).to_string(),
+            Some(ValueType::FunctionValue(function)) => theme
+                .muted
+                .apply_to(format!("{}(..)", function.name))
+                .to_string(),
+            Some(ValueType::PipelineValue(_)) => theme.muted.apply_to("pipeline").to_string(),
         }
     }
 
@@ -119,48 +150,7 @@ impl View<'_> {
                 out.push_str(&closing);
                 out.push('}');
             }
-            _ => out.push_str(&self.scalar(value)),
-        }
-    }
-
-    fn scalar(&self, value: &Value) -> String {
-        let theme = self.theme;
-        match &value.value_type {
-            None | Some(ValueType::NullValue(_)) => theme.null.apply_to("NULL").to_string(),
-            Some(ValueType::BooleanValue(flag)) => theme.boolean.apply_to(flag).to_string(),
-            Some(ValueType::IntegerValue(number)) => theme.number.apply_to(number).to_string(),
-            Some(ValueType::DoubleValue(number)) => {
-                theme.number.apply_to(format!("{number:?}")).to_string()
-            }
-            Some(ValueType::TimestampValue(timestamp)) => theme
-                .timestamp
-                .apply_to(TimestampText(timestamp))
-                .to_string(),
-            Some(ValueType::StringValue(text)) => theme.string.apply_to(text).to_string(),
-            Some(ValueType::BytesValue(bytes)) => theme
-                .muted
-                .apply_to(counted(bytes.len(), "byte", "bytes"))
-                .to_string(),
-            Some(ValueType::ReferenceValue(name)) => theme
-                .reference
-                .apply_to(FirestoreDb::relative_document_name(
-                    self.documents_path,
-                    name,
-                ))
-                .to_string(),
-            Some(ValueType::GeoPointValue(point)) => theme
-                .number
-                .apply_to(format!("({:?}, {:?})", point.latitude, point.longitude))
-                .to_string(),
-            Some(ValueType::ArrayValue(_) | ValueType::MapValue(_)) => self.compact_value(value),
-            Some(
-                ValueType::FieldReferenceValue(text) | ValueType::VariableReferenceValue(text),
-            ) => theme.muted.apply_to(text).to_string(),
-            Some(ValueType::FunctionValue(function)) => theme
-                .muted
-                .apply_to(format!("{}(..)", function.name))
-                .to_string(),
-            Some(ValueType::PipelineValue(_)) => theme.muted.apply_to("pipeline").to_string(),
+            _ => out.push_str(&self.compact_value(value)),
         }
     }
 
@@ -204,6 +194,30 @@ impl Display for TimestampText<'_> {
         match from_timestamp(*self.0) {
             Ok(instant) => instant.fmt(f),
             Err(_) => write!(f, "{}s {}ns", self.0.seconds, self.0.nanos),
+        }
+    }
+}
+
+/// The values inside a map or an array that has some.
+#[derive(Clone, Copy)]
+pub enum Inside<'a> {
+    Map(&'a MapValue),
+    Array(&'a ArrayValue),
+}
+
+impl<'a> Inside<'a> {
+    /// What `value` holds, unless it holds nothing or is a vector, which shows as one value.
+    pub fn of(value: &'a Value) -> Option<Self> {
+        match &value.value_type {
+            Some(ValueType::MapValue(map))
+                if !map.fields.is_empty() && !FirestoreVector::is_vector(value) =>
+            {
+                Some(Self::Map(map))
+            }
+            Some(ValueType::ArrayValue(array)) if !array.values.is_empty() => {
+                Some(Self::Array(array))
+            }
+            _ => None,
         }
     }
 }
