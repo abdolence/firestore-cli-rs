@@ -46,6 +46,28 @@ impl Browser {
             self.mode(),
             Mode::Popup | Mode::Confirmation | Mode::ExternalEditor | Mode::FieldType
         );
+        match self.draw_editor(frame, area, viewport) {
+            Some(cursor) if !boxed => frame.set_cursor_position(cursor),
+            Some(_) => {}
+            None if boxed => {
+                let mut hints = Vec::new();
+                if self.is_waiting() {
+                    hints.push(Hint::new("Ctrl-C", "stop", 0));
+                }
+                let width = usize::from(area.width);
+                frame.render_widget(Hints(hints).after_note(viewport.copied, width), area);
+            }
+            None => self.draw_key_hints(frame, area, viewport.copied),
+        }
+    }
+
+    /// Draws the editor that is open, if any, and returns where its cursor goes.
+    fn draw_editor(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        viewport: &mut Viewport,
+    ) -> Option<Position> {
         if let Some(editor) = self.edit().and_then(Edit::value_editor) {
             let hints = Hints(vec![
                 Hint::new("Enter", "confirm", 2),
@@ -57,13 +79,8 @@ impl Browser {
                 placeholder: None,
                 ghost: None,
             };
-            let cursor = editor
-                .line()
-                .draw(frame, area, viewport, decorations, hints);
-            if !boxed {
-                frame.set_cursor_position(cursor);
-            }
-            return;
+            let line = editor.line();
+            return Some(line.draw(frame, area, viewport, decorations, hints));
         }
         if let Some(new_field) = self.new_field() {
             if let NewFieldStep::Naming { line, .. } = new_field.step() {
@@ -82,34 +99,15 @@ impl Browser {
                     placeholder: Some(NEW_FIELD_PLACEHOLDER),
                     ghost: None,
                 };
-                let cursor = line.draw(frame, area, viewport, decorations, hints);
-                if !boxed {
-                    frame.set_cursor_position(cursor);
-                }
-                return;
+                return Some(line.draw(frame, area, viewport, decorations, hints));
             }
         }
-        match (self.filter_editor(), boxed) {
-            (Some(editor), _) => {
-                let mut hints = vec![Hint::new("Enter", "run", 2), Hint::new("Esc", "cancel", 1)];
-                if self.failure() == Some(Failure::Query) {
-                    hints.push(Hint::new("Ctrl-G", "error", 3));
-                }
-                let cursor = editor.draw(frame, area, viewport, Hints(hints));
-                if !boxed {
-                    frame.set_cursor_position(cursor);
-                }
-            }
-            (None, true) => {
-                let mut hints = Vec::new();
-                if self.is_waiting() {
-                    hints.push(Hint::new("Ctrl-C", "stop", 0));
-                }
-                let width = usize::from(area.width);
-                frame.render_widget(Hints(hints).after_note(viewport.copied, width), area);
-            }
-            (None, false) => self.draw_key_hints(frame, area, viewport.copied),
+        let editor = self.filter_editor()?;
+        let mut hints = vec![Hint::new("Enter", "run", 2), Hint::new("Esc", "cancel", 1)];
+        if self.failure() == Some(Failure::Query) {
+            hints.push(Hint::new("Ctrl-G", "error", 3));
         }
+        Some(editor.draw(frame, area, viewport, Hints(hints)))
     }
 
     fn draw_key_hints(&self, frame: &mut Frame, area: Rect, copied: Option<Copied>) {
@@ -149,14 +147,9 @@ impl Browser {
         if self.is_waiting() {
             hints.push(Hint::new("Ctrl-C", "stop", 8));
         }
-        let pinned = Hints(vec![Hint::new("?", "help", 0), Hint::new("q", "quit", 0)]);
-        let [left, right] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
-                .spacing(2)
-                .areas(area);
+        let left = draw_help_and_quit(frame, area);
         let hints = Hints(hints).after_note(copied, usize::from(left.width));
         frame.render_widget(hints, left);
-        frame.render_widget(pinned.line(), right);
     }
 
     /// The error under the footer, wrapped at words to `width` columns: of the text the value
@@ -328,11 +321,7 @@ pub(super) fn draw_list_footer(
         frame.set_cursor_position(cursor);
         return;
     }
-    let pinned = Hints(vec![Hint::new("?", "help", 0), Hint::new("q", "quit", 0)]);
-    let [left, right] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
-            .spacing(2)
-            .areas(area);
+    let left = draw_help_and_quit(frame, area);
     let mut spans = Vec::new();
     let mut room = usize::from(left.width);
     if let Some(narrowing) = narrowing {
@@ -344,7 +333,18 @@ pub(super) fn draw_list_footer(
     }
     spans.extend(Hints(hints).fitted(room).line().spans);
     frame.render_widget(Line::from(spans), left);
+}
+
+/// Draws the two keys every footer of the panes and of the lists ends with and never drops, and
+/// returns the area left of them.
+fn draw_help_and_quit(frame: &mut Frame, area: Rect) -> Rect {
+    let pinned = Hints(vec![Hint::new("?", "help", 0), Hint::new("q", "quit", 0)]);
+    let [left, right] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(pinned.columns())])
+            .spacing(2)
+            .areas(area);
     frame.render_widget(pinned.line(), right);
+    left
 }
 
 /// A key and what it does, as the footer names it.

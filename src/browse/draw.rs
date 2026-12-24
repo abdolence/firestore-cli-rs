@@ -147,30 +147,27 @@ impl Browser {
         self.draw_tree(frame, tree, viewport, listing_waited);
         self.draw_footer(frame, footer, viewport);
         frame.render_widget(Paragraph::new(error), error_area);
-        let confirming = self
-            .edit()
-            .and_then(|edit| Some((edit, edit.confirmation()?)));
-        let rejected = self.edit().and_then(|edit| {
-            let draft = edit.external_draft()?;
-            Some((edit, draft, draft.error()?))
-        });
-        let typing = match self.new_field().map(NewField::step) {
-            Some(NewFieldStep::Typing { path, selected }) => Some((path, *selected)),
-            Some(NewFieldStep::Naming { .. }) | None => None,
-        };
-        match (self.popup(), confirming, rejected, typing) {
-            (Some(popup), ..) => self.draw_popup(frame, popup, body, viewport),
-            (None, Some((edit, confirmation)), ..) => {
-                self.draw_confirmation(frame, edit, confirmation, body, viewport)
+        self.draw_box_over(frame, body, viewport);
+    }
+
+    /// Draws over `body`, the area of the panes, the one box that is open, if any.
+    fn draw_box_over(&self, frame: &mut Frame, body: Rect, viewport: &mut Viewport) {
+        if let Some(popup) = self.popup() {
+            return self.draw_popup(frame, popup, body, viewport);
+        }
+        if let Some(edit) = self.edit() {
+            if let Some(confirmation) = edit.confirmation() {
+                return self.draw_confirmation(frame, edit, confirmation, body, viewport);
             }
-            (None, None, Some((edit, draft, error)), _) => {
-                self.draw_rejected_text(frame, edit, draft, error, body, viewport)
+            let draft = edit.external_draft();
+            if let Some((draft, error)) = draft.and_then(|draft| Some((draft, draft.error()?))) {
+                return self.draw_rejected_text(frame, edit, draft, error, body, viewport);
             }
-            (None, None, None, Some((path, selected))) => {
-                viewport.popup = None;
-                self.draw_type_list(frame, path, selected, body, viewport);
-            }
-            (None, None, None, None) => viewport.popup = None,
+        }
+        viewport.popup = None;
+        if let Some(NewFieldStep::Typing { path, selected }) = self.new_field().map(NewField::step)
+        {
+            self.draw_type_list(frame, path, *selected, body, viewport);
         }
     }
 
@@ -309,13 +306,7 @@ impl Browser {
             (None, _) | (_, Some(_)) => None,
         };
         let state = match (waited, level.load()) {
-            (Some(waited), _) => {
-                let loading = WaitLabel {
-                    what: "loading",
-                    waited,
-                };
-                Some(Span::from(loading.to_string()).yellow())
-            }
+            (Some(waited), _) => Some(wait_label("loading", waited)),
             (None, Load::Stopped { .. }) => Some(Span::from("stopped").dim()),
             (None, Load::Failed { .. }) => Some(Span::from("failed").red()),
             (None, Load::Done | Load::Pending { .. }) => None,
@@ -515,24 +506,17 @@ fn pane_title(
     Line::from(spans)
 }
 
-/// fsq's spinner and what the browser waits for, then how long it has waited once that is a
+/// fsq's spinner and `what` the browser waits for, then how long it has waited once that is a
 /// second or more.
-struct WaitLabel {
-    what: &'static str,
-    waited: Duration,
-}
-
-impl std::fmt::Display for WaitLabel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let tick = self.waited.as_millis() / ANIMATION_TICK.as_millis();
-        let spinner = ProgressStyle::default_spinner();
-        let frame = spinner.get_tick_str(u64::try_from(tick).unwrap_or(u64::MAX));
-        write!(f, "{frame} {}", self.what)?;
-        match self.waited.as_secs() {
-            0 => Ok(()),
-            seconds => write!(f, " {seconds} s"),
-        }
-    }
+fn wait_label(what: &str, waited: Duration) -> Span<'static> {
+    let tick = waited.as_millis() / ANIMATION_TICK.as_millis();
+    let spinner = ProgressStyle::default_spinner();
+    let frame = spinner.get_tick_str(u64::try_from(tick).unwrap_or(u64::MAX));
+    let label = match waited.as_secs() {
+        0 => format!("{frame} {what}"),
+        seconds => format!("{frame} {what} {seconds} s"),
+    };
+    label.yellow()
 }
 
 /// The widths of the columns of the tree: the names, the types and the values, after the
@@ -640,13 +624,7 @@ impl TreeColumns {
         listing_waited: Option<Duration>,
     ) -> TableRow<'static> {
         let state = match (listing, listing_waited) {
-            (Listing::Pending(_), Some(waited)) => {
-                let listing = WaitLabel {
-                    what: "listing",
-                    waited,
-                };
-                Some(Span::from(listing.to_string()).yellow())
-            }
+            (Listing::Pending(_), Some(waited)) => Some(wait_label("listing", waited)),
             (Listing::NotListed | Listing::Pending(_), _) => None,
             (Listing::Listed(collection_ids), _) => {
                 let count = counted(collection_ids.len(), "collection", "collections");

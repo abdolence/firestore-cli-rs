@@ -1,7 +1,8 @@
 use super::footer::{draw_list_footer, Hint};
 use super::popup::draw_list_popup;
 use super::{
-    pane_title, ListLevel, Viewport, WaitLabel, BROWSE_SCROLL_PADDING, CURSOR_BAR, SELECTION_MARKER,
+    pane_title, wait_label, ListLevel, Viewport, BROWSE_SCROLL_PADDING, CURSOR_BAR,
+    SELECTION_MARKER,
 };
 use crate::browse::list::{Named, NarrowedList, Reading};
 use crate::errors::FsqError;
@@ -89,7 +90,7 @@ impl<Row: Named> ListPane<'_, Row> {
         let state = match (pending, list.reading()) {
             (Some((since, what)), _) => {
                 let waited = now.saturating_duration_since(since);
-                Some(Span::from(WaitLabel { what, waited }.to_string()).yellow())
+                Some(wait_label(what, waited))
             }
             (None, Reading::Stopped) => Some(Span::from("stopped").dim()),
             (None, Reading::Failed(_)) => Some(Span::from("failed").red()),
