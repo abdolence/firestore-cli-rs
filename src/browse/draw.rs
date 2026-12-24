@@ -427,7 +427,7 @@ impl Browser {
         let columns = TreeColumns::new(document, area.width);
         let gap = rows
             .iter()
-            .position(|row| matches!(row, Row::Subcollections { .. }));
+            .position(|row| matches!(row, Row::Subcollections(_)));
         let offset = scrolled(
             viewport.tree.offset(),
             cursor,
@@ -437,7 +437,7 @@ impl Browser {
         );
         let table_rows: Vec<TableRow> = rows
             .iter()
-            .map(|row| columns.row(row, &view, listing_waited))
+            .map(|row| columns.row(row, tree.listing(), &view, listing_waited))
             .collect();
         viewport.tree.select(Some(cursor));
         *viewport.tree.offset_mut() = offset;
@@ -640,6 +640,7 @@ impl TreeColumns {
     fn row(
         &self,
         row: &Row<'_>,
+        listing: &Listing,
         view: &View<'_>,
         listing_waited: Option<Duration>,
     ) -> TableRow<'static> {
@@ -659,9 +660,7 @@ impl TreeColumns {
             Row::Field { value, .. } => {
                 (type_name(value), view.leaf_value(value), value_style(value))
             }
-            Row::Subcollections { listing, .. } => {
-                return self.group_row(row, listing, listing_waited);
-            }
+            Row::Subcollections(_) => return self.group_row(row, listing, listing_waited),
             Row::Subcollection(_) => {
                 let name = RowName::of(row).cut(self.row);
                 return TableRow::new([Cell::from(name).column_span(self.column_count())]);
@@ -731,7 +730,7 @@ impl RowName {
                 fold: *fold,
                 label: path.last().map(ToString::to_string).unwrap_or_default(),
             },
-            Row::Subcollections { fold, .. } => Self {
+            Row::Subcollections(fold) => Self {
                 depth: row.depth(),
                 fold: *fold,
                 label: "subcollections".to_string(),

@@ -222,19 +222,27 @@ pub enum Row<'a> {
         fold: Fold,
     },
     /// The group that holds the subcollections, after the fields.
-    Subcollections {
-        listing: &'a Listing,
-        fold: Fold,
-    },
-    Subcollection(&'a FirestoreCollectionId),
+    Subcollections(Fold),
+    Subcollection(FirestoreCollectionId),
 }
 
 impl Row<'_> {
     pub fn depth(&self) -> usize {
         match self {
             Self::Field { path, .. } => path.depth(),
-            Self::Subcollections { .. } => 0,
+            Self::Subcollections(_) => 0,
             Self::Subcollection(_) => 1,
+        }
+    }
+
+    /// Whether the two rows are of the same field path or collection, whatever their values and
+    /// folds, or both the group of subcollections.
+    fn is_at(&self, other: &Row<'_>) -> bool {
+        match (self, other) {
+            (Self::Field { path: at, .. }, Row::Field { path, .. }) => at == path,
+            (Self::Subcollections(_), Row::Subcollections(_)) => true,
+            (Self::Subcollection(at), Row::Subcollection(collection_id)) => at == collection_id,
+            _ => false,
         }
     }
 }
@@ -259,7 +267,7 @@ pub struct Tree {
 impl Tree {
     /// The rows that show: every top-level field, the values inside each expanded map and array,
     /// and the subcollections group last. Map keys come in sorted order, and a vector is a leaf.
-    pub fn rows<'a>(&'a self, document: &'a FirestoreDocument) -> Vec<Row<'a>> {
+    pub fn rows<'a>(&self, document: &'a FirestoreDocument) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
         for name in sorted_keys(&document.fields) {
             self.push_value(
@@ -268,16 +276,13 @@ impl Tree {
                 &mut rows,
             );
         }
-        rows.push(Row::Subcollections {
-            listing: &self.listing,
-            fold: if self.subcollections_open {
-                Fold::Expanded
-            } else {
-                Fold::Collapsed
-            },
-        });
+        rows.push(Row::Subcollections(if self.subcollections_open {
+            Fold::Expanded
+        } else {
+            Fold::Collapsed
+        }));
         if let (true, Listing::Listed(collection_ids)) = (self.subcollections_open, &self.listing) {
-            rows.extend(collection_ids.iter().map(Row::Subcollection));
+            rows.extend(collection_ids.iter().cloned().map(Row::Subcollection));
         }
         rows
     }
@@ -365,19 +370,19 @@ impl Tree {
     /// row of the same path, else of the nearest path around it that `to` has, else to the first
     /// row. The subcollections listed are those of `from`, so their group closes.
     pub fn switch_document(&mut self, from: &FirestoreDocument, to: &FirestoreDocument) {
-        let at_cursor = self.at_cursor(from);
+        let at_cursor = self.cursor_row(from);
         self.subcollections_open = false;
         self.listing = Listing::NotListed;
         let rows = self.rows(to);
         let cursor = match at_cursor {
-            Some(AtCursor::Field(path, _)) => (1..=path.0.len()).rev().find_map(|len| {
+            Some(Row::Field { path, .. }) => (1..=path.0.len()).rev().find_map(|len| {
                 let around = NodePath(path.0[..len].to_vec());
                 rows.iter()
                     .position(|row| matches!(row, Row::Field { path, .. } if *path == around))
             }),
-            Some(AtCursor::Subcollections(_) | AtCursor::Subcollection(_)) => rows
+            Some(Row::Subcollections(_) | Row::Subcollection(_)) => rows
                 .iter()
-                .position(|row| matches!(row, Row::Subcollections { .. })),
+                .position(|row| matches!(row, Row::Subcollections(_))),
             None => None,
         };
         self.cursor = cursor.unwrap_or_default();
@@ -388,51 +393,59 @@ impl Tree {
     /// row of the same path, else on the same row, which after a deleted field is the one that
     /// took its place.
     pub fn patch(&mut self, from: &FirestoreDocument, to: &FirestoreDocument) {
-        let at_cursor = self.at_cursor(from);
+        let at_cursor = self.cursor_row(from);
         let rows = self.rows(to);
-        let same = at_cursor.and_then(|at_cursor| rows.iter().position(|row| at_cursor.is(row)));
+        let same = at_cursor.and_then(|at_cursor| rows.iter().position(|row| at_cursor.is_at(row)));
         self.cursor = same
             .unwrap_or(self.cursor)
             .min(rows.len().saturating_sub(1));
     }
 
-    pub fn cursor_row<'a>(&'a self, document: &'a FirestoreDocument) -> Option<Row<'a>> {
+    pub fn cursor_row<'a>(&self, document: &'a FirestoreDocument) -> Option<Row<'a>> {
         self.rows(document).into_iter().nth(self.cursor)
     }
 
     /// Expands the row under the cursor.
     pub fn expand(&mut self, document: &FirestoreDocument) -> Option<Expansion> {
-        match self.at_cursor(document)? {
-            AtCursor::Field(path, Fold::Collapsed) => {
+        match self.cursor_row(document)? {
+            Row::Field {
+                path,
+                fold: Fold::Collapsed,
+                ..
+            } => {
                 self.expanded.insert(path);
                 None
             }
-            AtCursor::Subcollections(Fold::Collapsed) => {
+            Row::Subcollections(Fold::Collapsed) => {
                 self.subcollections_open = true;
                 matches!(self.listing, Listing::NotListed | Listing::Failed(_))
                     .then_some(Expansion::ListSubcollections)
             }
-            AtCursor::Subcollection(collection_id) => {
-                Some(Expansion::OpenSubcollection(collection_id))
-            }
-            AtCursor::Field(..) | AtCursor::Subcollections(_) => None,
+            Row::Subcollection(collection_id) => Some(Expansion::OpenSubcollection(collection_id)),
+            Row::Field { .. } | Row::Subcollections(_) => None,
         }
     }
 
     /// Expands the row under the cursor, or collapses it when it is expanded. A leaf stays as it
     /// is.
     pub fn toggle(&mut self, document: &FirestoreDocument) -> Option<Expansion> {
-        match self.at_cursor(document)? {
-            AtCursor::Field(path, Fold::Expanded) => {
+        match self.cursor_row(document)? {
+            Row::Field {
+                path,
+                fold: Fold::Expanded,
+                ..
+            } => {
                 self.expanded.remove(&path);
                 None
             }
-            AtCursor::Subcollections(Fold::Expanded) => {
+            Row::Subcollections(Fold::Expanded) => {
                 self.subcollections_open = false;
                 None
             }
-            AtCursor::Field(_, Fold::Leaf) => None,
-            AtCursor::Field(..) | AtCursor::Subcollections(_) | AtCursor::Subcollection(_) => {
+            Row::Field {
+                fold: Fold::Leaf, ..
+            } => None,
+            Row::Field { .. } | Row::Subcollections(_) | Row::Subcollection(_) => {
                 self.expand(document)
             }
         }
@@ -441,11 +454,15 @@ impl Tree {
     /// Collapses the row under the cursor, or moves the cursor to the row it is inside. `false`
     /// when there is neither: a top-level row that shows nothing inside it.
     pub fn collapse(&mut self, document: &FirestoreDocument) -> bool {
-        match self.at_cursor(document) {
-            Some(AtCursor::Field(path, Fold::Expanded)) => {
+        match self.cursor_row(document) {
+            Some(Row::Field {
+                path,
+                fold: Fold::Expanded,
+                ..
+            }) => {
                 self.expanded.remove(&path);
             }
-            Some(AtCursor::Subcollections(Fold::Expanded)) => self.subcollections_open = false,
+            Some(Row::Subcollections(Fold::Expanded)) => self.subcollections_open = false,
             Some(_) => match self.row_around_cursor(document) {
                 Some(row) => self.cursor = row,
                 None => return false,
@@ -453,14 +470,6 @@ impl Tree {
             None => return false,
         }
         true
-    }
-
-    fn at_cursor(&self, document: &FirestoreDocument) -> Option<AtCursor> {
-        Some(match self.cursor_row(document)? {
-            Row::Field { path, fold, .. } => AtCursor::Field(path, fold),
-            Row::Subcollections { fold, .. } => AtCursor::Subcollections(fold),
-            Row::Subcollection(collection_id) => AtCursor::Subcollection(collection_id.clone()),
-        })
     }
 
     /// The position of the row the one under the cursor is inside.
@@ -508,25 +517,6 @@ impl Tree {
     pub fn forget_listing(&mut self) {
         self.listing = Listing::NotListed;
         self.subcollections_open = false;
-    }
-}
-
-/// The row under the cursor, held apart from the tree so that the tree can change.
-enum AtCursor {
-    Field(NodePath, Fold),
-    Subcollections(Fold),
-    Subcollection(FirestoreCollectionId),
-}
-
-impl AtCursor {
-    /// Whether `row` is the row this was taken from, whatever its fold.
-    fn is(&self, row: &Row<'_>) -> bool {
-        match (self, row) {
-            (Self::Field(at, _), Row::Field { path, .. }) => at == path,
-            (Self::Subcollections(_), Row::Subcollections { .. }) => true,
-            (Self::Subcollection(at), Row::Subcollection(collection_id)) => at == *collection_id,
-            _ => false,
-        }
     }
 }
 
@@ -720,14 +710,8 @@ mod tests {
         let rows = tree.rows(&dune);
 
         assert_eq!(first, Some(Expansion::ListSubcollections));
-        assert!(matches!(
-            rows[group],
-            Row::Subcollections {
-                fold: Fold::Expanded,
-                ..
-            }
-        ));
-        assert!(matches!(rows[group + 1], Row::Subcollection(id) if *id == orders));
+        assert!(matches!(rows[group], Row::Subcollections(Fold::Expanded)));
+        assert!(matches!(&rows[group + 1], Row::Subcollection(id) if *id == orders));
         tree.select(group);
         tree.collapse(&dune);
         assert_eq!(tree.expand(&dune), None);

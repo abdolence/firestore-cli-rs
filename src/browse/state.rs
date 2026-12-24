@@ -1477,7 +1477,7 @@ impl Browser {
                 ..
             } => None,
             Row::Field { path, .. } => Some(path.mask()?.parent()),
-            Row::Subcollections { .. } => Some(FieldParent::Document),
+            Row::Subcollections(_) => Some(FieldParent::Document),
             Row::Subcollection(_) => None,
         }
     }
@@ -1527,9 +1527,9 @@ impl Browser {
             FirestoreDb::relative_document_name(self.documents_path(), &document.name);
         match row {
             Row::Field { path, .. } => FieldPath::from(path).to_string(),
-            Row::Subcollections { .. } => document_path.to_string(),
+            Row::Subcollections(_) => document_path.to_string(),
             Row::Subcollection(collection_id) => {
-                CollectionPath::in_document(document_path, (*collection_id).clone()).to_string()
+                CollectionPath::in_document(document_path, collection_id.clone()).to_string()
             }
         }
     }
