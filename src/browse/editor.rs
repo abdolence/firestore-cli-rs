@@ -367,7 +367,7 @@ pub enum ScalarKind {
 impl ScalarKind {
     /// The kind of `value`, `None` for a value the one-line editor does not edit. A reference
     /// reads back from a path below `documents_path`.
-    fn of(value: &Value, documents_path: &str) -> Option<Self> {
+    pub fn of(value: &Value, documents_path: &str) -> Option<Self> {
         let kind = match value.value_type.as_ref()? {
             ValueType::StringValue(text) if !text.contains(char::is_control) => Self::String,
             ValueType::IntegerValue(_) => Self::Integer,
