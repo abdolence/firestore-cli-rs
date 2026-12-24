@@ -939,11 +939,11 @@ impl Browser {
                 .is_some_and(|edit| edit.deletes_document() && edit.can_write())
     }
 
-    /// Takes how the recursive delete ended, unless the edit stopped waiting for it. A
-    /// document that went leaves the level as a deleted one does. One found changed before
-    /// anything was deleted is read again, as after a stale write. One that stays otherwise keeps
-    /// the confirmation open on how far the delete got, and its subcollections are listed again
-    /// when next asked for, since the delete changed them.
+    /// Takes how the recursive delete ended, unless the edit stopped waiting for it. A document
+    /// that went leaves the level as a deleted one does. One found changed before anything was
+    /// deleted is read again, as after a stale write. One that stays otherwise keeps the
+    /// confirmation open on how far the delete got, and its subcollections are listed again when
+    /// next asked for, since the delete changed them.
     fn recursively_deleted(&mut self, outcome: FsqResult<RecursiveOutcome>) -> Option<Effect> {
         let stage = self.edit.as_ref().and_then(Edit::stage);
         if !matches!(stage, Some(Stage::DeletingRecursively(_))) {
@@ -981,10 +981,10 @@ impl Browser {
         self.edit.as_ref().is_some_and(Edit::deletes_document) && self.current.tree.is_listing()
     }
 
-    /// Takes the answer to the write, unless the edit stopped waiting for it. A
-    /// document written or deleted ends the edit, and the level shows it as Firestore returned
-    /// it, without reading the documents again: in place, or as a new document under the cursor
-    /// when it was written where none was. A stale write reads the document again.
+    /// Takes the answer to the write, unless the edit stopped waiting for it. A document written
+    /// or deleted ends the edit, and the level shows it as Firestore returned it, without reading
+    /// the documents again: in place, or as a new document under the cursor when it was written
+    /// where none was. A stale write reads the document again.
     fn written(&mut self, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
         let stage = self.edit.as_ref().and_then(Edit::stage);
         if !matches!(stage, Some(Stage::Writing)) {
@@ -1035,14 +1035,14 @@ impl Browser {
         }
     }
 
-    /// Keeps the answer to the query, unless the browser stopped waiting for it. A
-    /// filter that fails opens in the editor to be fixed, unless the editor is open already with
-    /// what the user is typing. The first read without a filter, and a read again with the
-    /// filter of the documents on show, such as a reload, fail for a reason the filter cannot
-    /// fix, so the keys stay with the panes. Documents read again with the filter they were read
-    /// with keep the selected document and its tree, while it is among them. The popup of a value
-    /// closes, since its keys act on the row under the cursor, which the documents read may have
-    /// moved or changed.
+    /// Keeps the answer to the query, unless the browser stopped waiting for it. A filter that
+    /// fails opens in the editor to be fixed, unless the editor is open already with what the user
+    /// is typing. The first read without a filter, and a read again with the filter of the
+    /// documents on show, such as a reload, fail for a reason the filter cannot fix, so the keys
+    /// stay with the panes. Documents read again with the filter they were read with keep the
+    /// selected document and its tree, while it is among them. The popup of a value closes, since
+    /// its keys act on the row under the cursor, which the documents read may have moved or
+    /// changed.
     fn loaded(&mut self, outcome: FsqResult<Vec<FirestoreDocument>>) {
         let level = &mut self.current;
         let filter = match &mut level.load {

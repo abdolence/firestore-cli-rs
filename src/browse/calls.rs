@@ -172,6 +172,12 @@ impl<T> Call<T> {
     }
 }
 
+impl<T> Drop for Call<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// A recursive delete the browser waits for, with the counts of documents it reports as it goes
 /// and the flag that stops it between two requests. Dropping it aborts the delete at once, even
 /// with a request in flight, whose deletes may still reach Firestore.
@@ -195,12 +201,6 @@ impl RecursiveCall {
         let outcome = recursive.call.outcome().await;
         *slot = None;
         Message::RecursivelyDeleted { outcome }
-    }
-}
-
-impl<T> Drop for Call<T> {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -359,6 +359,8 @@ mod tests {
         state::{Browser, Effect},
         write::{Change, Edit},
     };
+    #[cfg(feature = "ci-live")]
+    use crate::render::fixtures::string;
     use futures::FutureExt;
     use std::time::Duration;
 
@@ -481,10 +483,6 @@ mod tests {
     #[cfg(feature = "ci-live")]
     #[tokio::test]
     async fn a_write_over_a_document_changed_since_it_was_read_is_stale_and_writes_nothing() {
-        use crate::browse::fixtures::field_path;
-        use crate::browse::write::{Change, Edit};
-        use crate::render::fixtures::string;
-
         let (db, collection) = live_collection("stale").await;
         let name = format!("{}/{collection}/dune", db.get_documents_path());
         let dune = |title: &str| FirestoreDocument {
@@ -543,8 +541,6 @@ mod tests {
     #[cfg(feature = "ci-live")]
     #[tokio::test]
     async fn a_new_document_with_the_id_of_one_that_exists_writes_nothing() {
-        use crate::render::fixtures::string;
-
         let (db, collection) = live_collection("exists").await;
         let (mut browser, Effect::Query(query)) = Browser::open(
             collection.parse().expect("a collection path"),
@@ -602,8 +598,6 @@ mod tests {
     #[cfg(feature = "ci-live")]
     #[tokio::test]
     async fn a_write_over_a_document_deleted_since_it_was_read_is_stale_and_writes_nothing() {
-        use crate::render::fixtures::string;
-
         let (db, collection) = live_collection("deleted").await;
         let name = format!("{}/{collection}/dune", db.get_documents_path());
         let read = db
@@ -659,8 +653,6 @@ mod tests {
     #[cfg(feature = "ci-live")]
     #[tokio::test]
     async fn a_stale_field_delete_read_again_and_confirmed_deletes_that_field_alone() {
-        use crate::render::fixtures::string;
-
         let (db, collection) = live_collection("stale-then-written").await;
         let name = format!("{}/{collection}/dune", db.get_documents_path());
         let dune = |title: &str| FirestoreDocument {
@@ -747,8 +739,6 @@ mod tests {
     #[cfg(feature = "ci-live")]
     #[tokio::test]
     async fn a_create_a_replace_and_a_delete_write_what_their_confirmations_show() {
-        use crate::render::fixtures::string;
-
         let (db, collection) = live_collection("written").await;
         let name = format!("{}/{collection}/dune", db.get_documents_path());
         let (mut browser, Effect::Query(query)) = Browser::open(

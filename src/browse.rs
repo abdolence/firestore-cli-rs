@@ -570,12 +570,10 @@ mod tests {
     use crate::browse::fixtures::{
         books, browser_of, field_path, firestore_error, opened, save, stored, READ_AT,
     };
-    use crate::browse::state::Movement;
-    use crate::browse::state::Pane;
+    use crate::browse::state::{Movement, Pane};
     use crate::browse::tree::Listing;
     use crate::browse::write::{Change, Confirmation, Edit};
-    use crate::render::fixtures::DOCUMENTS_PATH;
-    use crate::render::fixtures::{document, draft, dune, value};
+    use crate::render::fixtures::{document, draft, dune, value, DOCUMENTS_PATH};
     use crossterm::event::{KeyCode, KeyModifiers};
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::FirestoreDocument;
