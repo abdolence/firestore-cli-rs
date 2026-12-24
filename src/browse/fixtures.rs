@@ -1,8 +1,9 @@
 //! Browsers, documents and paths for the browser's tests.
 
+use super::calls::DocumentsQuery;
 use super::editor::FilterHistory;
 use super::external::EditorOutcome;
-use super::state::{Browser, DocumentsQuery, Effect, Message, Movement};
+use super::state::{Browser, Effect, Message, Movement};
 use super::tree::{NodePath, Row};
 use super::FilterTail;
 use crate::errors::FsqError;

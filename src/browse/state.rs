@@ -1,10 +1,11 @@
+use super::calls::{DocumentWrite, DocumentsQuery};
 use super::editor::{FilterEditor, FilterHistory, LineEdit, LineEditor, Recall, ValueEditor};
 use super::external::{EditorFile, EditorOutcome, ExternalDraft};
 use super::new_field::{NewField, NewFieldStep};
 use super::tree::{Expansion, FieldParent, Fold, Listing, MaskPath, NodePath, Row, Tree};
 use super::write::{
-    Change, DocumentWrite, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome,
-    Stage, Step, WriteOutcome,
+    Change, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome, Stage, Step,
+    WriteOutcome,
 };
 use crate::collection_path::CollectionPath;
 use crate::connection::DatabaseId;
@@ -30,7 +31,7 @@ pub const BROWSE_DOCUMENT_LIMIT: usize = 100;
 /// reads the collection as it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterTail {
-    text: String,
+    pub(super) text: String,
     /// The `LIMIT` of the query this filter ends, `None` when it has none.
     limit: Option<Limit>,
     /// The field the documents are ordered by first, when the first key of the `ORDER BY` of the
@@ -129,33 +130,6 @@ impl From<&str> for FilterTail {
 impl Display for FilterTail {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
-    }
-}
-
-/// The query of the documents of one level.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DocumentsQuery {
-    pub collection: CollectionPath,
-    pub filter: FilterTail,
-}
-
-impl DocumentsQuery {
-    /// ``SELECT * FROM `<collection>` <filter>``, limited to [`BROWSE_DOCUMENT_LIMIT`] documents
-    /// when the filter sets no limit.
-    pub fn sql(&self) -> String {
-        let collection = self.collection.to_string().replace('`', "``");
-        let mut sql = format!("SELECT * FROM `{collection}`");
-        // The filter and the limit each start a line: an error in the filter then names the
-        // column of the filter as typed, and a comment that ends the filter cannot swallow the
-        // limit.
-        if !self.filter.is_empty() {
-            sql.push('\n');
-            sql.push_str(&self.filter.text);
-        }
-        if !self.filter.has_limit() {
-            sql.push_str(&format!("\nLIMIT {BROWSE_DOCUMENT_LIMIT}"));
-        }
-        sql
     }
 }
 
@@ -1493,13 +1467,6 @@ mod tests {
     use firestore::FirestoreWritePrecondition;
     use std::collections::HashMap;
 
-    fn books(filter: &str) -> DocumentsQuery {
-        DocumentsQuery {
-            collection: "books".parse().expect("a collection path"),
-            filter: FilterTail::from(filter),
-        }
-    }
-
     fn orders() -> FirestoreCollectionId {
         "orders".parse().expect("a collection ID")
     }
@@ -1554,55 +1521,6 @@ mod tests {
     fn open_orders(browser: &mut Browser) -> Option<Effect> {
         list_orders(browser);
         browser.update(Message::Expand)
-    }
-
-    #[test]
-    fn a_filter_without_a_limit_reads_the_first_hundred_documents() {
-        assert_eq!(books("").sql(), "SELECT * FROM `books`\nLIMIT 100");
-        assert_eq!(
-            books("WHERE note = 'no limit' -- or offset").sql(),
-            "SELECT * FROM `books`\nWHERE note = 'no limit' -- or offset\nLIMIT 100"
-        );
-        assert_eq!(
-            books("WHERE genre = 'sf' ORDER BY title limit 5").sql(),
-            "SELECT * FROM `books`\nWHERE genre = 'sf' ORDER BY title limit 5"
-        );
-        assert_eq!(
-            books("ORDER BY title OFFSET 10").sql(),
-            "SELECT * FROM `books`\nORDER BY title OFFSET 10\nLIMIT 100"
-        );
-    }
-
-    #[test]
-    fn a_field_named_limit_is_not_a_limit_of_the_query() {
-        for filter in ["WHERE quota.limit > 5", "WHERE limit > 5", "ORDER BY limit"] {
-            assert_eq!(
-                books(filter).sql(),
-                format!("SELECT * FROM `books`\n{filter}\nLIMIT 100")
-            );
-        }
-    }
-
-    #[test]
-    fn a_filter_ends_without_the_semicolon_that_ends_the_statement() {
-        assert_eq!(
-            books("WHERE genre = 'sf';").sql(),
-            "SELECT * FROM `books`\nWHERE genre = 'sf'\nLIMIT 100"
-        );
-        assert_eq!(
-            books("WHERE genre = 'sf' LIMIT 5 ;").sql(),
-            "SELECT * FROM `books`\nWHERE genre = 'sf' LIMIT 5"
-        );
-    }
-
-    #[test]
-    fn a_limit_inside_parentheses_is_not_the_limit_of_the_query() {
-        let filter = "WHERE EXISTS(SELECT * FROM subcollection('orders') LIMIT 1)";
-
-        assert_eq!(
-            books(filter).sql(),
-            format!("SELECT * FROM `books`\n{filter}\nLIMIT 100")
-        );
     }
 
     #[test]

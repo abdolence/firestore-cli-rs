@@ -1,3 +1,4 @@
+use super::calls::DocumentWrite;
 use super::editor::ValueEditor;
 use super::external::ExternalDraft;
 use super::tree::{MaskPath, NodePath};
@@ -465,14 +466,6 @@ fn map_value(fields: HashMap<String, Value>) -> Value {
     Value {
         value_type: Some(ValueType::MapValue(MapValue { fields })),
     }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct DocumentWrite {
-    /// The full resource name of the document.
-    pub document: String,
-    pub operation: WriteOperation,
-    pub precondition: FirestoreWritePrecondition,
 }
 
 #[derive(Debug, PartialEq)]

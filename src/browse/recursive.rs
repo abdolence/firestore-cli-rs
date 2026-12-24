@@ -3,7 +3,7 @@
 //! itself goes last, alone, with the update time it was read with, so that a delete stopped
 //! between two requests leaves no document under one it deleted.
 
-use super::read_document;
+use super::calls::read_document;
 use super::write::{Halt, PartialDelete, RecursiveDelete, RecursiveOutcome};
 use crate::errors::{DeleteRefused, FsqError, FsqResult};
 use crate::import::WRITES_PER_BATCH;
