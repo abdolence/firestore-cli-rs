@@ -1,5 +1,7 @@
-//! Documents for the rendering tests, holding a value of every type Firestore stores.
+//! The view and the documents of the rendering tests, the documents holding a value of every type
+//! Firestore stores.
 
+use super::{ExpandedMode, OutputFormat, Theme, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
 use firestore::gcloud_sdk::google::r#type::LatLng;
@@ -8,6 +10,17 @@ use firestore::FirestoreDocument;
 use std::collections::HashMap;
 
 pub const DOCUMENTS_PATH: &str = "projects/latestbit/databases/books-db/documents";
+
+/// The view of a table written to a pipe, so of no width.
+pub fn table_view(theme: &Theme) -> View<'_> {
+    View {
+        theme,
+        format: OutputFormat::Table,
+        expanded: ExpandedMode::Off,
+        width: None,
+        documents_path: DOCUMENTS_PATH,
+    }
+}
 
 pub fn value(value_type: ValueType) -> Value {
     Value {

@@ -289,8 +289,8 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::fixtures::{document, string, value, DOCUMENTS_PATH};
-    use crate::render::{ExpandedMode, Theme};
+    use crate::render::fixtures::{document, string, table_view, value, DOCUMENTS_PATH};
+    use crate::render::Theme;
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::MapValue;
     use firestore::{
@@ -491,12 +491,10 @@ mod tests {
 
         let grid = Grid::from_documents(vec![row], &ResultShape::from(&statement).column_order);
 
+        let theme = Theme::new(false);
         let view = View {
-            theme: &Theme::new(false),
             format: OutputFormat::Jsonl,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: DOCUMENTS_PATH,
+            ..table_view(&theme)
         };
         assert_eq!(
             view.grid(&grid),

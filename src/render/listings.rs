@@ -138,7 +138,8 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{ExpandedMode, OutputFormat, Theme, View};
+    use crate::render::fixtures::table_view;
+    use crate::render::Theme;
     use firestore::{
         FirestoreCompositeIndex, FirestoreDatabaseEdition, FirestoreDatabaseType,
         FirestoreIndexDensity, FirestoreIndexField, FirestoreIndexFieldMode,
@@ -147,14 +148,7 @@ mod tests {
     };
 
     fn table(grid: &Grid) -> String {
-        View {
-            theme: &Theme::new(false),
-            format: OutputFormat::Table,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: "",
-        }
-        .grid(grid)
+        table_view(&Theme::new(false)).grid(grid)
     }
 
     #[test]

@@ -235,7 +235,8 @@ impl From<&IndexChanges> for Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{ExpandedMode, OutputFormat, Theme, View};
+    use crate::render::fixtures::table_view;
+    use crate::render::Theme;
     use firestore::{
         FirestoreCompositeIndex, FirestoreExplicitFieldOverride, FirestoreFieldOverride,
         FirestoreFieldOverrideOutcome, FirestoreFieldOverrideTarget, FirestoreIndexDeletesWithheld,
@@ -284,14 +285,7 @@ mod tests {
     }
 
     fn table(changes: &IndexChanges) -> String {
-        View {
-            theme: &Theme::new(false),
-            format: OutputFormat::Table,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: "",
-        }
-        .grid(&Grid::from(changes))
+        table_view(&Theme::new(false)).grid(&Grid::from(changes))
     }
 
     #[test]

@@ -40,17 +40,11 @@ impl std::fmt::Display for DurationText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{counted, ExecutionStats, ExpandedMode, Theme};
+    use crate::render::fixtures::table_view;
+    use crate::render::{counted, ExecutionStats, Theme};
 
     fn footer_text(footer: Footer) -> String {
-        View {
-            theme: &Theme::new(false),
-            format: OutputFormat::Table,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: "",
-        }
-        .footer(&footer)
+        table_view(&Theme::new(false)).footer(&footer)
     }
 
     #[test]

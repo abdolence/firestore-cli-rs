@@ -127,7 +127,7 @@ impl View<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::fixtures::{document, string, value, vector, DOCUMENTS_PATH};
+    use crate::render::fixtures::{document, string, table_view, value, vector};
     use crate::render::Theme;
     use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
     use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
@@ -135,11 +135,9 @@ mod tests {
 
     fn view(theme: &Theme, width: Option<usize>) -> View<'_> {
         View {
-            theme,
-            format: OutputFormat::Table,
             expanded: ExpandedMode::Full,
             width,
-            documents_path: DOCUMENTS_PATH,
+            ..table_view(theme)
         }
     }
 

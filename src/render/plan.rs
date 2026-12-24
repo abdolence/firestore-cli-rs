@@ -167,7 +167,8 @@ impl Display for ExecutionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{ExpandedMode, OutputFormat, Theme};
+    use crate::render::fixtures::table_view;
+    use crate::render::Theme;
 
     /// `EXPLAIN SELECT title FROM books WHERE pages > 10`, which no index serves.
     const TABLE_SCAN_PLAN: &str = r#"Tree:
@@ -227,14 +228,7 @@ Tree:
 "#;
 
     fn rendered(text: &str, colour: bool) -> String {
-        View {
-            theme: &Theme::new(colour),
-            format: OutputFormat::Table,
-            expanded: ExpandedMode::Off,
-            width: None,
-            documents_path: "",
-        }
-        .plan(&QueryPlan::new(text.to_string()))
+        table_view(&Theme::new(colour)).plan(&QueryPlan::new(text.to_string()))
     }
 
     #[test]
