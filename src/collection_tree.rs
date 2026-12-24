@@ -1,6 +1,6 @@
 use crate::describe::{CollectionPath, SampleSize};
 use crate::errors::FsqResult;
-use crate::render::{Cell, Grid, Sample};
+use crate::render::{Cell, Grid};
 use crate::walk::{Walk, COLLECTION_ID_CALLS_IN_FLIGHT};
 use firestore::{FirestoreCollectionId, FirestoreDb};
 use futures::{StreamExt, TryStreamExt};
@@ -186,10 +186,8 @@ impl CollectionTree {
 
     /// The sample every collection above the last level was walked with; none when the depth
     /// is 1 and nothing was sampled.
-    pub fn sample(&self) -> Option<Sample> {
-        (self.target.depth.levels() > 1).then(|| Sample {
-            documents: self.target.sample.documents() as usize,
-        })
+    pub fn sample(&self) -> Option<SampleSize> {
+        (self.target.depth.levels() > 1).then_some(self.target.sample)
     }
 
     /// One row per collection, level by level.

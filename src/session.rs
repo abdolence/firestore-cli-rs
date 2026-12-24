@@ -11,8 +11,7 @@ use crate::describe::{DescribeTarget, Description};
 use crate::errors::{FsqError, FsqResult};
 use crate::meta::{meta_help, MetaCommand, Switch};
 use crate::render::{
-    counted, ExpandedMode, Footer, FooterNote, Grid, Output, OutputFormat, Sample, Theme, View,
-    NAME_COLUMN,
+    counted, ExpandedMode, Footer, Grid, Output, OutputFormat, Theme, View, NAME_COLUMN,
 };
 use crate::script::{Input, Script};
 use crate::walk::Walk;
@@ -222,7 +221,10 @@ impl Session {
         let footer = Footer {
             counted: counted(grid.len(), "field path", "field paths"),
             elapsed: started.elapsed(),
-            notes: vec![FooterNote::Sampled(Sample { documents })],
+            notes: vec![format!(
+                "from a sample of {}",
+                counted(documents, "document", "documents")
+            )],
         };
         self.print_grids(&[("", &grid)], &footer)
     }
@@ -289,7 +291,10 @@ impl Session {
             counted: counted(grid.len(), "collection", "collections"),
             elapsed: started.elapsed(),
             notes: sample
-                .map(FooterNote::SampledPerCollection)
+                .map(|sample| {
+                    let documents = counted(sample.documents(), "doc", "docs");
+                    format!("sampled {documents} per collection")
+                })
                 .into_iter()
                 .collect(),
         };
