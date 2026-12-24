@@ -6,7 +6,8 @@ use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::FirestoreDocument;
 use std::collections::BTreeSet;
 
-/// The column a document's name is shown under, as SQL selects it.
+/// The column a document's name is shown under, as SQL selects it, and its key in the text of a
+/// document that the browser edits.
 pub const NAME_COLUMN: &str = "__name__";
 
 #[derive(Debug, Clone, PartialEq)]

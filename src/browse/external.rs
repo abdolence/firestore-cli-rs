@@ -9,7 +9,7 @@ use crate::collection_path::CollectionPath;
 use crate::errors::{
     EditorFailed, FileAccess, FsqError, FsqResult, InvalidEditedText, UnclosedQuote,
 };
-use crate::render::View;
+use crate::render::{View, NAME_COLUMN};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{FirestoreDb, FirestoreDocument};
@@ -17,8 +17,6 @@ use std::io::Write;
 use std::process::Command;
 use tempfile::TempPath;
 use uuid::Uuid;
-
-const DOCUMENT_NAME_KEY: &str = "__name__";
 
 /// A field or a whole document in the external editor, with the text the editor saved last,
 /// which it opens with again.
@@ -235,7 +233,7 @@ impl ExternalDraft {
     ) -> Result<Change, InvalidEditedText> {
         let mut json = serde_json::from_str(&self.text).map_err(InvalidEditedText::NotJson)?;
         if let serde_json::Value::Object(object) = &mut json {
-            let named = match object.get(DOCUMENT_NAME_KEY) {
+            let named = match object.get(NAME_COLUMN) {
                 None => Some(id),
                 Some(serde_json::Value::String(name)) => {
                     Some(self.new_document_id(collection, name)?.unwrap_or(id))
@@ -244,7 +242,7 @@ impl ExternalDraft {
             };
             if let Some(named) = named {
                 let name = format!("{}/{collection}/{named}", self.documents_path);
-                object.insert(DOCUMENT_NAME_KEY.to_string(), name.into());
+                object.insert(NAME_COLUMN.to_string(), name.into());
             }
         }
         let document = FirestoreDb::deserialize_doc_from_json(&self.documents_path, json)
