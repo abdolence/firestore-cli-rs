@@ -20,9 +20,9 @@ mod state;
 mod tree;
 mod write;
 
+use crate::collection_path::CollectionPath;
 use crate::connection::{Connection, DatabaseId, MissingDatabase, ProjectId};
 use crate::databases::DatabaseListing;
-use crate::describe::CollectionPath;
 use crate::errors::{is_existing_document, is_failed_precondition, FsqError, FsqResult};
 use crate::render::ANIMATION_TICK;
 use crate::walk::Walk;

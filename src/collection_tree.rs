@@ -1,4 +1,5 @@
-use crate::describe::{CollectionPath, SampleSize};
+use crate::collection_path::CollectionPath;
+use crate::describe::SampleSize;
 use crate::errors::FsqResult;
 use crate::render::{Cell, Grid};
 use crate::walk::{Walk, COLLECTION_ID_CALLS_IN_FLIGHT};

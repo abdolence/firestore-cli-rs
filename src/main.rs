@@ -1,6 +1,7 @@
 mod args;
 mod browse;
 mod codegen;
+mod collection_path;
 mod collection_tree;
 mod connection;
 mod databases;

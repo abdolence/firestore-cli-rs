@@ -5,7 +5,7 @@ use super::hex::{hex_lines, HexDump, HEX_BYTES_PER_LINE};
 use super::state::EditorChoice;
 use super::tree::MaskPath;
 use super::write::Change;
-use crate::describe::CollectionPath;
+use crate::collection_path::CollectionPath;
 use crate::errors::{
     EditorFailed, FileAccess, FsqError, FsqResult, InvalidEditedText, UnclosedQuote,
 };

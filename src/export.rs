@@ -1,5 +1,5 @@
+use crate::collection_path::CollectionPath;
 use crate::connection::Connection;
-use crate::describe::CollectionPath;
 use crate::errors::{FileAccess, FsqError, FsqResult, InvalidCollectionPath};
 use crate::render::{animated, counted, Output};
 use crate::walk::{DocumentStream, Walk};

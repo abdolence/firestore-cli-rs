@@ -6,9 +6,9 @@ use super::write::{
     Change, DocumentWrite, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome,
     Step, WriteOutcome,
 };
+use crate::collection_path::CollectionPath;
 use crate::connection::DatabaseId;
 use crate::databases::DatabaseListing;
-use crate::describe::CollectionPath;
 use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
