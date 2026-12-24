@@ -4,7 +4,7 @@ use super::new_field::{NewField, NewFieldStep};
 use super::tree::{Expansion, FieldParent, Fold, Listing, MaskPath, NodePath, Row, Tree};
 use super::write::{
     Change, DocumentWrite, Draft, Edit, Halt, PartialDelete, RecursiveDelete, RecursiveOutcome,
-    Step, WriteOutcome,
+    Stage, Step, WriteOutcome,
 };
 use crate::connection::DatabaseId;
 use crate::databases::DatabaseListing;
@@ -20,6 +20,7 @@ use sqlparser::parser::Parser;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
+use std::time::Instant;
 
 /// How many documents a level shows when its filter has no `LIMIT` of its own.
 pub const BROWSE_DOCUMENT_LIMIT: usize = 100;
@@ -131,21 +132,9 @@ impl Display for FilterTail {
     }
 }
 
-/// Names one Firestore call of the browser, so that an answer that arrives after the browser
-/// stopped waiting for it is told apart from the one it waits for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RequestId(u64);
-
-impl RequestId {
-    pub fn following(self) -> Self {
-        Self(self.0 + 1)
-    }
-}
-
 /// The query of the documents of one level.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DocumentsQuery {
-    pub request: RequestId,
     pub collection: CollectionPath,
     pub filter: FilterTail,
 }
@@ -174,7 +163,7 @@ impl DocumentsQuery {
 pub enum Load {
     Done,
     Pending {
-        request: RequestId,
+        since: Instant,
         filter: FilterTail,
     },
     /// Ctrl-C stopped the query of `filter`, and the documents before it stay.
@@ -208,9 +197,9 @@ pub struct Level {
 
 impl Level {
     /// A level that has read nothing yet, so that it names the filter it is reading with.
-    fn loading(path: CollectionPath, filter: FilterTail, request: RequestId) -> Self {
+    fn loading(path: CollectionPath, filter: FilterTail) -> Self {
         let pending = Load::Pending {
-            request,
+            since: Instant::now(),
             filter: filter.clone(),
         };
         Self {
@@ -307,9 +296,8 @@ impl Level {
         }
     }
 
-    fn query(&self, request: RequestId, filter: FilterTail) -> DocumentsQuery {
+    fn query(&self, filter: FilterTail) -> DocumentsQuery {
         DocumentsQuery {
-            request,
             collection: self.path.clone(),
             filter,
         }
@@ -552,42 +540,33 @@ pub enum Message {
     Interrupt,
     Quit,
     DocumentsLoaded {
-        request: RequestId,
         outcome: FsqResult<Vec<FirestoreDocument>>,
     },
     /// The collections under a document, or under the root of the database.
     CollectionsListed {
-        request: RequestId,
         outcome: FsqResult<Vec<FirestoreCollectionId>>,
     },
     /// The databases of the project, listed.
     DatabasesListed {
-        request: RequestId,
         outcome: FsqResult<DatabaseListing>,
     },
-    /// Why the client for the database `request` asked to open could not be made.
+    /// Why the client for the database asked for could not be made.
     DatabaseNotOpened {
-        request: RequestId,
         error: FsqError,
     },
     Written {
-        request: RequestId,
         outcome: FsqResult<WriteOutcome>,
     },
-    /// The count of documents the recursive delete `request` has deleted so far.
+    /// The count of documents the recursive delete has deleted so far.
     RecursiveProgress {
-        request: RequestId,
         deleted: usize,
     },
-    /// How the recursive delete `request` ended. A failure is of the call, which ended without
-    /// an answer.
+    /// How the recursive delete ended. A failure is of the call, which ended without an answer.
     RecursivelyDeleted {
-        request: RequestId,
         outcome: FsqResult<RecursiveOutcome>,
     },
     /// The document read again, `None` when it no longer exists.
     DocumentRead {
-        request: RequestId,
         outcome: FsqResult<Option<FirestoreDocument>>,
     },
 }
@@ -602,28 +581,21 @@ pub enum Effect {
     OpenEditor(EditorFile),
     /// Reads `document`, a full resource name, again.
     ReadDocument {
-        request: RequestId,
         document: String,
     },
     /// Lists the collections under `document`, a full resource name.
     ListSubcollections {
-        request: RequestId,
         document: String,
     },
     /// Lists the collections under the root of the database.
-    ListRootCollections {
-        request: RequestId,
-    },
+    ListRootCollections,
     /// Opens the collection chosen from the list of the root collections.
     OpenCollection(CollectionPath),
     /// Lists the databases of the project, which the answer [`Message::DatabasesListed`] carries.
-    ListDatabases {
-        request: RequestId,
-    },
+    ListDatabases,
     /// Opens the database chosen from the list of the databases, which answers with the list of
     /// its collections, or with [`Message::DatabaseNotOpened`].
     OpenDatabase {
-        request: RequestId,
         database: DatabaseId,
     },
     /// Leaves the list of the root collections for the list of the databases, which stops every
@@ -661,7 +633,6 @@ pub struct Browser {
     popup: Option<Popup>,
     history: FilterHistory,
     documents_path: String,
-    last_request: RequestId,
 }
 
 impl Browser {
@@ -673,9 +644,8 @@ impl Browser {
         documents_path: &str,
         history: FilterHistory,
     ) -> (Self, Effect) {
-        let request = RequestId::default().following();
-        let current = Level::loading(collection, filter, request);
-        let query = current.query(request, current.filter.clone());
+        let current = Level::loading(collection, filter);
+        let query = current.query(current.filter.clone());
         let browser = Self {
             current,
             parents: Vec::new(),
@@ -686,7 +656,6 @@ impl Browser {
             popup: None,
             history,
             documents_path: documents_path.to_string(),
-            last_request: request,
         };
         (browser, Effect::Query(query))
     }
@@ -780,29 +749,22 @@ impl Browser {
                     self.edit = None;
                 }
             }
-            Message::Written { request, outcome } => return self.written(request, outcome),
-            Message::RecursiveProgress { request, deleted } => {
-                self.recursive_progress(request, deleted)
+            Message::Written { outcome } => return self.written(outcome),
+            Message::RecursiveProgress { deleted } => {
+                if let Some(edit) = &mut self.edit {
+                    edit.count_deleted(deleted);
+                }
             }
-            Message::RecursivelyDeleted { request, outcome } => {
-                return self.recursively_deleted(request, outcome)
-            }
-            Message::DocumentRead { request, outcome } => self.document_read(request, outcome),
+            Message::RecursivelyDeleted { outcome } => return self.recursively_deleted(outcome),
+            Message::DocumentRead { outcome } => self.document_read(outcome),
             Message::Interrupt => return self.interrupt(),
             Message::Quit => return Some(Effect::Quit),
-            Message::DocumentsLoaded { request, outcome } => self.loaded(request, outcome),
-            Message::CollectionsListed { request, outcome } => {
-                self.current.tree.listed(request, outcome)
-            }
+            Message::DocumentsLoaded { outcome } => self.loaded(outcome),
+            Message::CollectionsListed { outcome } => self.current.tree.listed(outcome),
             // Only the list of the databases asks for these.
             Message::DatabasesListed { .. } | Message::DatabaseNotOpened { .. } => {}
         }
         None
-    }
-
-    fn next_request(&mut self) -> RequestId {
-        self.last_request = self.last_request.following();
-        self.last_request
     }
 
     fn move_cursor(&mut self, movement: Movement) {
@@ -877,9 +839,8 @@ impl Browser {
     fn expanded(&mut self, expansion: Expansion, document: String) -> Effect {
         match expansion {
             Expansion::ListSubcollections => {
-                let request = self.next_request();
-                self.current.tree.listing_started(request);
-                Effect::ListSubcollections { request, document }
+                self.current.tree.listing_started();
+                Effect::ListSubcollections { document }
             }
             Expansion::OpenSubcollection(collection_id) => {
                 let parent = FirestoreDb::relative_document_name(&self.documents_path, &document);
@@ -892,9 +853,8 @@ impl Browser {
     /// Goes down into the collection at `path`. The query of the level it leaves, if one is
     /// pending, gives way to the query of the new level.
     fn go_down(&mut self, path: CollectionPath) -> Effect {
-        let request = self.next_request();
-        let level = Level::loading(path, FilterTail::default(), request);
-        let query = level.query(request, FilterTail::default());
+        let level = Level::loading(path, FilterTail::default());
+        let query = level.query(FilterTail::default());
         self.current.stop_waiting();
         self.parents
             .push(std::mem::replace(&mut self.current, level));
@@ -950,10 +910,12 @@ impl Browser {
 
     /// Reads the documents of the current level with `filter`.
     fn read(&mut self, filter: FilterTail) -> Effect {
-        let request = self.next_request();
         let level = &mut self.current;
-        let query = level.query(request, filter.clone());
-        level.load = Load::Pending { request, filter };
+        let query = level.query(filter.clone());
+        level.load = Load::Pending {
+            since: Instant::now(),
+            filter,
+        };
         Effect::Query(query)
     }
 
@@ -1046,12 +1008,8 @@ impl Browser {
         if !deletes_document || listed {
             return None;
         }
-        let request = self.next_request();
-        self.current.tree.listing_started(request);
-        Some(Effect::ListSubcollections {
-            request,
-            document: name,
-        })
+        self.current.tree.listing_started();
+        Some(Effect::ListSubcollections { document: name })
     }
 
     /// Opens the external editor on a new document of the current collection, with no fields or
@@ -1089,18 +1047,16 @@ impl Browser {
         if self.waits_for_listing() {
             return None;
         }
-        let request = self.next_request();
-        self.edit.as_mut()?.write(request).map(Effect::Write)
+        self.edit.as_mut()?.write().map(Effect::Write)
     }
 
     fn confirm_recursive(&mut self) -> Option<Effect> {
         if !self.offers_recursive_delete() {
             return None;
         }
-        let request = self.next_request();
         self.edit
             .as_mut()?
-            .delete_recursively(request)
+            .delete_recursively()
             .map(Effect::DeleteRecursively)
     }
 
@@ -1119,27 +1075,14 @@ impl Browser {
                 .is_some_and(|edit| edit.deletes_document() && edit.can_write())
     }
 
-    fn recursive_progress(&mut self, request: RequestId, deleted: usize) {
-        if let Some(edit) = self.edit.as_mut().filter(|edit| edit.waits_for(request)) {
-            edit.count_deleted(deleted);
-        }
-    }
-
-    /// Takes how the recursive delete `request` ended, unless the edit stopped waiting for it. A
+    /// Takes how the recursive delete ended, unless the edit stopped waiting for it. A
     /// document that went leaves the level as a deleted one does. One found changed before
     /// anything was deleted is read again, as after a stale write. One that stays otherwise keeps
     /// the confirmation open on how far the delete got, and its subcollections are listed again
     /// when next asked for, since the delete changed them.
-    fn recursively_deleted(
-        &mut self,
-        request: RequestId,
-        outcome: FsqResult<RecursiveOutcome>,
-    ) -> Option<Effect> {
-        if !self
-            .edit
-            .as_ref()
-            .is_some_and(|edit| edit.waits_for(request))
-        {
+    fn recursively_deleted(&mut self, outcome: FsqResult<RecursiveOutcome>) -> Option<Effect> {
+        let stage = self.edit.as_ref().and_then(Edit::stage);
+        if !matches!(stage, Some(Stage::DeletingRecursively(_))) {
             return None;
         }
         let partial = match outcome {
@@ -1162,11 +1105,10 @@ impl Browser {
 
     /// Reads the document of the edit again, after a write found it other than it was read.
     fn read_edited_again(&mut self) -> Option<Effect> {
-        let request = self.next_request();
         let edit = self.edit.as_mut()?;
         let document = edit.document()?.to_string();
-        edit.wait_for_read(request);
-        Some(Effect::ReadDocument { request, document })
+        edit.wait_for_read();
+        Some(Effect::ReadDocument { document })
     }
 
     /// Whether the delete of a document being confirmed waits for the listing of its
@@ -1175,16 +1117,13 @@ impl Browser {
         self.edit.as_ref().is_some_and(Edit::deletes_document) && self.current.tree.is_listing()
     }
 
-    /// Takes the answer to the write `request`, unless the edit stopped waiting for it. A
+    /// Takes the answer to the write, unless the edit stopped waiting for it. A
     /// document written or deleted ends the edit, and the level shows it as Firestore returned
     /// it, without reading the documents again: in place, or as a new document under the cursor
     /// when it was written where none was. A stale write reads the document again.
-    fn written(&mut self, request: RequestId, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
-        if !self
-            .edit
-            .as_ref()
-            .is_some_and(|edit| edit.waits_for(request))
-        {
+    fn written(&mut self, outcome: FsqResult<WriteOutcome>) -> Option<Effect> {
+        let stage = self.edit.as_ref().and_then(Edit::stage);
+        if !matches!(stage, Some(Stage::Writing)) {
             return None;
         }
         match outcome {
@@ -1211,8 +1150,9 @@ impl Browser {
     /// exists, and the edit shows its change over it. For a new document found under its name,
     /// one that holds the fields of the create is the create written, and any other waits for
     /// `e` to give the new one another name.
-    fn document_read(&mut self, request: RequestId, outcome: FsqResult<Option<FirestoreDocument>>) {
-        let Some(edit) = self.edit.as_mut().filter(|edit| edit.waits_for(request)) else {
+    fn document_read(&mut self, outcome: FsqResult<Option<FirestoreDocument>>) {
+        let reading = |edit: &&mut Edit| matches!(edit.stage(), Some(Stage::Reading));
+        let Some(edit) = self.edit.as_mut().filter(reading) else {
             return;
         };
         match outcome {
@@ -1236,7 +1176,7 @@ impl Browser {
         }
     }
 
-    /// Keeps the answer to the query `request`, unless the browser stopped waiting for it. A
+    /// Keeps the answer to the query, unless the browser stopped waiting for it. A
     /// filter that fails opens in the editor to be fixed, unless the editor is open already with
     /// what the user is typing. The first read without a filter, and a read again with the
     /// filter of the documents on show, such as a reload, fail for a reason the filter cannot
@@ -1244,14 +1184,13 @@ impl Browser {
     /// with keep the selected document and its tree, while it is among them. The popup of a value
     /// closes, since its keys act on the row under the cursor, which the documents read may have
     /// moved or changed.
-    fn loaded(&mut self, request: RequestId, outcome: FsqResult<Vec<FirestoreDocument>>) {
+    fn loaded(&mut self, outcome: FsqResult<Vec<FirestoreDocument>>) {
         let level = &mut self.current;
-        if !matches!(&level.load, Load::Pending { request: pending, .. } if *pending == request) {
-            return;
-        }
-        let Load::Pending { filter, .. } = std::mem::replace(&mut level.load, Load::Done) else {
-            return;
+        let filter = match &mut level.load {
+            Load::Pending { filter, .. } => std::mem::take(filter),
+            Load::Done | Load::Stopped { .. } | Load::Failed { .. } => return,
         };
+        level.load = Load::Done;
         match outcome {
             Ok(documents) => {
                 let kept = level
@@ -1561,7 +1500,6 @@ mod tests {
 
     fn books(filter: &str) -> DocumentsQuery {
         DocumentsQuery {
-            request: RequestId::default(),
             collection: "books".parse().expect("a collection path"),
             filter: FilterTail::from(filter),
         }
@@ -1603,20 +1541,23 @@ mod tests {
             .and_then(|document| document.name.rsplit('/').next())
     }
 
-    /// Selects `dune`, lists its subcollections as `orders`, and opens `orders`.
-    fn open_orders(browser: &mut Browser) -> Option<Effect> {
+    /// Selects `dune`, lists its subcollections as `orders`, and puts the cursor on `orders`.
+    fn list_orders(browser: &mut Browser) {
         browser.update(Message::Move(Movement::Down(1)));
         browser.update(Message::Expand);
         browser.update(Message::Move(Movement::Last));
-        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Expand)
-        else {
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Expand) else {
             panic!("no listing")
         };
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Ok(vec![orders()]),
         });
         browser.update(Message::Move(Movement::Last));
+    }
+
+    /// Selects `dune`, lists its subcollections as `orders`, and opens `orders`.
+    fn open_orders(browser: &mut Browser) -> Option<Effect> {
+        list_orders(browser);
         browser.update(Message::Expand)
     }
 
@@ -1693,6 +1634,67 @@ mod tests {
     }
 
     #[test]
+    fn going_down_stops_the_query_of_the_level_it_leaves_and_it_stays_stopped() {
+        let mut browser = browser();
+        list_orders(&mut browser);
+        query_of(browser.update(Message::Reload));
+        query_of(browser.update(Message::Expand));
+
+        let back = browser.update(Message::Back);
+        browser.update(Message::DocumentsLoaded {
+            outcome: Ok(Vec::new()),
+        });
+
+        assert_eq!(back, Some(Effect::Cancel));
+        assert_eq!(browser.level().path().to_string(), "books");
+        assert!(matches!(browser.level().load(), Load::Stopped { .. }));
+        assert_eq!(browser.level().documents().map(<[_]>::len), Some(2));
+    }
+
+    #[test]
+    fn nothing_under_a_document_opens_while_its_subcollections_are_listed() {
+        let mut browser = browser();
+        browser.update(Message::Expand);
+        browser.update(Message::Move(Movement::Last));
+        let listing = browser.update(Message::Expand);
+        browser.update(Message::Move(Movement::Last));
+        let again = browser.update(Message::Expand);
+
+        assert!(matches!(listing, Some(Effect::ListSubcollections { .. })));
+        assert_eq!(again, None);
+        assert_eq!(browser.level().path().to_string(), "books");
+        assert!(browser.is_waiting());
+    }
+
+    #[test]
+    fn a_listing_is_dropped_once_the_cursor_moves_to_another_document() {
+        let mut browser = browser();
+        browser.update(Message::Expand);
+        browser.update(Message::Move(Movement::Last));
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Expand) else {
+            panic!("no listing")
+        };
+        browser.update(Message::SwitchPane);
+        browser.update(Message::Move(Movement::Down(1)));
+        browser.update(Message::CollectionsListed {
+            outcome: Ok(vec![orders()]),
+        });
+
+        assert!(!browser.is_waiting());
+        assert!(matches!(
+            browser.level().tree().listing(),
+            Listing::NotListed
+        ));
+        browser.update(Message::SwitchPane);
+        browser.update(Message::Move(Movement::Last));
+        let Some(Effect::ListSubcollections { document, .. }) = browser.update(Message::Expand)
+        else {
+            panic!("no listing")
+        };
+        assert_eq!(document, dune().name);
+    }
+
+    #[test]
     fn going_back_from_a_root_collection_asks_for_the_list_of_collections() {
         let mut browser = browser();
 
@@ -1737,9 +1739,8 @@ mod tests {
     fn a_failed_filter_keeps_the_documents_and_reopens_in_the_editor_until_it_answers() {
         let mut browser = browser();
 
-        let failing = run_filter(&mut browser, "WHERE pagez > 100");
+        run_filter(&mut browser, "WHERE pagez > 100");
         browser.update(Message::DocumentsLoaded {
-            request: failing.request,
             outcome: Err(FsqError::NoProject),
         });
 
@@ -1756,9 +1757,8 @@ mod tests {
         browser.update(Message::CancelFilter);
         browser.update(Message::EditFilter);
         assert_eq!(edited_text(&browser), Some("WHERE pagez > 100"));
-        let query = query_of(browser.update(Message::RunFilter));
+        query_of(browser.update(Message::RunFilter));
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(vec![dune()]),
         });
         assert_eq!(
@@ -1769,22 +1769,19 @@ mod tests {
 
     #[test]
     fn a_first_read_with_a_filter_that_fails_opens_it_in_the_editor_and_one_without_does_not() {
-        let (mut filtered, first) = opened("books", "WHERE pagez > 100");
+        let (mut filtered, _) = opened("books", "WHERE pagez > 100");
         filtered.update(Message::DocumentsLoaded {
-            request: first.request,
             outcome: Err(FsqError::NoProject),
         });
         assert_eq!(edited_text(&filtered), Some("WHERE pagez > 100"));
-        let again = query_of(filtered.update(Message::RunFilter));
+        query_of(filtered.update(Message::RunFilter));
         filtered.update(Message::DocumentsLoaded {
-            request: again.request,
             outcome: Err(FsqError::NoProject),
         });
         assert_eq!(edited_text(&filtered), Some("WHERE pagez > 100"));
 
-        let (mut unfiltered, first) = opened("books", "");
+        let (mut unfiltered, _) = opened("books", "");
         unfiltered.update(Message::DocumentsLoaded {
-            request: first.request,
             outcome: Err(FsqError::NoProject),
         });
         assert_eq!(unfiltered.mode(), Mode::Panes);
@@ -1793,12 +1790,11 @@ mod tests {
     #[test]
     fn a_failure_leaves_a_filter_being_typed_as_it_is() {
         let mut browser = browser();
-        let query = run_filter(&mut browser, "WHERE pagez > 100");
+        run_filter(&mut browser, "WHERE pagez > 100");
         browser.update(Message::EditFilter);
         browser.update(Message::Edit(LineEdit::DeleteWordBefore));
 
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Err(FsqError::NoProject),
         });
 
@@ -1808,11 +1804,10 @@ mod tests {
     #[test]
     fn a_stopped_query_drops_its_late_answer_and_reopens_with_slash() {
         let mut browser = browser();
-        let query = run_filter(&mut browser, "WHERE pages > 100");
+        run_filter(&mut browser, "WHERE pages > 100");
 
         assert_eq!(browser.update(Message::Interrupt), Some(Effect::Cancel));
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(Vec::new()),
         });
 
@@ -1854,9 +1849,8 @@ mod tests {
 
     #[test]
     fn a_failed_first_read_keeps_its_error_when_ctrl_c_closes_the_filter_editor() {
-        let (mut browser, first) = opened("books", "WHERE pagez > 100");
+        let (mut browser, _) = opened("books", "WHERE pagez > 100");
         browser.update(Message::DocumentsLoaded {
-            request: first.request,
             outcome: Err(FsqError::NoProject),
         });
 
@@ -1978,9 +1972,8 @@ mod tests {
         let mut browser = browser_of("books", "", vec![dune(), dune_messiah()]);
         on_city(&mut browser);
 
-        let query = run_filter(&mut browser, "WHERE pages > 100");
+        run_filter(&mut browser, "WHERE pages > 100");
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(vec![dune(), dune_messiah()]),
         });
 
@@ -1993,11 +1986,8 @@ mod tests {
         browser.update(Message::EditFilter);
         browser.update(Message::Edit(LineEdit::DeleteToStart));
         browser.update(Message::Paste(filter.to_string()));
-        let query = query_of(browser.update(Message::RunFilter));
-        browser.update(Message::DocumentsLoaded {
-            request: query.request,
-            outcome,
-        });
+        query_of(browser.update(Message::RunFilter));
+        browser.update(Message::DocumentsLoaded { outcome });
     }
 
     /// The text of the editor after each of `recalls`.
@@ -2097,12 +2087,11 @@ mod tests {
     #[test]
     fn a_query_answer_closes_the_popup_of_a_value() {
         let mut browser = on_field(&["pages"]);
-        let query = run_filter(&mut browser, "WHERE pages > 100");
+        run_filter(&mut browser, "WHERE pages > 100");
         browser.update(Message::Open);
         let opened = browser.mode();
 
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Ok(vec![stored(draft(), READ_AT), stored(dune(), READ_AT)]),
         });
 
@@ -2220,6 +2209,43 @@ mod tests {
     }
 
     #[test]
+    fn a_write_or_a_read_again_that_ctrl_c_stops_drops_its_late_answer() {
+        let mut browser = on_field(&["title"]);
+        edit_value(&mut browser, "Dune Messiah");
+        let stage = |browser: &Browser| match browser
+            .edit()
+            .and_then(Edit::confirmation)
+            .map(Confirmation::stage)
+        {
+            Some(Stage::Asking(note)) => *note,
+            other => panic!("not asking: {other:?}"),
+        };
+
+        write_of(browser.update(Message::Confirm));
+        browser.update(Message::Interrupt);
+        browser.update(Message::Written {
+            outcome: Ok(WriteOutcome::Deleted),
+        });
+        assert_eq!(stage(&browser), Some(Note::WriteStopped));
+
+        write_of(browser.update(Message::Confirm));
+        let reread = browser.update(Message::Written {
+            outcome: Ok(WriteOutcome::Stale),
+        });
+        let Some(Effect::ReadDocument { .. }) = reread else {
+            panic!("no read: {reread:?}")
+        };
+        browser.update(Message::Interrupt);
+        browser.update(Message::DocumentRead { outcome: Ok(None) });
+
+        assert_eq!(stage(&browser), Some(Note::ReadStopped));
+        assert_eq!(
+            browser.level().selected_document(),
+            Some(&stored(dune(), READ_AT))
+        );
+    }
+
+    #[test]
     fn a_stale_write_reads_the_document_again_and_shows_the_kept_text_against_it() {
         let mut browser = on_field(&["title"]);
         edit_value(&mut browser, "Dune Messiah");
@@ -2230,14 +2256,12 @@ mod tests {
             .insert("title".to_string(), string("Dune: Book One"));
 
         let reread = browser.update(Message::Written {
-            request: stale.request,
             outcome: Ok(WriteOutcome::Stale),
         });
-        let Some(Effect::ReadDocument { request, document }) = reread else {
+        let Some(Effect::ReadDocument { document }) = reread else {
             panic!("no read: {reread:?}")
         };
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(Some(retitled.clone())),
         });
 
@@ -2272,7 +2296,6 @@ mod tests {
         written.fields.insert("address".to_string(), address);
 
         let effect = browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Written(written.clone())),
         });
 
@@ -2307,7 +2330,6 @@ mod tests {
         let mut written = stored(dune(), WRITTEN_AT);
         written.fields.remove("pages");
         browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Written(written.clone())),
         });
 
@@ -2407,12 +2429,10 @@ mod tests {
             "",
             vec![stored(dune(), READ_AT), stored(draft(), READ_AT)],
         );
-        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Delete)
-        else {
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Delete) else {
             panic!("no listing")
         };
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Ok(vec![orders()]),
         });
         match browser.update(Message::ConfirmRecursive) {
@@ -2426,7 +2446,6 @@ mod tests {
         let (mut browser, delete) = deleting_dune_recursively();
 
         let ended = browser.update(Message::RecursivelyDeleted {
-            request: delete.request,
             outcome: Ok(RecursiveOutcome::Deleted),
         });
 
@@ -2439,16 +2458,12 @@ mod tests {
 
     #[test]
     fn a_recursive_delete_that_ctrl_c_stops_keeps_its_count_and_the_documents_on_show() {
-        let (mut browser, delete) = deleting_dune_recursively();
-        browser.update(Message::RecursiveProgress {
-            request: delete.request,
-            deleted: 500,
-        });
+        let (mut browser, _) = deleting_dune_recursively();
+        browser.update(Message::RecursiveProgress { deleted: 500 });
 
         let interrupted = browser.update(Message::Interrupt);
         let stopping = browser.is_waiting();
         let ended = browser.update(Message::RecursivelyDeleted {
-            request: delete.request,
             outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
                 deleted: 500,
                 halt: Halt::Stopped,
@@ -2476,11 +2491,8 @@ mod tests {
 
     #[test]
     fn a_second_ctrl_c_stops_waiting_for_a_recursive_delete_with_its_request_in_flight() {
-        let (mut browser, delete) = deleting_dune_recursively();
-        browser.update(Message::RecursiveProgress {
-            request: delete.request,
-            deleted: 500,
-        });
+        let (mut browser, _) = deleting_dune_recursively();
+        browser.update(Message::RecursiveProgress { deleted: 500 });
         browser.update(Message::Interrupt);
 
         let abandoned = browser.update(Message::Interrupt);
@@ -2503,21 +2515,72 @@ mod tests {
     }
 
     #[test]
+    fn no_other_write_starts_while_a_recursive_delete_stops() {
+        let (mut browser, _) = deleting_dune_recursively();
+        browser.update(Message::Interrupt);
+
+        for message in [
+            Message::Confirm,
+            Message::ConfirmRecursive,
+            Message::EditAgain,
+            Message::Discard,
+        ] {
+            assert_eq!(browser.update(message), None);
+        }
+
+        assert!(matches!(
+            browser
+                .edit()
+                .and_then(Edit::confirmation)
+                .map(Confirmation::stage),
+            Some(Stage::DeletingRecursively(progress)) if progress.stopping
+        ));
+        assert_eq!(browser.mode(), Mode::Confirmation);
+    }
+
+    #[test]
+    fn an_abandoned_recursive_delete_answers_nothing_to_the_write_after_it() {
+        let (mut browser, _) = deleting_dune_recursively();
+        browser.update(Message::Interrupt);
+        browser.update(Message::Interrupt);
+        browser.update(Message::Discard);
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Delete) else {
+            panic!("no listing")
+        };
+        browser.update(Message::CollectionsListed {
+            outcome: Ok(Vec::new()),
+        });
+        write_of(browser.update(Message::Confirm));
+
+        browser.update(Message::RecursiveProgress { deleted: 900 });
+        browser.update(Message::RecursivelyDeleted {
+            outcome: Ok(RecursiveOutcome::Deleted),
+        });
+
+        assert!(matches!(
+            browser
+                .edit()
+                .and_then(Edit::confirmation)
+                .map(Confirmation::stage),
+            Some(Stage::Writing)
+        ));
+        assert_eq!(browser.level().documents().map(<[_]>::len), Some(2));
+    }
+
+    #[test]
     fn a_recursive_delete_of_a_document_changed_since_it_was_read_reads_it_again_and_offers_r() {
-        let (mut browser, delete) = deleting_dune_recursively();
+        let (mut browser, _) = deleting_dune_recursively();
 
         let reread = browser.update(Message::RecursivelyDeleted {
-            request: delete.request,
             outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
                 deleted: 0,
                 halt: Halt::Stale,
             })),
         });
-        let Some(Effect::ReadDocument { request, document }) = reread else {
+        let Some(Effect::ReadDocument { document }) = reread else {
             panic!("no read: {reread:?}")
         };
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(Some(stored(dune(), WRITTEN_AT))),
         });
         let noted = matches!(
@@ -2551,17 +2614,15 @@ mod tests {
         );
 
         let listing = browser.update(Message::Delete);
-        let Some(Effect::ListSubcollections { request, document }) = listing else {
+        let Some(Effect::ListSubcollections { document }) = listing else {
             panic!("no listing: {listing:?}")
         };
         assert_eq!(browser.update(Message::Confirm), None);
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Ok(vec![orders()]),
         });
         let write = write_of(browser.update(Message::Confirm));
         browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Deleted),
         });
 
@@ -2714,19 +2775,17 @@ mod tests {
         let mut browser = on_field(&["address"]);
         let opened = editor_file(browser.update(Message::EditValue));
         save(&mut browser, &opened.text.replace("London", "Paris"));
-        let stale = write_of(browser.update(Message::Confirm));
+        write_of(browser.update(Message::Confirm));
         let reread = browser.update(Message::Written {
-            request: stale.request,
             outcome: Ok(WriteOutcome::Stale),
         });
-        let Some(Effect::ReadDocument { request, .. }) = reread else {
+        let Some(Effect::ReadDocument { .. }) = reread else {
             panic!("no read: {reread:?}")
         };
         let mut moved = stored(dune(), WRITTEN_AT);
         let address = map(vec![("city", string("London")), ("zip", string("E1 6AN"))]);
         moved.fields.insert("address".to_string(), address.clone());
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(Some(moved)),
         });
 
@@ -2758,18 +2817,14 @@ mod tests {
             &mut browser,
             &file.text.replace("\"Dune\"", "\"Dune Messiah\""),
         );
-        let stale = write_of(browser.update(Message::Confirm));
+        write_of(browser.update(Message::Confirm));
         let reread = browser.update(Message::Written {
-            request: stale.request,
             outcome: Ok(WriteOutcome::Stale),
         });
-        let Some(Effect::ReadDocument { request, .. }) = reread else {
+        let Some(Effect::ReadDocument { .. }) = reread else {
             panic!("no read: {reread:?}")
         };
-        browser.update(Message::DocumentRead {
-            request,
-            outcome: Ok(None),
-        });
+        browser.update(Message::DocumentRead { outcome: Ok(None) });
         assert_eq!(selected_id(&browser), Some("draft"));
         let recreate = write_of(browser.update(Message::Confirm));
         (browser, recreate)
@@ -2784,7 +2839,6 @@ mod tests {
             .insert("title".to_string(), string("Dune Messiah"));
 
         browser.update(Message::Written {
-            request: recreate.request,
             outcome: Ok(WriteOutcome::Written(recreated.clone())),
         });
 
@@ -2798,18 +2852,16 @@ mod tests {
 
     #[test]
     fn a_whole_document_edit_of_a_document_created_again_meanwhile_reads_it_and_writes_over_it() {
-        let (mut browser, recreate) = editing_dune_deleted_meanwhile();
+        let (mut browser, _) = editing_dune_deleted_meanwhile();
         let reread = browser.update(Message::Written {
-            request: recreate.request,
             outcome: Ok(WriteOutcome::Stale),
         });
-        let Some(Effect::ReadDocument { request, .. }) = reread else {
+        let Some(Effect::ReadDocument { .. }) = reread else {
             panic!("no read: {reread:?}")
         };
         let created_again = stored(dune(), WRITTEN_AT);
 
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(Some(created_again.clone())),
         });
         let over = write_of(browser.update(Message::Confirm));
@@ -3136,17 +3188,15 @@ mod tests {
         let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
         let text = r#"{"__name__": "books/dune", "title": "Dune Messiah"}"#;
         create(&mut browser, text);
-        let write = write_of(browser.update(Message::Confirm));
+        write_of(browser.update(Message::Confirm));
 
         let reread = browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Stale),
         });
-        let Some(Effect::ReadDocument { request, .. }) = reread else {
+        let Some(Effect::ReadDocument { .. }) = reread else {
             panic!("no read: {reread:?}")
         };
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(Some(stored(dune(), READ_AT))),
         });
         let noted = matches!(
@@ -3175,17 +3225,12 @@ mod tests {
             &mut browser,
             r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
         );
-        let write = write_of(browser.update(Message::Confirm));
+        write_of(browser.update(Message::Confirm));
 
         let reread = browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Stale),
         });
-        let Some(Effect::ReadDocument {
-            request,
-            document: read,
-        }) = reread
-        else {
+        let Some(Effect::ReadDocument { document: read }) = reread else {
             panic!("no read: {reread:?}")
         };
         let created = stored(
@@ -3193,7 +3238,6 @@ mod tests {
             WRITTEN_AT,
         );
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(Some(created.clone())),
         });
 
@@ -3241,14 +3285,13 @@ mod tests {
             &mut browser,
             r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
         );
-        let write = write_of(browser.update(Message::Confirm));
+        write_of(browser.update(Message::Confirm));
         let created = stored(
             document("dune-2", vec![("title", string("Dune"))]),
             WRITTEN_AT,
         );
 
         browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Written(created.clone())),
         });
         let ids: Vec<String> = browser
@@ -3275,14 +3318,13 @@ mod tests {
             &mut browser,
             r#"{"__name__": "books/dune", "title": "Dune Messiah"}"#,
         );
-        let write = write_of(browser.update(Message::Confirm));
+        write_of(browser.update(Message::Confirm));
         let created = stored(
             document("dune", vec![("title", string("Dune Messiah"))]),
             WRITTEN_AT,
         );
 
         browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Written(created.clone())),
         });
 

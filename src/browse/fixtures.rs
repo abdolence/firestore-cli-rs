@@ -57,9 +57,8 @@ pub fn opened(collection: &str, filter: &str) -> (Browser, DocumentsQuery) {
 
 /// A browser of `collection` read with `filter` that has read `documents`.
 pub fn browser_of(collection: &str, filter: &str, documents: Vec<FirestoreDocument>) -> Browser {
-    let (mut browser, query) = opened(collection, filter);
+    let (mut browser, _) = opened(collection, filter);
     browser.update(Message::DocumentsLoaded {
-        request: query.request,
         outcome: Ok(documents),
     });
     browser

@@ -150,7 +150,7 @@ impl Browser {
                  another",
                 Style::new().red(),
             )],
-            Stage::Writing(_) => vec![MarkedLine::note("writing…", Style::new().yellow())],
+            Stage::Writing => vec![MarkedLine::note("writing…", Style::new().yellow())],
             Stage::DeletingRecursively(progress) => {
                 let deleted = counted(progress.deleted, "document", "documents");
                 let text = if progress.stopping {
@@ -161,7 +161,7 @@ impl Browser {
                 vec![MarkedLine::note(&text, Style::new().yellow())]
             }
             Stage::DeletedPartly(partial) => partial.lines(),
-            Stage::Reading(_) => vec![MarkedLine::note(
+            Stage::Reading => vec![MarkedLine::note(
                 "reading the document again…",
                 Style::new().yellow(),
             )],

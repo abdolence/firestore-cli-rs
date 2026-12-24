@@ -25,7 +25,7 @@ impl Databases {
             )],
         };
         let opening = match self.opening() {
-            Opening::Connecting { request } => Some(*request),
+            Opening::Connecting { since } => Some(*since),
             Opening::Idle | Opening::Failed(_) => None,
         };
         ListPane {
@@ -133,13 +133,10 @@ mod tests {
     };
 
     fn databases(answer: Option<FsqResult<DatabaseListing>>) -> Databases {
-        let (mut databases, Effect::ListDatabases { request }) =
-            Databases::open(ProjectId::from("latestbit"), DatabaseId::from("(default)"))
-        else {
-            panic!("no listing")
-        };
+        let (mut databases, _) =
+            Databases::open(ProjectId::from("latestbit"), DatabaseId::from("(default)"));
         if let Some(outcome) = answer {
-            databases.update(Message::DatabasesListed { request, outcome });
+            databases.update(Message::DatabasesListed { outcome });
         }
         databases
     }
@@ -206,7 +203,7 @@ mod tests {
     fn opening_a_database_shows_that_it_waits_and_a_failure_to_open_shows_its_error() {
         let mut list = databases(Some(Ok(listing(&["(default)", "orders"]))));
         list.update(Message::Move(Movement::Down(1)));
-        let Some(Effect::OpenDatabase { request, .. }) = list.update(Message::Open) else {
+        let Some(Effect::OpenDatabase { .. }) = list.update(Message::Open) else {
             panic!("no database opened")
         };
         let opening = screen(&list);
@@ -214,7 +211,6 @@ mod tests {
         assert!(opening.contains("Ctrl-C stop"), "{opening}");
 
         list.update(Message::DatabaseNotOpened {
-            request,
             error: firestore_error("The credentials were refused"),
         });
         let failed = screen(&list);

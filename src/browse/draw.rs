@@ -6,7 +6,7 @@ mod order;
 mod popup;
 
 use super::new_field::{NewField, NewFieldStep};
-use super::state::{Browser, Copied, Load, Movement, Pane, RequestId, BROWSE_DOCUMENT_LIMIT};
+use super::state::{Browser, Copied, Load, Movement, Pane, BROWSE_DOCUMENT_LIMIT};
 use super::tree::{Fold, Listing, Row, Tree};
 use crate::render::{
     counted, cut_middle, type_name, ExpandedMode, OutputFormat, Theme, View, ANIMATION_TICK,
@@ -57,20 +57,17 @@ static PLAIN_THEME: Theme = Theme::new(false);
 
 /// What the browser keeps from one frame to the next: where each list and the popup are
 /// scrolled to, how many rows a page of the focused pane or the popup holds, where the line of
-/// the filter editor starts, the waits on Firestore that are drawn, and what the last key
-/// copied. Because the scroll positions are kept, the cursor moves inside the visible rows
-/// rather than dragging them along.
+/// the filter editor starts, and what the last key copied. Because the scroll positions are
+/// kept, the cursor moves inside the visible rows rather than dragging them along.
 #[derive(Debug, Default)]
 pub struct Viewport {
     documents: ListState,
-    collections: ListViewport,
-    databases: ListViewport,
+    collections: ListState,
+    databases: ListState,
     tree: TableState,
     page_rows: usize,
     /// The byte of the filter being edited that its line starts at.
     editor_start: usize,
-    query_wait: Option<Wait>,
-    listing_wait: Option<Wait>,
     /// `None` while no popup shows, so that the next one opens at its top.
     popup: Option<PopupScroll>,
     /// What the last key put on the clipboard, which the footer notes until the next key.
@@ -83,27 +80,12 @@ enum ListLevel {
     Databases,
 }
 
-#[derive(Debug, Default)]
-struct ListViewport {
-    selection: ListState,
-    wait: Option<Wait>,
-}
-
 impl Viewport {
-    fn list(&mut self, level: ListLevel) -> &mut ListViewport {
+    fn list(&mut self, level: ListLevel) -> &mut ListState {
         match level {
             ListLevel::Collections => &mut self.collections,
             ListLevel::Databases => &mut self.databases,
         }
-    }
-
-    /// Forgets every wait on Firestore. Request IDs restart for each page, so a wait that outlived
-    /// its page would pass for the wait of the next page that holds the same ID.
-    pub fn end_waits(&mut self) {
-        self.query_wait = None;
-        self.listing_wait = None;
-        self.collections.wait = None;
-        self.databases.wait = None;
     }
 
     /// The rows of the focused pane, or of the popup, in the last frame drawn, at least one.
@@ -128,33 +110,6 @@ struct PopupScroll {
     last_top: usize,
 }
 
-/// A request the browser was drawn waiting for, and when it first was: its spinner and its
-/// loading time count from then.
-#[derive(Debug, Clone, Copy)]
-struct Wait {
-    request: RequestId,
-    since: Instant,
-}
-
-impl Wait {
-    /// How long the browser has waited for `pending` at `now`, `None` while nothing is pending.
-    /// `slot` keeps the wait from one frame to the next, and starts it again for another request.
-    fn track(
-        slot: &mut Option<Self>,
-        pending: Option<RequestId>,
-        now: Instant,
-    ) -> Option<Duration> {
-        *slot = pending.map(|request| match *slot {
-            Some(wait) if wait.request == request => wait,
-            _ => Self {
-                request,
-                since: now,
-            },
-        });
-        slot.map(|wait| now.saturating_duration_since(wait.since))
-    }
-}
-
 impl Browser {
     /// Draws the header with the collection and its filter, the documents and the tree of the
     /// selected one side by side, then the footer with the keys or an editor, and under it the
@@ -162,16 +117,15 @@ impl Browser {
     /// of a change, or the error of a text the external editor saved, if one is open.
     pub fn draw(&self, frame: &mut Frame, viewport: &mut Viewport, now: Instant) {
         let level = self.level();
-        let pending_query = match level.load() {
-            Load::Pending { request, .. } => Some(*request),
+        let waited = |since: &Instant| now.saturating_duration_since(*since);
+        let query_waited = match level.load() {
+            Load::Pending { since, .. } => Some(waited(since)),
             Load::Done | Load::Stopped { .. } | Load::Failed { .. } => None,
         };
-        let pending_listing = match level.tree().listing() {
-            Listing::Pending(request) => Some(*request),
+        let listing_waited = match level.tree().listing() {
+            Listing::Pending(since) => Some(waited(since)),
             Listing::NotListed | Listing::Listed(_) | Listing::Failed(_) => None,
         };
-        let query_waited = Wait::track(&mut viewport.query_wait, pending_query, now);
-        let listing_waited = Wait::track(&mut viewport.listing_wait, pending_listing, now);
 
         let area = frame.area();
         let error = self.footer_error(usize::from(area.width));
@@ -815,7 +769,7 @@ mod tests {
         books, browser_of, firestore_error, opened, save, stored, READ_AT, WRITTEN_AT,
     };
     use crate::browse::pressed;
-    use crate::browse::state::{Effect, Message, Movement, RequestId};
+    use crate::browse::state::{Effect, Message, Movement};
     use crate::browse::write::{Edit, Halt, PartialDelete, RecursiveOutcome, WriteOutcome};
     use crate::errors::FsqError;
     use crate::render::fixtures::{document, draft, dune, string, value};
@@ -925,14 +879,6 @@ mod tests {
         browser
     }
 
-    /// The request of the query the browser waits for.
-    fn query_of(browser: &Browser) -> RequestId {
-        match browser.level().load() {
-            Load::Pending { request, .. } => *request,
-            other => panic!("no query pending: {other:?}"),
-        }
-    }
-
     fn edit_filter(browser: &mut Browser, text: &str) {
         browser.update(Message::EditFilter);
         browser.update(Message::Edit(LineEdit::DeleteToStart));
@@ -1015,8 +961,12 @@ mod tests {
     #[test]
     fn a_pending_load_shows_how_long_it_has_waited_and_no_count_before_the_first_answer() {
         let (browser, _) = opened("books", "");
+        let Load::Pending { since, .. } = browser.level().load() else {
+            panic!("no query pending")
+        };
         let mut screen = TestScreen::new(80, 24);
 
+        screen.now = *since;
         let first = screen.draw(&browser);
         screen.now += Duration::from_millis(3_200);
         let later = screen.draw(&browser);
@@ -1071,7 +1021,6 @@ mod tests {
         ));
         let shown = format!("error: {error}");
         browser.update(Message::DocumentsLoaded {
-            request: query_of(&browser),
             outcome: Err(error),
         });
 
@@ -1098,7 +1047,6 @@ mod tests {
         edit_filter(&mut browser, "WHERE pagez > 100");
         browser.update(Message::RunFilter);
         browser.update(Message::DocumentsLoaded {
-            request: query_of(&browser),
             outcome: Err(firestore_error("Unrecognized field name 'pagez'")),
         });
         browser.update(Message::CancelFilter);
@@ -1119,14 +1067,12 @@ mod tests {
         let mut browser = browser_of("books", "", vec![dune()]);
         browser.update(Message::Expand);
         browser.update(Message::Move(Movement::Last));
-        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Expand)
-        else {
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Expand) else {
             panic!("no listing")
         };
         let error = firestore_error("Missing or insufficient permissions to list collections");
         let shown = format!("error: {error}");
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Err(error),
         });
 
@@ -1147,11 +1093,10 @@ mod tests {
 
     #[test]
     fn a_failed_first_read_leaves_the_keys_and_shows_its_error_under_them() {
-        let (mut browser, query) = opened("books", "");
+        let (mut browser, _) = opened("books", "");
         let error = firestore_error("The database is not reachable from here");
         let shown = format!("error: {error}");
         browser.update(Message::DocumentsLoaded {
-            request: query.request,
             outcome: Err(error),
         });
 
@@ -1353,7 +1298,6 @@ mod tests {
         edit_filter(&mut browser, "WHERE pagez > 100");
         browser.update(Message::RunFilter);
         browser.update(Message::DocumentsLoaded {
-            request: query_of(&browser),
             outcome: Err(firestore_error(&long)),
         });
 
@@ -1371,12 +1315,10 @@ mod tests {
         let mut browser = browser_of("books", "", vec![dune()]);
         browser.update(Message::Expand);
         browser.update(Message::Move(Movement::Last));
-        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Expand)
-        else {
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Expand) else {
             panic!("no listing")
         };
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Err(firestore_error(&long)),
         });
         let panes = screen.draw(&browser);
@@ -1614,17 +1556,16 @@ mod tests {
         browser.update(Message::EditValue);
         browser.update(Message::Edit(LineEdit::Insert('0')));
         browser.update(Message::SubmitValue);
-        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
-            panic!("no write")
-        };
-        let Some(Effect::ReadDocument { request, .. }) = browser.update(Message::Written {
-            request: write.request,
+        assert!(matches!(
+            browser.update(Message::Confirm),
+            Some(Effect::Write(_))
+        ));
+        let Some(Effect::ReadDocument { .. }) = browser.update(Message::Written {
             outcome: Ok(WriteOutcome::Stale),
         }) else {
             panic!("no read")
         };
         browser.update(Message::DocumentRead {
-            request,
             outcome: Ok(read_again),
         });
     }
@@ -1699,12 +1640,10 @@ mod tests {
     /// `collection_ids`.
     fn deleting_dune(collection_ids: &[&str]) -> Browser {
         let mut browser = browser_of("books", "", vec![stored(dune(), READ_AT)]);
-        let Some(Effect::ListSubcollections { request, .. }) = browser.update(Message::Delete)
-        else {
+        let Some(Effect::ListSubcollections { .. }) = browser.update(Message::Delete) else {
             panic!("no listing")
         };
         browser.update(Message::CollectionsListed {
-            request,
             outcome: Ok(collection_ids
                 .iter()
                 .map(|id| id.parse().expect("a collection ID"))
@@ -1741,24 +1680,17 @@ mod tests {
     fn a_recursive_delete_shows_how_many_documents_it_has_deleted_and_how_it_stopped() {
         let mut browser = deleting_dune(&["orders"]);
         let mut screen = TestScreen::new(80, 30);
-        let Some(Effect::DeleteRecursively(delete)) = browser.update(Message::ConfirmRecursive)
-        else {
-            panic!("no recursive delete")
-        };
-        browser.update(Message::RecursiveProgress {
-            request: delete.request,
-            deleted: 500,
-        });
+        assert!(matches!(
+            browser.update(Message::ConfirmRecursive),
+            Some(Effect::DeleteRecursively(_))
+        ));
+        browser.update(Message::RecursiveProgress { deleted: 500 });
 
         let deleting = screen.draw(&browser);
         browser.update(Message::Interrupt);
         let stopping = screen.draw(&browser);
-        browser.update(Message::RecursiveProgress {
-            request: delete.request,
-            deleted: 1000,
-        });
+        browser.update(Message::RecursiveProgress { deleted: 1000 });
         browser.update(Message::RecursivelyDeleted {
-            request: delete.request,
             outcome: Ok(RecursiveOutcome::Partial(PartialDelete {
                 deleted: 1000,
                 halt: Halt::Stopped,
@@ -1857,21 +1789,21 @@ mod tests {
             &mut browser,
             r#"{"__name__": "books/dune-2", "title": "Dune"}"#,
         );
-        let Some(Effect::Write(write)) = browser.update(Message::Confirm) else {
-            panic!("no write")
-        };
+        assert!(matches!(
+            browser.update(Message::Confirm),
+            Some(Effect::Write(_))
+        ));
         let created = stored(document("dune-2", vec![("title", string("Dune"))]), READ_AT);
         browser.update(Message::Written {
-            request: write.request,
             outcome: Ok(WriteOutcome::Written(created.clone())),
         });
 
         let written = screen.draw(&browser);
-        let Some(Effect::Query(reload)) = browser.update(Message::Reload) else {
-            panic!("no query")
-        };
+        assert!(matches!(
+            browser.update(Message::Reload),
+            Some(Effect::Query(_))
+        ));
         browser.update(Message::DocumentsLoaded {
-            request: reload.request,
             outcome: Ok(vec![stored(dune(), READ_AT), created]),
         });
         let read_again = screen.draw(&browser);

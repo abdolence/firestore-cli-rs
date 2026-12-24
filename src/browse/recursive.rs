@@ -199,7 +199,6 @@ impl<'d, P: FnMut(usize)> Deletion<'d, P> {
 mod tests {
     use super::*;
     use crate::browse::fixtures::live_collection;
-    use crate::browse::state::RequestId;
     use crate::render::fixtures::string;
     use firestore::FirestoreDocument;
     use std::collections::HashMap;
@@ -275,7 +274,6 @@ mod tests {
             .expect("a read")
             .expect("the document");
         RecursiveDelete {
-            request: RequestId::default(),
             document: name,
             update_time: read.update_time.expect("an update time"),
         }

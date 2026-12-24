@@ -21,12 +21,11 @@ pub struct Collections {
 
 impl Collections {
     pub fn open(documents_path: &str, came_from: Option<FirestoreCollectionId>) -> (Self, Effect) {
-        let (list, request) = NarrowedList::open(came_from);
         let collections = Self {
-            list,
+            list: NarrowedList::open(came_from),
             documents_path: documents_path.to_string(),
         };
-        (collections, Effect::ListRootCollections { request })
+        (collections, Effect::ListRootCollections)
     }
 
     pub fn list(&self) -> &NarrowedList<FirestoreCollectionId> {
@@ -43,7 +42,7 @@ impl Collections {
             Message::Back if self.list.narrowing().is_some() => self.list.clear_narrowing(),
             Message::Back | Message::Collapse => return Some(Effect::BackToDatabases),
             Message::Reload => return Some(self.read_again()),
-            Message::CollectionsListed { request, outcome } => self.list.listed(request, outcome),
+            Message::CollectionsListed { outcome } => self.list.listed(outcome),
             Message::ShowError if self.list.error().is_some() => self.list.show(ListPopup::Error),
             other => return self.list.update(other),
         }
@@ -51,8 +50,8 @@ impl Collections {
     }
 
     pub fn read_again(&mut self) -> Effect {
-        let request = self.list.reload();
-        Effect::ListRootCollections { request }
+        self.list.reload();
+        Effect::ListRootCollections
     }
 
     fn open_selected(&self) -> Option<Effect> {
@@ -76,7 +75,7 @@ mod tests {
     use super::*;
     use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
-    use crate::browse::state::{Movement, RequestId};
+    use crate::browse::state::Movement;
     use crate::render::fixtures::DOCUMENTS_PATH;
 
     fn collection(path: &str) -> CollectionPath {
@@ -89,17 +88,9 @@ mod tests {
             .collect()
     }
 
-    fn request_of(effect: Effect) -> RequestId {
-        match effect {
-            Effect::ListRootCollections { request } => request,
-            other => panic!("no listing: {other:?}"),
-        }
-    }
-
     fn listed(ids: &[&str]) -> Collections {
-        let (mut collections, effect) = Collections::open(DOCUMENTS_PATH, None);
+        let (mut collections, _) = Collections::open(DOCUMENTS_PATH, None);
         collections.update(Message::CollectionsListed {
-            request: request_of(effect),
             outcome: Ok(collection_ids(ids)),
         });
         collections
@@ -122,9 +113,8 @@ mod tests {
     fn nothing_opens_while_the_list_is_pending_empty_failed_or_narrowed_to_nothing() {
         let (mut pending, _) = Collections::open(DOCUMENTS_PATH, None);
         let mut empty = listed(&[]);
-        let (mut failed, effect) = Collections::open(DOCUMENTS_PATH, None);
+        let (mut failed, _) = Collections::open(DOCUMENTS_PATH, None);
         failed.update(Message::CollectionsListed {
-            request: request_of(effect),
             outcome: Err(firestore_error("Missing or insufficient permissions")),
         });
         let mut narrowed = listed(&["authors", "books"]);
@@ -159,10 +149,10 @@ mod tests {
     fn a_reload_lists_the_root_collections_again() {
         let mut collections = listed(&["books"]);
 
-        let request = request_of(collections.update(Message::Reload).expect("a listing"));
+        let reload = collections.update(Message::Reload);
 
+        assert_eq!(reload, Some(Effect::ListRootCollections));
         assert!(collections.is_waiting());
-        assert!(collections.list().awaits(request));
     }
 
     #[test]
@@ -171,9 +161,8 @@ mod tests {
         collections.update(Message::ShowError);
         assert_eq!(collections.mode(), Mode::Panes);
 
-        let request = request_of(collections.update(Message::Reload).expect("a listing"));
+        collections.update(Message::Reload);
         collections.update(Message::CollectionsListed {
-            request,
             outcome: Err(firestore_error("Missing or insufficient permissions")),
         });
         collections.update(Message::ShowError);

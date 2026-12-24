@@ -1,4 +1,3 @@
-use super::state::RequestId;
 use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
 use crate::render::sorted_keys;
@@ -9,6 +8,7 @@ use firestore::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
+use std::time::Instant;
 
 /// Where a value sits inside a document: the field names and array positions on the way to it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -208,7 +208,7 @@ pub enum Fold {
 pub enum Listing {
     #[default]
     NotListed,
-    Pending(RequestId),
+    Pending(Instant),
     Listed(Vec<FirestoreCollectionId>),
     Failed(FsqError),
 }
@@ -481,8 +481,8 @@ impl Tree {
             .rposition(|row| row.depth() == depth)
     }
 
-    pub fn listing_started(&mut self, request: RequestId) {
-        self.listing = Listing::Pending(request);
+    pub fn listing_started(&mut self) {
+        self.listing = Listing::Pending(Instant::now());
     }
 
     pub fn listing(&self) -> &Listing {
@@ -493,9 +493,9 @@ impl Tree {
         matches!(self.listing, Listing::Pending(_))
     }
 
-    /// Keeps the outcome of the listing `request`, unless the tree stopped waiting for it.
-    pub fn listed(&mut self, request: RequestId, outcome: FsqResult<Vec<FirestoreCollectionId>>) {
-        if matches!(self.listing, Listing::Pending(pending) if pending == request) {
+    /// Keeps the outcome of the listing, unless the tree stopped waiting for it.
+    pub fn listed(&mut self, outcome: FsqResult<Vec<FirestoreCollectionId>>) {
+        if self.is_listing() {
             self.listing = match outcome {
                 Ok(collection_ids) => Listing::Listed(collection_ids),
                 Err(error) => Listing::Failed(error),
@@ -705,8 +705,8 @@ mod tests {
         tree.select(group);
 
         let first = tree.expand(&dune);
-        tree.listing_started(RequestId::default());
-        tree.listed(RequestId::default(), Ok(vec![orders.clone()]));
+        tree.listing_started();
+        tree.listed(Ok(vec![orders.clone()]));
         let rows = tree.rows(&dune);
 
         assert_eq!(first, Some(Expansion::ListSubcollections));

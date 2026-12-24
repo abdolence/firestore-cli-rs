@@ -1,11 +1,12 @@
 //! The list of the databases of the project, the level above the list of collections.
 
 use super::list::{ListPopup, Named, NarrowedList, Reading};
-use super::state::{Effect, Message, Mode, RequestId};
+use super::state::{Effect, Message, Mode};
 use super::BrowseTarget;
 use crate::connection::{DatabaseId, ProjectId};
 use crate::databases::DatabaseRow;
 use crate::errors::FsqError;
+use std::time::Instant;
 
 impl Named for DatabaseRow {
     fn name(&self) -> &str {
@@ -16,9 +17,9 @@ impl Named for DatabaseRow {
 #[derive(Debug)]
 pub enum Opening {
     Idle,
-    /// Making the client of the database, for the call `request`.
+    /// Making the client of the database.
     Connecting {
-        request: RequestId,
+        since: Instant,
     },
     Failed(FsqError),
 }
@@ -38,29 +39,27 @@ pub struct Databases {
 
 impl Databases {
     pub fn open(project: ProjectId, current: DatabaseId) -> (Self, Effect) {
-        let (list, request) = NarrowedList::open(Some(DatabaseRow::from(current)));
         let databases = Self {
             project,
-            list,
+            list: NarrowedList::open(Some(DatabaseRow::from(current))),
             opening: Opening::Idle,
             unreachable: Vec::new(),
             target: BrowseTarget::default(),
         };
-        (databases, Effect::ListDatabases { request })
+        (databases, Effect::ListDatabases)
     }
 
     /// A list of the databases of `project`, for a browser whose database could not be opened,
     /// and the listing that reads them. The database chosen from it opens `target`.
     pub fn missing(project: ProjectId, error: FsqError, target: BrowseTarget) -> (Self, Effect) {
-        let (list, request) = NarrowedList::open(None);
         let databases = Self {
             project,
-            list,
+            list: NarrowedList::open(None),
             opening: Opening::Failed(error),
             unreachable: Vec::new(),
             target,
         };
-        (databases, Effect::ListDatabases { request })
+        (databases, Effect::ListDatabases)
     }
 
     pub fn list(&self) -> &NarrowedList<DatabaseRow> {
@@ -77,18 +76,18 @@ impl Databases {
             Message::Back => self.list.clear_narrowing(),
             Message::Reload if !self.is_connecting() => {
                 self.opening = Opening::Idle;
-                let request = self.list.reload();
-                return Some(Effect::ListDatabases { request });
+                self.list.reload();
+                return Some(Effect::ListDatabases);
             }
-            Message::DatabasesListed { request, outcome } if self.list.awaits(request) => {
+            Message::DatabasesListed { outcome } if self.list.is_waiting() => {
                 if let Ok(listing) = &outcome {
                     self.unreachable = listing.unreachable().to_vec();
                 }
                 let kept = self.list.came_from();
                 let rows = outcome.map(|listing| listing.rows_including(kept));
-                self.list.listed(request, rows);
+                self.list.listed(rows);
             }
-            Message::DatabaseNotOpened { request, error } if self.awaits_client(request) => {
+            Message::DatabaseNotOpened { error } if self.is_connecting() => {
                 self.opening = Opening::Failed(error);
             }
             Message::ShowError if !self.errors().is_empty() => self.list.show(ListPopup::Error),
@@ -110,9 +109,10 @@ impl Databases {
             return None;
         }
         let database = self.list.selected_row()?.id.clone();
-        let request = self.list.next_request();
-        self.opening = Opening::Connecting { request };
-        Some(Effect::OpenDatabase { request, database })
+        self.opening = Opening::Connecting {
+            since: Instant::now(),
+        };
+        Some(Effect::OpenDatabase { database })
     }
 
     /// The locations Firestore could not list databases from, none unless the listing arrived.
@@ -152,12 +152,9 @@ impl Databases {
         self.list.is_waiting() || self.is_connecting()
     }
 
-    fn is_connecting(&self) -> bool {
+    /// Whether the client of the database chosen is being made.
+    pub fn is_connecting(&self) -> bool {
         matches!(self.opening, Opening::Connecting { .. })
-    }
-
-    pub fn awaits_client(&self, request: RequestId) -> bool {
-        matches!(&self.opening, Opening::Connecting { request: connecting } if *connecting == request)
     }
 }
 
@@ -191,42 +188,33 @@ pub mod tests {
         DatabaseId::from(id)
     }
 
-    fn request_of(effect: Effect) -> RequestId {
+    fn opened(effect: Option<Effect>) -> DatabaseId {
         match effect {
-            Effect::ListDatabases { request } => request,
-            other => panic!("no listing: {other:?}"),
-        }
-    }
-
-    fn opened(effect: Option<Effect>) -> (RequestId, DatabaseId) {
-        match effect {
-            Some(Effect::OpenDatabase { request, database }) => (request, database),
+            Some(Effect::OpenDatabase { database }) => database,
             other => panic!("no database opened: {other:?}"),
         }
     }
 
-    fn opening(current: &str) -> (Databases, RequestId) {
-        let (databases, effect) = Databases::open(ProjectId::from("latestbit"), database(current));
-        (databases, request_of(effect))
+    fn opening(current: &str) -> Databases {
+        let (databases, _) = Databases::open(ProjectId::from("latestbit"), database(current));
+        databases
     }
 
     fn listed(current: &str, ids: &[&str]) -> Databases {
-        let (mut databases, request) = opening(current);
+        let mut databases = opening(current);
         databases.update(Message::DatabasesListed {
-            request,
             outcome: Ok(listing(ids)),
         });
         databases
     }
 
     fn listed_for_missing(ids: &[&str]) -> Databases {
-        let (mut databases, effect) = Databases::missing(
+        let (mut databases, _) = Databases::missing(
             ProjectId::from("latestbit"),
             firestore_error("The database no-such-database does not exist"),
             BrowseTarget::default(),
         );
         databases.update(Message::DatabasesListed {
-            request: request_of(effect),
             outcome: Ok(listing(ids)),
         });
         databases
@@ -247,7 +235,7 @@ pub mod tests {
             let mut databases = listed("(default)", &["(default)", "orders", "stock"]);
             databases.update(Message::Move(Movement::Down(1)));
 
-            let (_, chosen) = opened(databases.update(open));
+            let chosen = opened(databases.update(open));
 
             assert_eq!(chosen, database("orders"));
             assert!(databases.is_waiting());
@@ -256,7 +244,7 @@ pub mod tests {
 
     #[test]
     fn nothing_opens_while_the_listing_is_pending_or_empty() {
-        let (mut pending, _) = opening("orders");
+        let mut pending = opening("orders");
         let mut empty = listed_for_missing(&[]);
 
         for databases in [&mut pending, &mut empty] {
@@ -276,28 +264,25 @@ pub mod tests {
     fn a_database_that_could_not_be_opened_keeps_the_list_and_opens_again() {
         let mut databases = listed("(default)", &["(default)", "orders"]);
         databases.update(Message::Move(Movement::Down(1)));
-        let (request, _) = opened(databases.update(Message::Open));
+        opened(databases.update(Message::Open));
 
         databases.update(Message::DatabaseNotOpened {
-            request,
             error: firestore_error("No credentials"),
         });
 
         assert!(matches!(databases.opening(), Opening::Failed(_)));
         assert!(!databases.is_waiting());
-        let (again, chosen) = opened(databases.update(Message::Open));
-        assert_ne!(again, request);
+        let chosen = opened(databases.update(Message::Open));
         assert_eq!(chosen, database("orders"));
     }
 
     #[test]
     fn the_answer_for_a_database_no_longer_waited_for_is_ignored() {
         let mut databases = listed("(default)", &["(default)", "orders"]);
-        let (request, _) = opened(databases.update(Message::Open));
+        opened(databases.update(Message::Open));
         databases.update(Message::Interrupt);
 
         databases.update(Message::DatabaseNotOpened {
-            request,
             error: firestore_error("No credentials"),
         });
 
@@ -325,9 +310,8 @@ pub mod tests {
     #[test]
     fn a_reload_clears_the_error_of_an_opening_that_failed() {
         let mut databases = listed("(default)", &["(default)", "orders"]);
-        let (request, _) = opened(databases.update(Message::Open));
+        opened(databases.update(Message::Open));
         databases.update(Message::DatabaseNotOpened {
-            request,
             error: firestore_error("No credentials"),
         });
 
@@ -344,7 +328,7 @@ pub mod tests {
         assert_eq!(databases.current(), None);
         assert_eq!(shown(&databases), ["(default)", "orders"]);
         assert_eq!(databases.list().selected(), 0);
-        let (_, chosen) = opened(databases.update(Message::Open));
+        let chosen = opened(databases.update(Message::Open));
         assert_eq!(chosen, database("(default)"));
     }
 
@@ -372,9 +356,8 @@ pub mod tests {
         databases.update(Message::ShowError);
         assert_eq!(databases.mode(), Mode::Panes);
 
-        let (request, _) = opened(databases.update(Message::Open));
+        opened(databases.update(Message::Open));
         databases.update(Message::DatabaseNotOpened {
-            request,
             error: firestore_error("No credentials"),
         });
         databases.update(Message::ShowError);

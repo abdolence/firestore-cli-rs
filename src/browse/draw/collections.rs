@@ -42,20 +42,16 @@ mod tests {
     use crate::browse::draw::list::fixtures::drawn;
     use crate::browse::editor::LineEdit;
     use crate::browse::fixtures::firestore_error;
-    use crate::browse::state::{Effect, Message, Movement};
+    use crate::browse::list::Reading;
+    use crate::browse::state::{Message, Movement};
     use crate::errors::FsqResult;
     use crate::render::fixtures::DOCUMENTS_PATH;
     use std::time::Duration;
 
     fn collections(answer: Option<FsqResult<&[&str]>>) -> Collections {
-        let (mut collections, Effect::ListRootCollections { request }) =
-            Collections::open(DOCUMENTS_PATH, None)
-        else {
-            panic!("no listing")
-        };
+        let (mut collections, _) = Collections::open(DOCUMENTS_PATH, None);
         if let Some(outcome) = answer {
             collections.update(Message::CollectionsListed {
-                request,
                 outcome: outcome.map(|ids| {
                     ids.iter()
                         .map(|id| id.parse().expect("a collection ID"))
@@ -197,16 +193,14 @@ mod tests {
     #[test]
     fn a_pending_listing_shows_how_long_it_has_waited() {
         let list = collections(None);
-        let mut viewport = Viewport::default();
-        let start = Instant::now();
-        drawn(70, &mut viewport, start, |frame, viewport, now| {
-            list.draw(frame, viewport, now)
-        });
+        let Reading::Pending(since) = list.list().reading() else {
+            panic!("no listing pending")
+        };
 
         let later = drawn(
             70,
-            &mut viewport,
-            start + Duration::from_secs(3),
+            &mut Viewport::default(),
+            *since + Duration::from_secs(3),
             |frame, viewport, now| list.draw(frame, viewport, now),
         )
         .join("\n");
