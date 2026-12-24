@@ -335,7 +335,7 @@ pub(super) fn draw_list_footer(
     frame.render_widget(Line::from(spans), left);
 }
 
-/// Draws the two keys every footer of the panes and of the lists ends with and never drops, and
+/// Draws the two keys that end the footer of the panes and of a list and are never dropped, and
 /// returns the area left of them.
 fn draw_help_and_quit(frame: &mut Frame, area: Rect) -> Rect {
     let pinned = Hints(vec![Hint::new("?", "help", 0), Hint::new("q", "quit", 0)]);

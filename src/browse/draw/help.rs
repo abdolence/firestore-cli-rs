@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 /// The keys of one place of the browser, and what each does there.
 pub(super) struct HelpSection {
     title: &'static str,
-    /// The keys, and what they do.
+    /// `(keys, action)` pairs.
     keys: &'static [(&'static str, &'static str)],
 }
 

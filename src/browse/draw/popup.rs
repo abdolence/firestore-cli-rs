@@ -403,7 +403,8 @@ impl Stage {
         }
     }
 
-    /// Whether `R` was confirmed, after which only the delete it started shows.
+    /// Whether `R` has started the recursive delete, which takes the place of the listing of the
+    /// subcollections and of `y`.
     fn started_recursive_delete(&self) -> bool {
         matches!(self, Self::DeletingRecursively(_) | Self::DeletedPartly(_))
     }

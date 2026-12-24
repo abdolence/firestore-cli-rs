@@ -332,7 +332,7 @@ impl Fold {
     }
 }
 
-/// The colour of a value, as [`Theme::new`] gives it in a table.
+/// The colour of a value, as [`Theme::new`](crate::render::Theme::new) gives it in a table.
 fn value_style(value: &Value) -> Style {
     match &value.value_type {
         None | Some(ValueType::NullValue(_)) => Style::new().dim().italic(),
