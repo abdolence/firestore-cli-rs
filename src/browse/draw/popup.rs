@@ -118,56 +118,34 @@ impl Browser {
             .map(|values| values.lines(&view))
             .unwrap_or_default();
         let deletes_document = matches!(change, Change::Document(None));
-        let recursive_delete_started = matches!(
-            confirmation.stage(),
-            Stage::DeletingRecursively(_) | Stage::DeletedPartly(_)
-        );
-        if deletes_document && !recursive_delete_started {
+        if deletes_document && !confirmation.stage().started_recursive_delete() {
             let listing = self.level().tree().listing();
             lines.push(MarkedLine::blank());
             lines.extend(listing.confirmation_lines(self.offers_recursive_delete()));
         }
-        let stage_lines = match confirmation.stage() {
-            _ if edit.is_gone() => vec![MarkedLine::note("the document no longer exists".red())],
-            Stage::Asking(None) => Vec::new(),
-            Stage::Asking(Some(Note::Changed)) => vec![MarkedLine::note(
-                "nothing was written: the document changed since it was read, and the diff is \
-                 against what it holds now"
-                    .yellow(),
-            )],
-            Stage::Asking(Some(Note::WriteStopped)) => vec![MarkedLine::note(
-                "stopped waiting: the write may have reached Firestore, and y tries again".yellow(),
-            )],
-            Stage::Asking(Some(Note::ReadStopped)) => vec![MarkedLine::note(
-                "stopped reading the document again, and y tries the write again".yellow(),
-            )],
-            Stage::Exists => vec![MarkedLine::note(
-                "nothing was written: a document of this name exists, and e gives the new one \
-                 another"
-                    .red(),
-            )],
-            Stage::Writing => vec![MarkedLine::note("writing…".yellow())],
-            Stage::DeletingRecursively(progress) => {
-                let deleted = counted(progress.deleted, "document", "documents");
-                let text = if progress.stopping {
-                    format!("stopping after the request in flight… {deleted} deleted so far")
-                } else {
-                    format!("deleting… {deleted} deleted so far")
-                };
-                vec![MarkedLine::note(text.yellow())]
-            }
-            Stage::DeletedPartly(partial) => partial.lines(),
-            Stage::Reading => vec![MarkedLine::note("reading the document again…".yellow())],
-            Stage::Failed(error) => vec![
-                MarkedLine::note(format!("error: {error}").red()),
-                MarkedLine::note("y tries again".dim()),
-            ],
+        let stage_lines = if edit.is_gone() {
+            vec![MarkedLine::note("the document no longer exists".red())]
+        } else {
+            confirmation.stage().lines()
         };
         if !stage_lines.is_empty() {
             lines.push(MarkedLine::blank());
             lines.extend(stage_lines);
         }
 
+        let hints = self.confirmation_hints(edit, confirmation);
+        draw_box(
+            frame,
+            body,
+            viewport,
+            title,
+            PopupText::Marked(lines),
+            hints,
+        );
+    }
+
+    /// The keys that act on `confirmation` of `edit` as it stands.
+    fn confirmation_hints(&self, edit: &Edit, confirmation: &Confirmation) -> Vec<Hint> {
         let mut hints = Vec::new();
         if edit.is_waiting() {
             let stopping = matches!(
@@ -176,14 +154,14 @@ impl Browser {
             );
             let action = if stopping { "stop waiting" } else { "stop" };
             hints.push(Hint::new("Ctrl-C", action, 4));
-        } else if edit.is_gone() || recursive_delete_started {
+        } else if edit.is_gone() || confirmation.stage().started_recursive_delete() {
             if confirmation.has_draft() {
                 hints.push(Hint::new("e", "edit", 2));
             }
             hints.push(Hint::new("n", "close", 4));
         } else {
             let deletes = matches!(
-                change,
+                confirmation.change(),
                 Change::Field { value: None, .. } | Change::Document(None)
             );
             if !self.waits_for_listing() && edit.can_write() {
@@ -197,14 +175,7 @@ impl Browser {
             }
             hints.push(Hint::new("n", "discard", 3));
         }
-        draw_box(
-            frame,
-            body,
-            viewport,
-            title,
-            PopupText::Marked(lines),
-            hints,
-        );
+        hints
     }
 
     /// Draws `error`, of the text the external editor saved for `edit`, over `body`: the path of
@@ -392,6 +363,52 @@ fn box_block(title: &PopupTitle, hints: Vec<Hint>, inner_width: usize) -> Block<
         .title(title.line(inner_width))
         .title_bottom(hints)
         .border_style(Style::new().cyan())
+}
+
+impl Stage {
+    /// What shows under the diff about the write: nothing before the first `y`.
+    fn lines(&self) -> Vec<MarkedLine> {
+        match self {
+            Self::Asking(None) => Vec::new(),
+            Self::Asking(Some(Note::Changed)) => vec![MarkedLine::note(
+                "nothing was written: the document changed since it was read, and the diff is \
+                 against what it holds now"
+                    .yellow(),
+            )],
+            Self::Asking(Some(Note::WriteStopped)) => vec![MarkedLine::note(
+                "stopped waiting: the write may have reached Firestore, and y tries again".yellow(),
+            )],
+            Self::Asking(Some(Note::ReadStopped)) => vec![MarkedLine::note(
+                "stopped reading the document again, and y tries the write again".yellow(),
+            )],
+            Self::Exists => vec![MarkedLine::note(
+                "nothing was written: a document of this name exists, and e gives the new one \
+                 another"
+                    .red(),
+            )],
+            Self::Writing => vec![MarkedLine::note("writing…".yellow())],
+            Self::DeletingRecursively(progress) => {
+                let deleted = counted(progress.deleted, "document", "documents");
+                let text = if progress.stopping {
+                    format!("stopping after the request in flight… {deleted} deleted so far")
+                } else {
+                    format!("deleting… {deleted} deleted so far")
+                };
+                vec![MarkedLine::note(text.yellow())]
+            }
+            Self::DeletedPartly(partial) => partial.lines(),
+            Self::Reading => vec![MarkedLine::note("reading the document again…".yellow())],
+            Self::Failed(error) => vec![
+                MarkedLine::note(format!("error: {error}").red()),
+                MarkedLine::note("y tries again".dim()),
+            ],
+        }
+    }
+
+    /// Whether `R` was confirmed, after which only the delete it started shows.
+    fn started_recursive_delete(&self) -> bool {
+        matches!(self, Self::DeletingRecursively(_) | Self::DeletedPartly(_))
+    }
 }
 
 impl ValueChange {
