@@ -227,9 +227,10 @@ impl Level {
     /// Stops waiting for the pending query, if there is one, and the documents before it stay.
     /// `false` when no query was pending.
     fn stop_waiting(&mut self) -> bool {
-        let Load::Pending { filter, .. } = std::mem::replace(&mut self.load, Load::Done) else {
+        let Load::Pending { filter, .. } = &mut self.load else {
             return false;
         };
+        let filter = std::mem::take(filter);
         self.load = Load::Stopped { filter };
         true
     }
@@ -1851,6 +1852,33 @@ mod tests {
         assert_eq!(browser.update(Message::Interrupt), None);
         assert_eq!(browser.mode(), Mode::Panes);
         assert_eq!(browser.update(Message::Interrupt), Some(Effect::Quit));
+    }
+
+    #[test]
+    fn ctrl_c_that_closes_the_popup_keeps_the_error_of_a_failed_query() {
+        let mut browser = browser();
+        answered(&mut browser, "WHERE pagez > 100", Err(FsqError::NoProject));
+        browser.update(Message::CancelFilter);
+        browser.update(Message::ShowHelp);
+
+        assert_eq!(browser.update(Message::Interrupt), None);
+
+        assert_eq!(browser.mode(), Mode::Panes);
+        assert_eq!(browser.failure(), Some(Failure::Query));
+    }
+
+    #[test]
+    fn a_failed_first_read_keeps_its_error_when_ctrl_c_closes_the_filter_editor() {
+        let (mut browser, first) = opened("books", "WHERE pagez > 100");
+        browser.update(Message::DocumentsLoaded {
+            request: first.request,
+            outcome: Err(FsqError::NoProject),
+        });
+
+        assert_eq!(browser.update(Message::Interrupt), None);
+
+        assert_eq!(browser.mode(), Mode::Panes);
+        assert_eq!(browser.failure(), Some(Failure::Query));
     }
 
     #[test]
