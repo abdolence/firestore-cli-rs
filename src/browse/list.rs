@@ -37,10 +37,9 @@ pub struct NarrowedList<Row> {
     /// The position of the cursor among the rows [`Self::shown`] returns.
     selected: usize,
     narrowing: Option<Narrowing>,
-    /// The row the user came from: the cursor goes to it when the rows are first read, and it is the
-    /// only row when they cannot be read.
+    /// The row the user came from: the cursor goes to it when rows are read while it is on none, and
+    /// it is the only row when they cannot be read.
     came_from: Option<Row>,
-    landed: bool,
     popup: Option<ListPopup>,
 }
 
@@ -54,7 +53,6 @@ impl<Row: Named> NarrowedList<Row> {
             selected: 0,
             narrowing: None,
             came_from,
-            landed: false,
             popup: None,
         };
         (list, request)
@@ -161,12 +159,16 @@ impl<Row: Named> NarrowedList<Row> {
     }
 
     /// Takes the outcome of the reading `request`, unless the list stopped waiting for it. The
-    /// cursor stays on its row, and else keeps its position among the rows.
+    /// cursor stays on its row, or goes to the row the user came from when it is on none, and else
+    /// keeps its position among the rows.
     pub fn listed(&mut self, request: RequestId, outcome: FsqResult<Vec<Row>>) {
         if !self.awaits(request) {
             return;
         }
-        let kept = self.selected_row().map(|row| row.name().to_string());
+        let kept = self
+            .selected_row()
+            .or(self.came_from.as_ref())
+            .map(|row| row.name().to_string());
         match outcome {
             Ok(rows) => {
                 self.rows = rows;
@@ -177,21 +179,6 @@ impl<Row: Named> NarrowedList<Row> {
         self.selected = kept
             .and_then(|kept| self.position_of(&kept))
             .unwrap_or_else(|| self.selected.min(self.shown().len().saturating_sub(1)));
-        if matches!(self.reading, Reading::Read) {
-            self.land();
-        }
-    }
-
-    /// Puts the cursor on the row the user came from, once, when the first rows arrive.
-    fn land(&mut self) {
-        if std::mem::replace(&mut self.landed, true) {
-            return;
-        }
-        let position = self
-            .came_from
-            .as_ref()
-            .and_then(|came_from| self.position_of(came_from.name()));
-        self.selected = position.unwrap_or(self.selected);
     }
 
     pub fn clear_narrowing(&mut self) {
