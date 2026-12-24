@@ -15,7 +15,8 @@ use crate::render::{
     NAME_COLUMN,
 };
 use crate::script::{Input, Script};
-use firestore::{FirestoreCollectionId, FirestoreSqlOutcome};
+use crate::walk::Walk;
+use firestore::FirestoreCollectionId;
 use rows::LastResult;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -336,13 +337,12 @@ impl Session {
         let db = self.connection.db.clone();
         let vocabulary = self.vocabulary.clone();
         self.collections_loading = Some(tokio::spawn(async move {
-            match db.fluent().sql("SHOW COLLECTIONS").run().await {
-                Ok(FirestoreSqlOutcome::Collections(collection_ids)) => {
+            match Walk::new(&db).collection_ids(None).await {
+                Ok(collection_ids) => {
                     if let Ok(mut vocabulary) = vocabulary.lock() {
                         vocabulary.remember_collections(&collection_ids);
                     }
                 }
-                Ok(_) => {}
                 Err(error) => tracing::debug!(%error, "no collections listed for completion"),
             }
         }));
