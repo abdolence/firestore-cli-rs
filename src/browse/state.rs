@@ -415,8 +415,8 @@ pub enum Mode {
 /// A box over the panes that takes every key until Esc or Ctrl-C closes it.
 #[derive(Debug)]
 pub enum Popup {
-    /// The value at `path` in the selected document, whole, as it was when the popup opened.
-    Value { path: NodePath, value: Value },
+    /// The value under the tree cursor, whole.
+    Value,
     /// The whole error of a failed query or listing.
     Error(Failure),
     /// Every key of the browser.
@@ -851,13 +851,11 @@ impl Browser {
         let document = level.selected_document()?;
         if self.focus == Pane::Tree {
             if let Some(Row::Field {
-                path,
-                value,
                 fold: Fold::Leaf | Fold::Expanded,
+                ..
             }) = level.tree.cursor_row(document)
             {
-                let value = value.clone();
-                self.popup = Some(Popup::Value { path, value });
+                self.popup = Some(Popup::Value);
                 return None;
             }
         }
@@ -1264,7 +1262,7 @@ impl Browser {
                             .iter()
                             .position(|document| document.name == selected.name)
                     });
-                if let Some(Popup::Value { .. }) = self.popup {
+                if let Some(Popup::Value) = self.popup {
                     self.popup = None;
                 }
                 self.history.add(&filter);
@@ -1463,19 +1461,17 @@ impl Browser {
     /// fields. `None` on an open array and inside one, since an array is written whole, and on a
     /// subcollection.
     pub fn new_field_parent(&self) -> Option<FieldParent> {
-        match &self.popup {
-            Some(Popup::Value { path, value }) if is_map(value) => {
-                return path.mask().map(FieldParent::Map)
-            }
+        let in_popup = match &self.popup {
             Some(Popup::Error(_) | Popup::Help) => return None,
-            Some(Popup::Value { .. }) | None => {}
-        }
+            Some(Popup::Value) => true,
+            None => false,
+        };
         match self.tree_cursor()?.1 {
-            Row::Field {
-                path,
-                value,
-                fold: Fold::Expanded,
-            } if is_map(value) => path.mask().map(FieldParent::Map),
+            Row::Field { path, value, fold }
+                if is_map(value) && (in_popup || fold == Fold::Expanded) =>
+            {
+                path.mask().map(FieldParent::Map)
+            }
             Row::Field {
                 fold: Fold::Expanded,
                 ..
@@ -1505,14 +1501,8 @@ impl Browser {
     /// What `y` or `Y` puts on the clipboard: the value under the tree cursor or in the value
     /// popup, or its path as the bottom border of the tree shows it.
     fn copy_text(&self, copied: Copied) -> Option<String> {
-        if let Some(popup) = &self.popup {
-            return match (popup, copied) {
-                (Popup::Value { value, .. }, Copied::Value) => Some(self.clipboard_value(value)),
-                (Popup::Value { path, .. }, Copied::Path) => {
-                    Some(FieldPath::from(path).to_string())
-                }
-                (Popup::Error(_) | Popup::Help, _) => None,
-            };
+        if let Some(Popup::Error(_) | Popup::Help) = &self.popup {
+            return None;
         }
         match (copied, self.tree_cursor()?) {
             (Copied::Value, (_, Row::Field { value, .. })) => Some(self.clipboard_value(value)),

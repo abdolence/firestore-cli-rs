@@ -5,7 +5,7 @@ use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
 use crate::browse::list::ListPopup;
 use crate::browse::new_field::FieldType;
 use crate::browse::state::{Browser, EditorChoice, Popup};
-use crate::browse::tree::{Listing, MaskPath};
+use crate::browse::tree::{Listing, MaskPath, Row};
 use crate::browse::write::{
     Change, Confirmation, Edit, Halt, Note, PartialDelete, Stage, ValueChange,
 };
@@ -48,10 +48,13 @@ impl Browser {
     ) {
         let view = self.value_view();
         let (title, text) = match popup {
-            Popup::Value { path, value } => {
+            Popup::Value => {
+                let Some((_, Row::Field { path, value, .. })) = self.tree_cursor() else {
+                    return;
+                };
                 let details = [Some(type_name(value).to_string()), size_detail(value)];
                 let title = PopupTitle {
-                    name: FieldPath::from(path).to_string(),
+                    name: FieldPath::from(&path).to_string(),
                     details: details.into_iter().flatten().collect(),
                 };
                 (title, PopupText::of(value, &view))
@@ -66,7 +69,7 @@ impl Browser {
             Popup::Help => (PopupTitle::named("keys"), PopupText::Help(HELP_SECTIONS)),
         };
         let mut hints = Vec::new();
-        if let Popup::Value { .. } = popup {
+        if let Popup::Value = popup {
             hints.push(Hint::new("y", "copy", 2));
         }
         if self.edits_at_cursor(EditorChoice::Fitting) {
