@@ -111,7 +111,7 @@ impl Viewport {
         self.page_rows.max(1)
     }
 
-    /// Scrolls the text of the popup drawn last, never past its first line or its last.
+    /// Scrolls the text of the popup drawn last and stops at its first line and its last.
     pub fn scroll_popup(&mut self, movement: Movement) {
         if let Some(scroll) = &mut self.popup {
             scroll.top = movement.applied_to(scroll.top, scroll.last_top + 1);

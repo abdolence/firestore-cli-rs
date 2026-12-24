@@ -376,7 +376,8 @@ pub enum Movement {
 }
 
 impl Movement {
-    /// The position this leads to from `position` in a list of `len` rows, never past either end.
+    /// The position this leads to from `position` in a list of `len` rows. The result
+    /// stays between the first row and the last.
     pub fn applied_to(self, position: usize, len: usize) -> usize {
         let last = len.saturating_sub(1);
         match self {

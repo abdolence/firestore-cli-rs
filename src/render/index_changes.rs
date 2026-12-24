@@ -17,7 +17,7 @@ pub enum ChangeAction {
     Pending,
     Reverting,
     NeedsRepair,
-    /// Live, not declared, and left alone because the run does not prune.
+    /// Live and undeclared, and left alone because the run does not prune.
     Undeclared,
     /// A delete a pruning sync held back.
     Withheld,
