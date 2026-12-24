@@ -1,6 +1,6 @@
 use super::{counted, cut_middle, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
-use firestore::gcloud_sdk::google::firestore::v1::Value;
+use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
 use firestore::gcloud_sdk::prost_types::Timestamp;
 use firestore::timestamp_utils::from_timestamp;
 use firestore::{
@@ -194,6 +194,30 @@ impl Display for TimestampText<'_> {
         match from_timestamp(*self.0) {
             Ok(instant) => instant.fmt(f),
             Err(_) => write!(f, "{}s {}ns", self.0.seconds, self.0.nanos),
+        }
+    }
+}
+
+/// The values inside a map or an array that has some.
+#[derive(Clone, Copy)]
+pub enum Inside<'a> {
+    Map(&'a MapValue),
+    Array(&'a ArrayValue),
+}
+
+impl<'a> Inside<'a> {
+    /// What `value` holds, unless it holds nothing or is a vector, which shows as one value.
+    pub fn of(value: &'a Value) -> Option<Self> {
+        match &value.value_type {
+            Some(ValueType::MapValue(map))
+                if !map.fields.is_empty() && !FirestoreVector::is_vector(value) =>
+            {
+                Some(Self::Map(map))
+            }
+            Some(ValueType::ArrayValue(array)) if !array.values.is_empty() => {
+                Some(Self::Array(array))
+            }
+            _ => None,
         }
     }
 }

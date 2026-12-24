@@ -1,11 +1,9 @@
 use crate::errors::{FsqError, FsqResult};
 use crate::field_path::FieldPath;
-use crate::render::sorted_keys;
+use crate::render::{sorted_keys, Inside};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
-use firestore::gcloud_sdk::google::firestore::v1::{ArrayValue, MapValue, Value};
-use firestore::{
-    FirestoreCollectionId, FirestoreDocument, FirestoreFieldPathSegment, FirestoreVector,
-};
+use firestore::gcloud_sdk::google::firestore::v1::{MapValue, Value};
+use firestore::{FirestoreCollectionId, FirestoreDocument, FirestoreFieldPathSegment};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
 use std::time::Instant;
@@ -517,30 +515,6 @@ impl Tree {
     pub fn forget_listing(&mut self) {
         self.listing = Listing::NotListed;
         self.subcollections_open = false;
-    }
-}
-
-/// The values inside a map or an array that has some.
-#[derive(Clone, Copy)]
-enum Inside<'a> {
-    Map(&'a MapValue),
-    Array(&'a ArrayValue),
-}
-
-impl<'a> Inside<'a> {
-    /// What `value` holds, unless it holds nothing or is a vector, which shows as one value.
-    fn of(value: &'a Value) -> Option<Self> {
-        match &value.value_type {
-            Some(ValueType::MapValue(map))
-                if !map.fields.is_empty() && !FirestoreVector::is_vector(value) =>
-            {
-                Some(Self::Map(map))
-            }
-            Some(ValueType::ArrayValue(array)) if !array.values.is_empty() => {
-                Some(Self::Array(array))
-            }
-            _ => None,
-        }
     }
 }
 

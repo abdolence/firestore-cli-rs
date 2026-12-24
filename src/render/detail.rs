@@ -1,10 +1,10 @@
 use super::grid::in_selected_order;
-use super::value::{sorted_keys, type_name};
+use super::value::{sorted_keys, type_name, Inside};
 use super::{ExpandedMode, Grid, OutputFormat, TableText, View};
 use crate::field_path::FieldPath;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
-use firestore::{FirestoreDb, FirestoreDocument, FirestoreVector};
+use firestore::{FirestoreDb, FirestoreDocument};
 use std::collections::BTreeSet;
 
 /// The names JSON export gives the times of a document.
@@ -85,23 +85,21 @@ impl View<'_> {
         rows
     }
 
-    /// Adds a row for every value below `value` that is not a map or an array with something in
-    /// it. An empty map or array is a value of its own, and so is a vector.
+    /// Adds a row for every value below `value` that holds no values of its own, as [`Inside`]
+    /// tells.
     fn flatten_into(&self, path: &FieldPath, value: &Value, rows: &mut Vec<Vec<String>>) {
-        match &value.value_type {
-            Some(ValueType::MapValue(map))
-                if !map.fields.is_empty() && !FirestoreVector::is_vector(value) =>
-            {
+        match Inside::of(value) {
+            Some(Inside::Map(map)) => {
                 for name in sorted_keys(&map.fields) {
                     self.flatten_into(&path.field(name), &map.fields[name], rows);
                 }
             }
-            Some(ValueType::ArrayValue(array)) if !array.values.is_empty() => {
+            Some(Inside::Array(array)) => {
                 for (index, element) in array.values.iter().enumerate() {
                     self.flatten_into(&path.element(index), element, rows);
                 }
             }
-            _ => self.push_leaf(path.to_string(), value, rows),
+            None => self.push_leaf(path.to_string(), value, rows),
         }
     }
 
