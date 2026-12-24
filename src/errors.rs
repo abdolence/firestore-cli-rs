@@ -49,8 +49,6 @@ pub enum FsqError {
     #[error(transparent)]
     InvalidMetaArgument(InvalidMetaArgument),
     #[error(transparent)]
-    MissingMetaArgument(MissingMetaArgument),
-    #[error(transparent)]
     UnclosedQuote(UnclosedQuote),
     #[error("{}", .0.to_string().trim().trim_start_matches("error: "))]
     MetaArguments(#[from] clap::Error),
@@ -70,8 +68,6 @@ pub enum FsqError {
     RowOutOfRange(RowOutOfRange),
     #[error(transparent)]
     FileAccessFailed(FileAccessFailed),
-    #[error("export needs a collection or --sql")]
-    ExportWithoutSource,
     #[error("export --sql runs a SELECT, and this statement is not one")]
     ExportNeedsRows,
     #[error(transparent)]
@@ -158,13 +154,6 @@ pub struct InvalidMetaArgument {
 pub struct RowOutOfRange {
     pub row: NonZeroUsize,
     pub rows: usize,
-}
-
-#[derive(Debug, Error)]
-#[error("{command} needs {expected}")]
-pub struct MissingMetaArgument {
-    pub command: &'static str,
-    pub expected: &'static str,
 }
 
 #[derive(Debug, Error)]
@@ -487,10 +476,6 @@ impl FsqError {
             argument: argument.to_string(),
             expected,
         })
-    }
-
-    pub fn missing_meta_argument(command: &'static str, expected: &'static str) -> Self {
-        Self::MissingMetaArgument(MissingMetaArgument { command, expected })
     }
 
     /// The reader of piped output, such as `head`, stopped reading.

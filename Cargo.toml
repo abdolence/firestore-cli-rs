@@ -34,9 +34,9 @@ prettyplease = "0.3"
 # The crossterm backend of 0.30 uses crossterm 0.29, the version reedline uses.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reedline = "0.53"
-# preserve_order keeps the columns of a JSON row in the order of the table's columns.
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+# preserve_order keeps the columns of a JSON row in the order of the table's columns.
 serde_json = { version = "1", features = ["preserve_order"] }
 shlex = "2"
 similar = "3.2"
