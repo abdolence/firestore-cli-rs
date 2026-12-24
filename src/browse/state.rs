@@ -1388,11 +1388,6 @@ impl Browser {
         std::mem::take(&mut self.history)
     }
 
-    /// The filters this browser and the ones before it ran, for the next browser.
-    pub fn into_history(self) -> FilterHistory {
-        self.history
-    }
-
     /// The row under the tree cursor and its document, while the tree has the focus.
     pub fn tree_cursor(&self) -> Option<(&FirestoreDocument, Row<'_>)> {
         let level = &self.current;
@@ -2091,7 +2086,7 @@ mod tests {
             "books".parse().expect("a collection path"),
             FilterTail::default(),
             DOCUMENTS_PATH,
-            first.into_history(),
+            first.take_history(),
         );
         next.update(Message::EditFilter);
 

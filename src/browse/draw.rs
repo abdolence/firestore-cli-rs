@@ -879,7 +879,10 @@ mod tests {
             modifiers: KeyModifiers,
         ) -> Vec<String> {
             self.draw(browser);
-            pressed(browser, &mut self.viewport, KeyEvent::new(code, modifiers));
+            let key = KeyEvent::new(code, modifiers);
+            pressed(&mut self.viewport, browser.mode(), key, |message| {
+                browser.update(message)
+            });
             self.draw(browser)
         }
 

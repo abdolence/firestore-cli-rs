@@ -83,27 +83,7 @@ pub async fn run(
 ) -> FsqResult<()> {
     require_terminal()?;
     let documents_path = connection.db.get_documents_path();
-    let (page, first_effect) = match target.collection {
-        Some(collection) => {
-            let (browser, query) = Browser::open(
-                collection,
-                target.filter,
-                documents_path,
-                std::mem::take(history),
-            );
-            (
-                Page::Browsing {
-                    browser: Box::new(browser),
-                    list: None,
-                },
-                query,
-            )
-        }
-        None => {
-            let (list, listing) = Collections::open(documents_path, None);
-            (Page::Collections(list), listing)
-        }
-    };
+    let (page, first_effect) = Page::open(target, documents_path, history);
     let on = Origin {
         project: &connection.project,
         database: &connection.database,
@@ -173,6 +153,31 @@ enum Page {
 }
 
 impl Page {
+    /// Opens the collection of `target`, with the filters of `history` to recall, which it takes,
+    /// else the list of the root collections.
+    fn open(
+        target: BrowseTarget,
+        documents_path: &str,
+        history: &mut FilterHistory,
+    ) -> (Self, Effect) {
+        let Some(collection) = target.collection else {
+            let (list, listing) = Collections::open(documents_path, None);
+            return (Self::Collections(list), listing);
+        };
+        let (browser, query) = Browser::open(
+            collection,
+            target.filter,
+            documents_path,
+            std::mem::take(history),
+        );
+        let browser = Box::new(browser);
+        let browsing = Self::Browsing {
+            browser,
+            list: None,
+        };
+        (browsing, query)
+    }
+
     fn update(&mut self, message: Message) -> Option<Effect> {
         match self {
             Self::Databases(databases) => databases.update(message),
@@ -189,18 +194,16 @@ impl Page {
         }
     }
 
-    fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+    fn mode(&self) -> Mode {
         match self {
-            Self::Databases(databases) => {
-                let message = list_message_for(viewport, databases.mode(), key)?;
-                databases.update(message)
-            }
-            Self::Collections(collections) => {
-                let message = list_message_for(viewport, collections.mode(), key)?;
-                collections.update(message)
-            }
-            Self::Browsing { browser, .. } => pressed(browser, viewport, key),
+            Self::Databases(databases) => databases.mode(),
+            Self::Collections(list) => list.mode(),
+            Self::Browsing { browser, .. } => browser.mode(),
         }
+    }
+
+    fn pressed(&mut self, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+        pressed(viewport, self.mode(), key, |message| self.update(message))
     }
 
     /// Opens the collection chosen from the list, with the filters of `history` to recall, which it
@@ -214,16 +217,11 @@ impl Page {
         let Self::Collections(list) = self else {
             return None;
         };
-        let (browser, query) = Browser::open(
-            collection,
-            FilterTail::default(),
-            list.documents_path(),
-            std::mem::take(history),
-        );
-        let browsing = Self::Browsing {
-            browser: Box::new(browser),
-            list: None,
+        let target = BrowseTarget {
+            collection: Some(collection),
+            filter: FilterTail::default(),
         };
+        let (browsing, query) = Self::open(target, list.documents_path(), history);
         if let Self::Collections(chosen_from) = std::mem::replace(self, browsing) {
             if let Self::Browsing { list, .. } = self {
                 *list = Some(chosen_from);
@@ -294,22 +292,7 @@ impl Page {
         if !databases.awaits_client(request) {
             return None;
         }
-        let BrowseTarget { collection, filter } = databases.target().clone();
-        let (page, first_effect) = match collection {
-            Some(collection) => {
-                let (browser, query) =
-                    Browser::open(collection, filter, documents_path, std::mem::take(history));
-                let browsing = Self::Browsing {
-                    browser: Box::new(browser),
-                    list: None,
-                };
-                (browsing, query)
-            }
-            None => {
-                let (list, listing) = Collections::open(documents_path, None);
-                (Self::Collections(list), listing)
-            }
-        };
+        let (page, first_effect) = Self::open(databases.target().clone(), documents_path, history);
         *self = page;
         viewport.end_waits();
         Some(first_effect)
@@ -324,9 +307,9 @@ impl Page {
     }
 
     /// Gives the filters of the browser, if one is open, back to `history`.
-    fn return_history(self, history: &mut FilterHistory) {
+    fn return_history(&mut self, history: &mut FilterHistory) {
         if let Self::Browsing { browser, .. } = self {
-            *history = browser.into_history();
+            *history = browser.take_history();
         }
     }
 }
@@ -429,22 +412,16 @@ async fn browse(
     }
 }
 
-/// What `key` asks of a list in `mode`: while its popup is open, a move scrolls the popup and asks
-/// nothing of the list.
-fn list_message_for(viewport: &mut Viewport, mode: Mode, key: KeyEvent) -> Option<Message> {
-    let page_rows = viewport.page_rows();
-    if let (Mode::Popup, Some(movement)) = (mode, movement_for(key, page_rows)) {
-        viewport.scroll_popup(movement);
-        return None;
-    }
-    message_for(key, mode, page_rows)
-}
-
-/// Takes `key`: while a box is open over the panes, a move scrolls its text, and any other key
-/// goes to the browser as the message it stands for. The note of a copy shows until the next key.
-fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Option<Effect> {
+/// Takes `key` in `mode`: while a box is open over the page, a move scrolls its text, and any
+/// other key goes to `update` as the message it stands for. The note of a copy shows until the
+/// next key.
+fn pressed(
+    viewport: &mut Viewport,
+    mode: Mode,
+    key: KeyEvent,
+    update: impl FnOnce(Message) -> Option<Effect>,
+) -> Option<Effect> {
     viewport.copied = None;
-    let mode = browser.mode();
     let page_rows = viewport.page_rows();
     if let (Mode::Popup | Mode::Confirmation | Mode::ExternalEditor, Some(movement)) =
         (mode, movement_for(key, page_rows))
@@ -452,7 +429,7 @@ fn pressed(browser: &mut Browser, viewport: &mut Viewport, key: KeyEvent) -> Opt
         viewport.scroll_popup(movement);
         return None;
     }
-    let effect = browser.update(message_for(key, mode, page_rows)?);
+    let effect = update(message_for(key, mode, page_rows)?);
     if let Some(Effect::Copy { copied, .. }) = &effect {
         viewport.copied = Some(*copied);
     }
@@ -487,20 +464,28 @@ fn message_for(key: KeyEvent, mode: Mode, page_rows: usize) -> Option<Message> {
             _ => None,
         },
         Mode::Confirmation | Mode::ExternalEditor => confirmation_message_for(key, control),
-        Mode::FilterEditor => filter_message_for(key, control),
-        Mode::Narrowing => narrowing_message_for(key, control),
-        Mode::ValueEditor => value_message_for(key, control),
-        Mode::FieldName => field_name_message_for(key, control),
+        Mode::FilterEditor => match key.code {
+            KeyCode::Up => Some(Message::Recall(Recall::Older)),
+            KeyCode::Down => Some(Message::Recall(Recall::Newer)),
+            _ => line_message_for(key, control, Message::RunFilter, Message::CancelFilter),
+        },
+        // The filter editor's keys, except that ↑ and ↓ move through the names the text leaves.
+        Mode::Narrowing => match key.code {
+            KeyCode::Up => Some(Message::Move(Movement::Up(1))),
+            KeyCode::Down => Some(Message::Move(Movement::Down(1))),
+            _ => line_message_for(key, control, Message::RunFilter, Message::CancelFilter),
+        },
+        Mode::ValueEditor => {
+            line_message_for(key, control, Message::SubmitValue, Message::CancelValue)
+        }
+        Mode::FieldName => line_message_for(
+            key,
+            control,
+            Message::SubmitFieldName,
+            Message::CancelNewField,
+        ),
         Mode::FieldType => field_type_message_for(key, page_rows),
         Mode::Panes => pane_message_for(key, control, page_rows),
-    }
-}
-
-fn field_name_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::SubmitFieldName),
-        KeyCode::Esc => Some(Message::CancelNewField),
-        _ => line_edit_for(key, control).map(Message::Edit),
     }
 }
 
@@ -512,31 +497,16 @@ fn field_type_message_for(key: KeyEvent, page_rows: usize) -> Option<Message> {
     }
 }
 
-fn filter_message_for(key: KeyEvent, control: bool) -> Option<Message> {
+/// What `key` asks of a line being typed, which Enter ends with `enter` and Esc with `escape`.
+fn line_message_for(
+    key: KeyEvent,
+    control: bool,
+    enter: Message,
+    escape: Message,
+) -> Option<Message> {
     match key.code {
-        KeyCode::Enter => Some(Message::RunFilter),
-        KeyCode::Esc => Some(Message::CancelFilter),
-        KeyCode::Up => Some(Message::Recall(Recall::Older)),
-        KeyCode::Down => Some(Message::Recall(Recall::Newer)),
-        _ => line_edit_for(key, control).map(Message::Edit),
-    }
-}
-
-/// Like the filter editor, except that ↑ and ↓ move through the names the text leaves.
-fn narrowing_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::RunFilter),
-        KeyCode::Esc => Some(Message::CancelFilter),
-        KeyCode::Up => Some(Message::Move(Movement::Up(1))),
-        KeyCode::Down => Some(Message::Move(Movement::Down(1))),
-        _ => line_edit_for(key, control).map(Message::Edit),
-    }
-}
-
-fn value_message_for(key: KeyEvent, control: bool) -> Option<Message> {
-    match key.code {
-        KeyCode::Enter => Some(Message::SubmitValue),
-        KeyCode::Esc => Some(Message::CancelValue),
+        KeyCode::Enter => Some(enter),
+        KeyCode::Esc => Some(escape),
         _ => line_edit_for(key, control).map(Message::Edit),
     }
 }
@@ -1133,7 +1103,10 @@ mod tests {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<Effect> {
-        let effect = pressed(browser, viewport, KeyEvent::new(code, modifiers));
+        let key = KeyEvent::new(code, modifiers);
+        let effect = pressed(viewport, browser.mode(), key, |message| {
+            browser.update(message)
+        });
         drawn(browser, viewport);
         effect
     }
