@@ -284,9 +284,9 @@ Tree:
             records scanned: 2
 "#;
 
-    fn rendered(text: &str) -> String {
+    fn rendered(text: &str, colour: bool) -> String {
         View {
-            theme: &Theme::new(false),
+            theme: &Theme::new(colour),
             format: OutputFormat::Table,
             expanded: ExpandedMode::Off,
             width: None,
@@ -297,12 +297,19 @@ Tree:
 
     #[test]
     fn a_table_scan_plan_renders_as_a_tree_with_a_warning_naming_its_source() {
-        assert_eq!(rendered(TABLE_SCAN_PLAN), RENDERED_TABLE_SCAN_PLAN);
+        assert_eq!(rendered(TABLE_SCAN_PLAN, false), RENDERED_TABLE_SCAN_PLAN);
     }
 
     #[test]
     fn an_indexed_plan_has_no_table_scan_to_warn_about() {
-        assert!(!rendered(INDEXED_ANALYZE_PLAN).contains("Warning:"));
+        assert!(!rendered(INDEXED_ANALYZE_PLAN, false).contains("Warning:"));
+    }
+
+    #[test]
+    fn an_analyze_plan_is_coloured_by_what_each_line_says() {
+        let coloured = rendered(INDEXED_ANALYZE_PLAN, true).replace('\x1b', "\\e");
+
+        assert_eq!(coloured, COLOURED_INDEXED_ANALYZE_PLAN);
     }
 
     #[test]
@@ -319,6 +326,45 @@ Tree:
             ExecutionStats::default()
         );
     }
+
+    /// The escape character is written as `\e`.
+    const COLOURED_INDEXED_ANALYZE_PLAN: &str = r#"\e[1mExecution:\e[0m
+\e[2m results returned:\e[0m 2
+\e[2m query id:\e[0m d4205b232de07783
+\e[2m data bytes read:\e[0m 879 B
+\e[2m entity row scanned:\e[0m 1,502
+\e[2m index row scanned:\e[0m 2
+
+\e[1mBilling:\e[0m
+\e[2m read units:\e[0m 3
+
+\e[1mTree:\e[0m
+\e[36m\e[1m• Compute\e[0m
+│  $out_1: map("title", $title_1)
+│  \e[2mis query result:\e[0m true
+│
+│  \e[2mExecution:\e[0m
+│   \e[2mrecords returned: 2\e[0m
+│   \e[2mlatency: 8.63 ms (local 1.31 ms)\e[0m
+│
+└── \e[36m\e[1m• Fetch\e[0m
+    │  \e[2morder:\e[0m UNDEFINED
+    │  \e[2msource:\e[0m /books
+    │  \e[2minput record id:\e[0m $rid_1
+    │
+    │  \e[2mExecution:\e[0m
+    │   \e[2mrecords returned: 2\e[0m
+    │   \e[2mdata bytes read: 669 B\e[0m
+    │
+    └── \e[36m\e[1m• SequentialScan\e[0m
+           \e[2mindex:\e[0m \e[32m\e[1m/books (genre ASC, rating DESC)@[id = CICAgPifq5IJ]\e[0m
+           \e[2mranges:\e[0m /
+                   │----["Dystopian"]
+
+           \e[2mExecution:\e[0m
+            \e[2mrecords returned: 2\e[0m
+            \e[2mrecords scanned: 2\e[0m
+"#;
 
     const RENDERED_TABLE_SCAN_PLAN: &str = r#"Tree:
 • Compute
