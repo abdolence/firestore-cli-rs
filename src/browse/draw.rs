@@ -10,7 +10,7 @@ mod tree;
 use super::new_field::{NewField, NewFieldStep};
 use super::state::{Browser, Copied, Load, Movement, Pane, BROWSE_DOCUMENT_LIMIT};
 use super::tree::Listing;
-use crate::render::{cut_middle, ExpandedMode, OutputFormat, Theme, View, ANIMATION_TICK};
+use crate::render::{cut_middle, widest, ExpandedMode, OutputFormat, Theme, View, ANIMATION_TICK};
 use firestore::FirestoreDocument;
 use indicatif::ProgressStyle;
 use order::OrderColumn;
@@ -393,11 +393,7 @@ fn document_id(document: &FirestoreDocument) -> &str {
 
 /// The columns the longest ID of `documents` takes.
 fn longest_id(documents: &[FirestoreDocument]) -> usize {
-    documents
-        .iter()
-        .map(|document| Span::from(document_id(document)).width())
-        .max()
-        .unwrap_or_default()
+    widest(documents.iter().map(document_id))
 }
 
 #[cfg(test)]

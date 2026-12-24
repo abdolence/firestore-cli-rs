@@ -1,5 +1,6 @@
+use crate::render::widest;
 use ratatui::style::Stylize;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 /// The keys of one place of the browser, and what each does there.
 pub(super) struct HelpSection {
@@ -16,12 +17,8 @@ const HELP_MAX_WIDTH: usize = 80;
 
 /// The columns the widest line of the help takes, at most [`HELP_MAX_WIDTH`].
 pub(super) fn help_width(sections: &'static [HelpSection]) -> usize {
-    let action_column = action_column(sections);
-    keys(sections)
-        .map(|(_, action)| action_column + Span::from(*action).width())
-        .max()
-        .unwrap_or_default()
-        .min(HELP_MAX_WIDTH)
+    let widest_action = widest(keys(sections).map(|(_, action)| action));
+    (action_column(sections) + widest_action).min(HELP_MAX_WIDTH)
 }
 
 /// The lines of the help in `width` columns, an action that wraps going on under itself.
@@ -56,11 +53,7 @@ fn keys(
 
 /// The column the actions start at, two after the longest keys.
 fn action_column(sections: &'static [HelpSection]) -> usize {
-    let widest = keys(sections)
-        .map(|(keys, _)| Span::from(*keys).width())
-        .max()
-        .unwrap_or_default();
-    HELP_INDENT + widest + 2
+    HELP_INDENT + widest(keys(sections).map(|(keys, _)| keys)) + 2
 }
 
 pub(super) const LIST_HELP_SECTIONS: &[HelpSection] = &[

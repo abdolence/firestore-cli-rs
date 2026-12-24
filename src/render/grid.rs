@@ -1,6 +1,6 @@
 use super::fit::TableText;
 use super::value::is_summarised;
-use super::{ExpandedMode, OutputFormat, View};
+use super::{widest, ExpandedMode, OutputFormat, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::FirestoreDocument;
@@ -239,12 +239,7 @@ impl View<'_> {
     }
 
     fn expanded_text(&self, grid: &Grid) -> String {
-        let key_width = grid
-            .columns
-            .iter()
-            .map(|column| console::measure_text_width(column))
-            .max()
-            .unwrap_or_default();
+        let key_width = widest(&grid.columns);
         let mut out = String::new();
         for (position, row) in grid.rows.iter().enumerate() {
             let mut lines = Vec::new();
@@ -264,25 +259,8 @@ impl View<'_> {
                     ));
                 }
             }
-            let widest = lines
-                .iter()
-                .map(|line| console::measure_text_width(line))
-                .max()
-                .unwrap_or_default();
-            let title = format!("-[ RECORD {} ]", position + 1);
-            let padding = widest.saturating_sub(title.len()).max(1);
-            out.push_str(
-                &self
-                    .theme
-                    .muted
-                    .apply_to(format!("{title}{}", "-".repeat(padding)))
-                    .to_string(),
-            );
-            out.push('\n');
-            for line in lines {
-                out.push_str(&line);
-                out.push('\n');
-            }
+            let title = format!("RECORD {}", position + 1);
+            out.push_str(&self.titled_block("-", &title, &lines));
         }
         out
     }

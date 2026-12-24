@@ -1,4 +1,4 @@
-use super::cut_middle;
+use super::{cut_middle, widest};
 use comfy_table::{presets, Cell as TableCell, ContentArrangement, Table, TableStyle};
 
 /// What the table preset adds around every column: a space on each side and a separator.
@@ -31,7 +31,11 @@ impl TableText {
     pub fn fit_to(&mut self, width: usize) {
         let available = width.saturating_sub(self.frame_width());
         let natural = self.column_widths();
-        let header_widths: Vec<usize> = self.header.iter().map(|cell| line_width(cell)).collect();
+        let header_widths: Vec<usize> = self
+            .header
+            .iter()
+            .map(|cell| widest(cell.lines()))
+            .collect();
         let narrowest = vec![MIN_COLUMN_WIDTH; natural.len()];
         let fitted = shrink(
             shrink(natural, &header_widths, available),
@@ -88,22 +92,14 @@ impl TableText {
     fn column_widths(&self) -> Vec<usize> {
         (0..self.header.len())
             .map(|column| {
-                std::iter::once(&self.header[column])
-                    .chain(self.rows.iter().map(|row| &row[column]))
-                    .map(|cell| line_width(cell))
-                    .max()
-                    .unwrap_or_default()
+                widest(
+                    std::iter::once(&self.header[column])
+                        .chain(self.rows.iter().map(|row| &row[column]))
+                        .flat_map(|cell| cell.lines()),
+                )
             })
             .collect()
     }
-}
-
-/// The width of the widest line of a cell, which may span lines.
-fn line_width(cell: &str) -> usize {
-    cell.lines()
-        .map(console::measure_text_width)
-        .max()
-        .unwrap_or_default()
 }
 
 /// Narrows the widest column one character at a time, never below its floor, until the widths

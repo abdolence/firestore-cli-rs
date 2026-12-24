@@ -3,7 +3,7 @@ use super::{ListLevel, Viewport};
 use crate::browse::databases::{Databases, Opening};
 use crate::connection::DatabaseId;
 use crate::databases::DatabaseRow;
-use crate::render::cut_middle;
+use crate::render::{cut_middle, widest};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::ListItem;
@@ -80,16 +80,11 @@ struct Columns {
 impl Columns {
     /// The widths for `rows` in `room` columns, where an ID never takes more than half.
     fn of(rows: &[&DatabaseRow], room: usize) -> Self {
-        let widest = |text: fn(&DatabaseRow) -> String| {
-            rows.iter()
-                .map(|row| Span::from(text(row)).width())
-                .max()
-                .unwrap_or_default()
-        };
+        let column = |text: fn(&DatabaseRow) -> String| widest(rows.iter().map(|row| text(row)));
         Self {
-            id: widest(|row| row.id.to_string()).min((room / 2).max(CURRENT_MARKER.len())),
-            edition: widest(|row| Cells::of(row).edition),
-            database_type: widest(|row| Cells::of(row).database_type),
+            id: column(|row| row.id.to_string()).min((room / 2).max(CURRENT_MARKER.len())),
+            edition: column(|row| Cells::of(row).edition),
+            database_type: column(|row| Cells::of(row).database_type),
         }
     }
 

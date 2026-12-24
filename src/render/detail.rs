@@ -58,26 +58,7 @@ impl View<'_> {
             .into_borderless_table(self.width)
             .to_string();
         let lines: Vec<&str> = table.lines().map(str::trim_end).collect();
-        let widest = lines
-            .iter()
-            .map(|line| console::measure_text_width(line))
-            .max()
-            .unwrap_or_default();
-        let title = format!("─[ {title} ]");
-        let padding = widest
-            .saturating_sub(console::measure_text_width(&title))
-            .max(1);
-        let mut out = format!(
-            "{}\n",
-            self.theme
-                .muted
-                .apply_to(format!("{title}{}", "─".repeat(padding)))
-        );
-        for line in lines {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out
+        self.titled_block("─", &title, &lines)
     }
 
     fn detail_rows(&self, document: &FirestoreDocument, order: &[String]) -> Vec<Vec<String>> {

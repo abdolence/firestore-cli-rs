@@ -43,6 +43,15 @@ pub fn animated(bar: ProgressBar, template: &str) -> ProgressBar {
     bar
 }
 
+/// The columns the widest of `texts` takes in a terminal, ANSI codes left out.
+pub fn widest<T: AsRef<str>>(texts: impl IntoIterator<Item = T>) -> usize {
+    texts
+        .into_iter()
+        .map(|text| console::measure_text_width(text.as_ref()))
+        .max()
+        .unwrap_or_default()
+}
+
 /// `count` and the noun that fits it: `1 row`, `2 rows`.
 pub fn counted<N>(count: N, singular: &str, plural: &str) -> String
 where
@@ -130,4 +139,25 @@ pub struct View<'a> {
     pub width: Option<usize>,
     /// The documents path of the database, which names and references are shown relative to.
     pub documents_path: &'a str,
+}
+
+impl View<'_> {
+    /// `lines` under a line that holds `title` and runs on in `rule` as far as the widest of them,
+    /// and at least one column past the title.
+    fn titled_block(&self, rule: &str, title: &str, lines: &[impl AsRef<str>]) -> String {
+        let title = format!("{rule}[ {title} ]");
+        let padding = widest(lines)
+            .saturating_sub(console::measure_text_width(&title))
+            .max(1);
+        let head = self
+            .theme
+            .muted
+            .apply_to(format!("{title}{}", rule.repeat(padding)));
+        let mut out = format!("{head}\n");
+        for line in lines {
+            out.push_str(line.as_ref());
+            out.push('\n');
+        }
+        out
+    }
 }

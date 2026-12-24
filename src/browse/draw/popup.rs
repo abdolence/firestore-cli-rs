@@ -12,7 +12,7 @@ use crate::browse::write::{
 };
 use crate::errors::FsqError;
 use crate::field_path::FieldPath;
-use crate::render::{counted, cut_middle, type_name, View};
+use crate::render::{counted, cut_middle, type_name, widest, View};
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::Value;
 use firestore::{FirestoreDb, FirestoreVector};
@@ -234,13 +234,8 @@ impl Browser {
             Hint::new("Esc", "cancel", 2),
         ];
         let names: Vec<String> = FieldType::ALL.iter().map(ToString::to_string).collect();
-        let marker = Span::from(SELECTION_MARKER).width();
-        let widest = names
-            .iter()
-            .map(|name| marker + Span::from(name.as_str()).width())
-            .max()
-            .unwrap_or_default();
-        let inner_width = box_width(body, widest, &title, &hints);
+        let natural_width = Span::from(SELECTION_MARKER).width() + widest(&names);
+        let inner_width = box_width(body, natural_width, &title, &hints);
         let (area, rows) = box_area(body, inner_width, names.len());
         viewport.page_rows = rows;
         let position = FieldType::ALL.iter().position(|listed| *listed == selected);
@@ -630,10 +625,7 @@ impl<'a> PopupText<'a> {
     /// The columns the widest line takes, unwrapped.
     fn natural_width(&self) -> usize {
         match self {
-            Self::Text(text) => text_lines(text)
-                .map(|line| Span::from(line.as_ref()).width())
-                .max()
-                .unwrap_or_default(),
+            Self::Text(text) => widest(text_lines(text)),
             Self::Hex(bytes) => hex_line_width(bytes.len().min(HEX_BYTES_PER_LINE)),
             Self::Help(sections) => help_width(sections),
             Self::Marked(lines) => lines
