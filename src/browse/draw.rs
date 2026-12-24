@@ -1086,8 +1086,8 @@ mod tests {
 
         let shown = screen.draw(&browser);
 
-        let note = "nothing was written: the document changed since it was read, and the diff is \
-                    against what it holds now";
+        let note =
+            "the document changed since it was read, and the diff is against what it holds now";
         assert!(!shown.iter().any(|line| line.contains(note)), "{shown:#?}");
         let words: Vec<&str> = shown
             .iter()

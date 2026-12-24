@@ -366,8 +366,7 @@ impl Stage {
         match self {
             Self::Asking(None) => Vec::new(),
             Self::Asking(Some(Note::Changed)) => vec![MarkedLine::note(
-                "nothing was written: the document changed since it was read, and the diff is \
-                 against what it holds now"
+                "the document changed since it was read, and the diff is against what it holds now"
                     .yellow(),
             )],
             Self::Asking(Some(Note::WriteStopped)) => vec![MarkedLine::note(

@@ -484,7 +484,7 @@ pub enum WriteOutcome {
     /// The document as stored, with its new update time and any value the server set.
     Written(FirestoreDocument),
     Deleted,
-    /// The precondition did not hold, so nothing was written.
+    /// The precondition did not hold, so this write changed nothing.
     Stale,
 }
 
