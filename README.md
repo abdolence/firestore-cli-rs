@@ -190,8 +190,8 @@ my-project/my-database (enterprise)> \x full 2
 * the fields come in the order the statement selects them, then by name, and `__create_time__` and `__update_time__`
   close the block when the result carries them;
 * in the REPL, the hint `\x full N shows every field of row N` follows the footer when the table cut a cell, showed a
-  map, an array or bytes in summary, or was cut to fit the terminal. A table that showed every value whole has no hint,
-  and neither have a script, piped input or `--format json` and `jsonl`.
+  map, an array or bytes in summary, or was cut to fit the terminal. A table that showed every value whole has no hint.
+  Scripts, piped input, and `--format json` and `jsonl` do not show it.
 
 ## Query plans
 
@@ -240,10 +240,10 @@ The main keys are below, and `?` in the browser lists them all:
 | `/` | edits the filter; ↑ and ↓ recall the filters that ran, Enter runs it and Esc closes the editor; in the lists of collections and databases, narrows the list by typing |
 | `f` | opens the filter editor with `WHERE <path> = <value>` for the leaf under the cursor |
 | `y`, `Y` | copies the value under the cursor, or its path, to the clipboard |
-| `e` | edits the value under the cursor, or in the popup of a value, on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
-| `E` | edits the value under the cursor, or in the popup of a value, in `$VISUAL` or `$EDITOR` as tagged JSON |
-| `d` | deletes the field under the cursor, or in the popup of a value, or in the documents the selected document, once the change is confirmed; `R` at the confirmation also deletes every document under it |
-| `a` | adds a field next to the one under the cursor or in the popup of its value, or inside the open map under it or the map of a popup: its name, its type, then its value, once the change is confirmed |
+| `e` | edits the value under the cursor, or the one in the popup: on one line, or in `$VISUAL` or `$EDITOR` when the value does not fit on one; in the documents, edits the selected document |
+| `E` | edits the value under the cursor, or the one in the popup, in `$VISUAL` or `$EDITOR` as tagged JSON |
+| `d` | deletes the field under the cursor or shown in the popup, or in the documents the selected document, once the change is confirmed; `R` at the confirmation also deletes every document under it |
+| `a` | adds a field next to the one under the cursor or shown in the popup, or inside an open map or a map in the popup; asks for the name, the type and the value of the new field, and writes it once the change is confirmed |
 | `n` | in the documents, creates a document in `$VISUAL` or `$EDITOR`, once the change is confirmed |
 | `D` | in the documents, copies the selected document under a new ID, once the change is confirmed |
 | `r` | reads the documents again, or lists the collections or the databases again |
@@ -256,8 +256,8 @@ The main keys are below, and `?` in the browser lists them all:
   ``SELECT * FROM `<collection>` `` with the filter after it, and adds `LIMIT 100` when the filter has no `LIMIT` of its
   own;
 * in the REPL the rest of the line after the collection is the filter, kept as typed, so a string in it needs no extra
-  quoting, and `--filter` is not a flag there. `fsq browse` takes it with `--filter`. A `;` at the end of the filter is
-  dropped;
+  quoting. `fsq browse` takes the filter with `--filter`, which is not a flag in the REPL. A `;` at the end of the
+  filter is dropped;
 * the filter runs as a pipeline, which needs an Enterprise edition database. On a Standard edition database the browser
   without a filter shows the first 100 documents by ID, and a filter shows the refusal.
 
@@ -265,8 +265,8 @@ The main keys are below, and `?` in the browser lists them all:
 
 * a filter that fails opens in the editor with its error under it, and the documents read before it stay. `/` opens
   the filter that failed again;
-* the first read without a filter, such as a subcollection opened, and `r` over documents already read leave the editor
-  closed when they fail, and the error shows under the keys at the bottom;
+* the editor stays closed when the first read of a collection without a filter fails, such as of a subcollection just
+  opened, and when `r` fails while documents are on show. The error shows under the keys at the bottom;
 * Ctrl-G shows any error whole.
 
 **Collection list**
@@ -297,12 +297,13 @@ The main keys are below, and `?` in the browser lists them all:
   from. `fsq browse` starts at the collection list of the database `-d` names;
 * when that database does not exist, such as with a mistyped `-d` or a project without `(default)`, `fsq browse` starts
   at the list of databases instead, with Firestore's error under the keys, to choose one that exists. No row is the
-  current one then. A collection and a filter named on the command line, as in
-  `fsq browse books -d typo --filter "WHERE pages > 100"`, open in the database chosen, and Firestore's error shows if
-  the database or the query fails. Only `fsq browse` does this: the REPL and the other commands fail with Firestore's
-  error when their database does not exist, and so does `\c` with one;
-* databases in Datastore mode are left out, except the current one. Every other database is listed, whatever its
-  edition or type, and the edition and type only inform: a database that cannot be opened shows Firestore's error;
+  current one then;
+* `fsq browse books -d typo --filter "WHERE pages > 100"` opens `books` with that filter in the database chosen from the
+  list. Firestore's error shows if the database or the query fails;
+* only `fsq browse` starts at the list when the database does not exist. The REPL and the other commands fail with
+  Firestore's error instead, and so does `\c` to such a database;
+* databases in Datastore mode are left out, except the current one. Every other database is listed and can be chosen,
+  whatever its edition or type. One that cannot be opened shows Firestore's error;
 * `/` narrows the list to the databases whose ID contains what is typed, as it does the list of collections;
 * when Firestore could not reach a location, the list holds the databases of the others, the title says `incomplete`
   and the unreachable locations show under the keys;
@@ -337,61 +338,67 @@ The main keys are below, and `?` in the browser lists them all:
 * a text that does not read as a value of the type of the field shows its error under the editor, which stays open
   with the text;
 * `e` on a map, an array, bytes or a string over several lines opens `$VISUAL`, else `$EDITOR`, else `vi`, on a
-  temporary file that holds the value, and the browser comes back as it was left once the editor exits. A string is
-  its text, bytes are the hex dump the popup shows, and any other value is the tagged JSON `y` copies. When a hex dump
-  is read back, whitespace is left out, and so is the offset that starts a line, eight hex digits and two spaces as the
-  dump writes it. Eight digits typed without the two spaces are four bytes, and so is an offset left alone on its line
-  once an editor strips the spaces after it: delete the line whole with its bytes;
+  temporary file that holds the value. The browser comes back as it was left once the editor exits;
+* in that file a string is its text, bytes are the hex dump the popup shows, and any other value is the tagged JSON
+  `y` copies;
+* a hex dump is read back without its whitespace and without the offset that starts a line, which is eight hex digits
+  and two spaces as the dump writes it. Eight digits without the two spaces are read as four bytes. To remove all the
+  bytes of a line, delete its offset too, because an editor that strips trailing spaces turns a lone offset into four
+  bytes;
 * `e` on an element of an array edits the whole array. `e` does nothing on a null;
 * `E` edits any value as tagged JSON, which names the type, so `{"$int": "5"}` in place of a string writes an
   integer and `null` writes a null;
-* `e` in the documents edits the selected document as the tagged JSON document `fsq export` writes, `__name__`
-  included, and the write replaces the whole document. A changed `__name__` is refused, since an edit keeps the ID, and
-  `D` copies a document under a new one;
+* `e` in the documents edits the selected document as the tagged JSON document `fsq export` writes, `__name__` included,
+  and the write replaces the whole document. A changed `__name__` is refused, since an edit keeps the ID. `D` copies the
+  document under a new ID;
 * a file that does not read shows its error. `e` opens the editor again on the text as it was saved, and `n` discards
-  it. A file that reads as the value the document holds, or an editor that exits with an error, such as `:cq` in Vim,
-  writes nothing. An editor that returns at once, such as `code` without `--wait`, reads back the file as it opened,
-  so nothing is written;
+  it;
+* nothing is written when the file reads as the value the document holds, or when the editor exits with an error, such
+  as `:cq` in Vim;
+* when an existing value is edited with an editor that returns at once, such as `code` without `--wait`, the file is
+  read back as it was opened, so nothing is written;
 * `n` in the documents opens `$VISUAL` or `$EDITOR` on a new document of the collection on show, a subcollection
-  included: `{"__name__": "books/"}`, with no fields. The ID goes after the `/`. A `__name__` left as the collection
-  path and a `/`, left empty or left out, gives the document a new UUID v7, which the confirmation shows in the path
-  before the write. A `__name__` in another collection, or deeper down, is refused;
+  included: `{"__name__": "books/"}`, with no fields. The ID goes after the `/`;
+* a `__name__` left as the collection path and a `/`, left empty or left out, gives the document a new UUID v7, which
+  the confirmation shows in the path before the write. A `__name__` in another collection, or deeper down, is refused;
 * `D` in the documents opens the same editor on the fields of the selected document, with `__name__` left for a new
   ID. A file saved as it opened writes the copy, while the `n` template saved as it opened writes nothing;
 * a new document is written only while no document has its name, so it never replaces one. When the ID is taken,
   nothing is written, and `e` goes back to the editor with the text as it was left. The confirmation shows no value
   before the change;
-* after the write the new document shows under the cursor and takes the selection, or takes the place of a row of the
-  same name, and its tree is marked "new, may not match the filter" until `r` reads the documents again;
+* after the write the new document shows below the cursor and takes the selection, or takes the place of a row of the
+  same name. Its tree is marked "new, may not match the filter" until `r` reads the documents again;
 * `d` deletes the field under the cursor, or in the documents the selected document. An element of an array is not
-  deleted alone, since arrays are written whole. `y` deletes the document alone and leaves its subcollections, which
-  the confirmation names. When the document has subcollections, `R` also deletes every document under it, at any
-  depth;
+  deleted alone, since arrays are written whole;
+* for a document, `y` at the confirmation deletes it alone and leaves its subcollections, which the confirmation names.
+  When the document has subcollections, `R` also deletes every document under it, at any depth;
 * a delete with `R` is not atomic. It deletes the documents under the document in batches of 500, each document after
-  the documents under it, and the document itself last, with the update time it was read with. The documents under a
-  document that does not exist go too. The confirmation counts the documents deleted as it goes, and Ctrl-C stops the
-  delete once the batch in flight is answered. A second Ctrl-C stops waiting for that batch;
-* a delete with `R` first reads the document. When it changed since it was read, nothing is deleted, and the
-  confirmation shows the delete over what the document holds now, as after a stale write;
-* a delete with `R` that stops or fails keeps the document, and the confirmation shows how many documents under it were
-  deleted. A stop leaves no document under one that was deleted, and `n` closes the confirmation. After a second Ctrl-C
-  the batch in flight may still delete documents, the document itself among them, and `r` shows what stays;
-* `a` adds a field next to the one under the cursor or in the popup of its value, or inside the open map under the
-  cursor or the map of a popup. On
-  the `subcollections` row it adds a top-level field, so a document without fields gets its first one there. In an
-  array `a` does nothing, since arrays are written whole;
+  the documents under it. The document itself goes last, with the update time it was read with. The documents under a
+  document that does not exist are deleted too;
+* while a delete with `R` runs, the confirmation counts the documents deleted. Ctrl-C stops the delete once the batch in
+  flight is answered, and a second Ctrl-C stops waiting for that batch;
+* a delete with `R` first reads the document. When the document changed since the browser read it, nothing is deleted,
+  and the confirmation shows the delete over what the document holds now, as after a stale write;
+* a delete with `R` that stops or fails keeps the document. The confirmation shows how many documents under it were
+  deleted, and `n` closes it. After a stop, no document is left under a deleted one;
+* after a second Ctrl-C the batch in flight may still delete documents, the document itself among them, and `r` shows
+  what stays;
+* `a` adds a field next to the one under the cursor or shown in the popup. On an open map, or a map shown in the popup,
+  the field goes inside the map. On the `subcollections` row it adds a top-level field, so a document without fields
+  gets its first one there. In an array `a` does nothing, since arrays are written whole;
 * a new field asks for its name, then for its type from a list of string, integer, double, boolean, timestamp, null,
   map, array, reference, geopoint and bytes, then for its value. An empty name is refused, and so is the name of a
   field beside it. A name such as `first name` needs no quotes;
-* a string, a number, a boolean, a timestamp, a reference or a geopoint opens the value editor with no text, and bytes
-  open `$VISUAL` or `$EDITOR` on an empty file, which saved empty writes empty bytes. A null, a map and an array go
-  straight to the confirmation, the map and the array empty;
+* for a string, a number, a boolean, a timestamp, a reference or a geopoint the value editor opens with no text. For
+  bytes, `$VISUAL` or `$EDITOR` opens on an empty file, and saved empty it writes empty bytes. A null, a map and an
+  array go straight to the confirmation, and a new map or array is empty;
 * Esc at the name, the type or the value drops the new field and writes nothing. The confirmation shows no value before
   the change;
 * a change to a field writes that field alone, and every write carries the update time the document was read with.
   When the document changed since, Firestore refuses the write, and the browser reads the document again and shows the
-  same change over what it holds now. When it was deleted since, a change to a field is not written, and `e` still
-  opens its text, while an edit of the whole document creates the document again;
+  same change over what it holds now;
+* when the document was deleted after the browser read it, a change to a field is not written, though `e` still opens
+  the text of the change. An edit of the whole document creates the document again;
 * after a write the browser shows the document as Firestore returned it, with the cursor and the open maps kept, and
   reads nothing else again.
 
@@ -680,14 +687,16 @@ The output covers:
 
 These are refused before anything is sent, with an error that names the construct:
 
-* `UNION`, `UNNEST` in `FROM`, subqueries, variables, and so a join, which the translation writes as a subquery and
-  an `UNNEST`. `IN UNNEST(..)` in a condition is shown;
+* `UNION`, `UNNEST` in `FROM`, subqueries and variables. A join is refused too, because the translation writes it as a
+  subquery and an `UNNEST`. `IN UNNEST(..)` in a condition is shown;
 * `* EXCEPT`, and a column written beside `*`;
 * the sources `documents(..)`, `database()` and `subcollection(..)`;
-* a parameter whose value the translation reads when it builds the pipeline: `LIMIT @n`, `OFFSET @n`, the
-  percentage of `TABLESAMPLE`, `__name__ = @id` and the other comparisons on `__name__`, the key of a subscript as in
-  `x[@key]`, and the arguments and distance of a search, as in `document_matches(@query)` or
-  `geo_distance(..) <= @metres`. Write the value in the text instead.
+* a parameter in one of these places, because the translation reads its value when it builds the pipeline. Write the
+  value in the text instead:
+  * `LIMIT @n`, `OFFSET @n` and the percentage of `TABLESAMPLE`;
+  * `__name__ = @id` and the other comparisons on `__name__`;
+  * the key of a subscript, as in `x[@key]`;
+  * the arguments and distance of a search, as in `document_matches(@query)` or `geo_distance(..) <= @metres`.
 
 A statement that is not a `SELECT`, such as `INSERT`, `UPDATE`, `DELETE`, an index statement, `EXPLAIN` or `SHOW`, is
 refused too, since only a `SELECT` has fluent code.
@@ -734,8 +743,8 @@ With no sample, it has the field when the statement selects `__name__`.
 
 ### Naming and arguments
 
-The struct and the function are named after the collection, `BooksRow` and `query_books` for `books`, and a field
-after the name of its value in the row, in snake case, with a `serde` rename when the two differ. A name that Rust
+The struct and the function are named after the collection, `BooksRow` and `query_books` for `books`. A field takes the
+name of its value in the row, in snake case, with a `serde` rename when the two differ. A name that Rust
 cannot use, such as a keyword or one that starts with a digit, is made valid, and a name that another one took gets a
 suffix, as `db_2` does for a parameter named `db`.
 
