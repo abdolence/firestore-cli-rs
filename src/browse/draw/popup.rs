@@ -1,4 +1,5 @@
 use super::footer::{Hint, Hints};
+use super::help::{help_lines, help_width, HelpSection, HELP_SECTIONS, LIST_HELP_SECTIONS};
 use super::{PopupScroll, Viewport, CURSOR_BAR, SELECTION_MARKER};
 use crate::browse::external::ExternalDraft;
 use crate::browse::hex::{hex_lines, HEX_BYTES_PER_LINE, HEX_OFFSET_WIDTH};
@@ -127,30 +128,25 @@ impl Browser {
             lines.extend(listing.confirmation_lines(self.offers_recursive_delete()));
         }
         let stage_lines = match confirmation.stage() {
-            _ if edit.is_gone() => vec![MarkedLine::note(
-                "the document no longer exists",
-                Style::new().red(),
-            )],
+            _ if edit.is_gone() => vec![MarkedLine::note("the document no longer exists".red())],
             Stage::Asking(None) => Vec::new(),
             Stage::Asking(Some(Note::Changed)) => vec![MarkedLine::note(
                 "nothing was written: the document changed since it was read, and the diff is \
-                 against what it holds now",
-                Style::new().yellow(),
+                 against what it holds now"
+                    .yellow(),
             )],
             Stage::Asking(Some(Note::WriteStopped)) => vec![MarkedLine::note(
-                "stopped waiting: the write may have reached Firestore, and y tries again",
-                Style::new().yellow(),
+                "stopped waiting: the write may have reached Firestore, and y tries again".yellow(),
             )],
             Stage::Asking(Some(Note::ReadStopped)) => vec![MarkedLine::note(
-                "stopped reading the document again, and y tries the write again",
-                Style::new().yellow(),
+                "stopped reading the document again, and y tries the write again".yellow(),
             )],
             Stage::Exists => vec![MarkedLine::note(
                 "nothing was written: a document of this name exists, and e gives the new one \
-                 another",
-                Style::new().red(),
+                 another"
+                    .red(),
             )],
-            Stage::Writing => vec![MarkedLine::note("writing…", Style::new().yellow())],
+            Stage::Writing => vec![MarkedLine::note("writing…".yellow())],
             Stage::DeletingRecursively(progress) => {
                 let deleted = counted(progress.deleted, "document", "documents");
                 let text = if progress.stopping {
@@ -158,16 +154,13 @@ impl Browser {
                 } else {
                     format!("deleting… {deleted} deleted so far")
                 };
-                vec![MarkedLine::note(&text, Style::new().yellow())]
+                vec![MarkedLine::note(text.yellow())]
             }
             Stage::DeletedPartly(partial) => partial.lines(),
-            Stage::Reading => vec![MarkedLine::note(
-                "reading the document again…",
-                Style::new().yellow(),
-            )],
+            Stage::Reading => vec![MarkedLine::note("reading the document again…".yellow())],
             Stage::Failed(error) => vec![
-                MarkedLine::note(&format!("error: {error}"), Style::new().red()),
-                MarkedLine::note("y tries again", Style::new().dim()),
+                MarkedLine::note(format!("error: {error}").red()),
+                MarkedLine::note("y tries again".dim()),
             ],
         };
         if !stage_lines.is_empty() {
@@ -235,9 +228,9 @@ impl Browser {
                 .collect(),
         };
         let lines = vec![
-            MarkedLine::note(&format!("error: {error}"), Style::new().red()),
+            MarkedLine::note(format!("error: {error}").red()),
             MarkedLine::blank(),
-            MarkedLine::note("nothing was written", Style::new().dim()),
+            MarkedLine::note("nothing was written".dim()),
         ];
         let hints = vec![Hint::new("e", "edit", 2), Hint::new("n", "discard", 3)];
         draw_box(
@@ -406,7 +399,7 @@ impl ValueChange {
     /// others after a `-` or a `+`.
     fn lines(&self, view: &View<'_>) -> Vec<MarkedLine> {
         if self.changes_nothing() {
-            return vec![MarkedLine::note("no change", Style::new().dim())];
+            return vec![MarkedLine::note("no change".dim())];
         }
         let [before, after] = self.texts(view);
         TextDiff::configure()
@@ -468,41 +461,29 @@ impl Listing {
     fn confirmation_lines(&self, offers_recursive: bool) -> Vec<MarkedLine> {
         match self {
             Self::Listed(collection_ids) if collection_ids.is_empty() => {
-                vec![MarkedLine::note("no subcollections", Style::new().dim())]
+                vec![MarkedLine::note("no subcollections".dim())]
             }
             Self::Listed(collection_ids) => {
                 let names: Vec<String> = collection_ids.iter().map(ToString::to_string).collect();
                 let names = names.join(", ");
                 if offers_recursive {
                     vec![
+                        MarkedLine::note(format!("y leaves the subcollections: {names}").yellow()),
                         MarkedLine::note(
-                            &format!("y leaves the subcollections: {names}"),
-                            Style::new().yellow(),
-                        ),
-                        MarkedLine::note(
-                            "R deletes them too, with every document under them",
-                            Style::new().yellow(),
+                            "R deletes them too, with every document under them".yellow(),
                         ),
                     ]
                 } else {
                     vec![MarkedLine::note(
-                        &format!("the subcollections stay: {names}"),
-                        Style::new().yellow(),
+                        format!("the subcollections stay: {names}").yellow(),
                     )]
                 }
             }
-            Self::Pending(_) => vec![MarkedLine::note(
-                "listing the subcollections…",
-                Style::new().dim(),
-            )],
+            Self::Pending(_) => vec![MarkedLine::note("listing the subcollections…".dim())],
             Self::Failed(error) => vec![MarkedLine::note(
-                &format!("the subcollections could not be listed: {error}"),
-                Style::new().red(),
+                format!("the subcollections could not be listed: {error}").red(),
             )],
-            Self::NotListed => vec![MarkedLine::note(
-                "the subcollections were not listed",
-                Style::new().dim(),
-            )],
+            Self::NotListed => vec![MarkedLine::note("the subcollections were not listed".dim())],
         }
     }
 }
@@ -515,27 +496,24 @@ impl PartialDelete {
             "stopped after deleting {deleted} under it; the document stays, with the rest under it"
         );
         match &self.halt {
-            Halt::Stopped => vec![MarkedLine::note(&stopped, Style::new().yellow())],
+            Halt::Stopped => vec![MarkedLine::note(stopped.yellow())],
             Halt::Stale => vec![MarkedLine::note(
-                &format!(
+                format!(
                     "deleted {deleted} under it; the document stays, since it changed after it \
                      was read"
-                ),
-                Style::new().yellow(),
+                )
+                .yellow(),
             )],
             Halt::Failed(error) => vec![
-                MarkedLine::note(&format!("error: {error}"), Style::new().red()),
-                MarkedLine::note(
-                    &format!("deleted {deleted} under it; the document stays"),
-                    Style::new().dim(),
-                ),
+                MarkedLine::note(format!("error: {error}").red()),
+                MarkedLine::note(format!("deleted {deleted} under it; the document stays").dim()),
             ],
             Halt::Abandoned => vec![MarkedLine::note(
-                &format!(
+                format!(
                     "stopped waiting after deleting {deleted} under it; the request in flight may \
                      still delete more, the document among them, and r shows what stays"
-                ),
-                Style::new().yellow(),
+                )
+                .yellow(),
             )],
         }
     }
@@ -610,16 +588,16 @@ struct MarkedLine {
 }
 
 impl MarkedLine {
-    fn note(text: &str, style: Style) -> Self {
+    fn note(text: Span<'_>) -> Self {
         Self {
             marker: "",
-            text: text.to_string(),
-            style,
+            text: text.content.into_owned(),
+            style: text.style,
         }
     }
 
     fn blank() -> Self {
-        Self::note("", Style::new())
+        Self::note(Span::default())
     }
 }
 
@@ -641,14 +619,7 @@ impl<'a> PopupText<'a> {
                 .max()
                 .unwrap_or_default(),
             Self::Hex(bytes) => hex_line_width(bytes.len().min(HEX_BYTES_PER_LINE)),
-            Self::Help(sections) => {
-                let action_column = help_action_column(sections);
-                help_keys(sections)
-                    .map(|key| action_column + Span::from(key.action).width())
-                    .max()
-                    .unwrap_or_default()
-                    .min(HELP_MAX_WIDTH)
-            }
+            Self::Help(sections) => help_width(sections),
             Self::Marked(lines) => lines
                 .iter()
                 .flat_map(|line| {
@@ -670,14 +641,7 @@ impl<'a> PopupText<'a> {
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.max(1);
         match self {
-            Self::Text(text) => text_lines(text)
-                .flat_map(|line| {
-                    textwrap::wrap(&line, width)
-                        .into_iter()
-                        .map(|wrapped| Line::from(wrapped.into_owned()))
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
+            Self::Text(text) => wrapped(text, width).map(Line::from).collect(),
             Self::Hex(bytes) => {
                 let per_line = [HEX_BYTES_PER_LINE, 8, 4]
                     .into_iter()
@@ -693,53 +657,20 @@ impl<'a> PopupText<'a> {
                 .flat_map(|line| {
                     let indent = " ".repeat(Span::from(line.marker).width());
                     let room = width.saturating_sub(indent.len()).max(1);
-                    let mut wrapped: Vec<Line<'static>> = text_lines(&line.text)
-                        .flat_map(|text| {
-                            textwrap::wrap(&text, room)
-                                .into_iter()
-                                .map(Cow::into_owned)
-                                .collect::<Vec<_>>()
-                        })
+                    let mut lines: Vec<Line<'static>> = wrapped(&line.text, room)
                         .enumerate()
                         .map(|(position, text)| {
                             let lead = if position == 0 { line.marker } else { &indent };
                             Line::from(format!("{lead}{text}")).style(line.style)
                         })
                         .collect();
-                    if wrapped.is_empty() {
-                        wrapped.push(Line::from(line.marker).style(line.style));
+                    if lines.is_empty() {
+                        lines.push(Line::from(line.marker).style(line.style));
                     }
-                    wrapped
+                    lines
                 })
                 .collect(),
-            Self::Help(sections) => {
-                let action_column = help_action_column(sections);
-                let indent = " ".repeat(action_column);
-                let options = textwrap::Options::new(width).subsequent_indent(&indent);
-                let mut lines = Vec::new();
-                for (position, section) in sections.iter().enumerate() {
-                    if position > 0 {
-                        lines.push(Line::default());
-                    }
-                    lines.push(Line::from(section.title).bold());
-                    for key in section.keys {
-                        let padding = action_column - HELP_INDENT - Span::from(key.keys).width();
-                        let line = format!(
-                            "{}{}{}{}",
-                            " ".repeat(HELP_INDENT),
-                            key.keys,
-                            " ".repeat(padding),
-                            key.action
-                        );
-                        lines.extend(
-                            textwrap::wrap(&line, &options)
-                                .into_iter()
-                                .map(|wrapped| Line::from(wrapped.into_owned())),
-                        );
-                    }
-                }
-                lines
-            }
+            Self::Help(sections) => help_lines(sections, width),
         }
     }
 }
@@ -756,385 +687,17 @@ fn text_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     })
 }
 
+/// The lines of `text` as a popup shows them, wrapped at words to `width` columns.
+fn wrapped(text: &str, width: usize) -> impl Iterator<Item = String> + '_ {
+    text_lines(text).flat_map(move |line| {
+        textwrap::wrap(&line, width)
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect::<Vec<_>>()
+    })
+}
+
 /// The columns of a line of `count` bytes in hexadecimal, after its offset.
 fn hex_line_width(count: usize) -> usize {
     HEX_OFFSET_WIDTH + 2 + (3 * count).saturating_sub(1)
-}
-
-/// The keys of one place of the browser, and what each does there.
-pub(super) struct HelpSection {
-    title: &'static str,
-    keys: &'static [HelpKey],
-}
-
-struct HelpKey {
-    keys: &'static str,
-    action: &'static str,
-}
-
-const HELP_INDENT: usize = 2;
-
-/// The widest the help gets, so that its longer lines wrap rather than run across a wide
-/// terminal.
-const HELP_MAX_WIDTH: usize = 80;
-
-const LIST_HELP_SECTIONS: &[HelpSection] = &[
-    HelpSection {
-        title: "Lists of databases and collections",
-        keys: &[
-            HelpKey {
-                keys: "↑ ↓  k j",
-                action: "move the cursor",
-            },
-            HelpKey {
-                keys: "PgUp PgDn",
-                action: "move a page",
-            },
-            HelpKey {
-                keys: "Ctrl-U Ctrl-D",
-                action: "move half a page",
-            },
-            HelpKey {
-                keys: "g G  Home End",
-                action: "go to the first or the last row",
-            },
-            HelpKey {
-                keys: "→ l  Enter",
-                action: "open the database or the collection under the cursor",
-            },
-            HelpKey {
-                keys: "← h",
-                action: "from the collections, go up to the databases; the databases are the top",
-            },
-            HelpKey {
-                keys: "Esc  Backspace",
-                action: "drop the narrowing, else as ← h",
-            },
-            HelpKey {
-                keys: "/",
-                action: "narrow the list to the names that contain what is typed, in either case",
-            },
-            HelpKey {
-                keys: "r",
-                action: "list again, keeping the rows until the new ones arrive",
-            },
-            HelpKey {
-                keys: "Ctrl-G",
-                action: "show the whole error of a listing or of an opening that failed",
-            },
-            HelpKey {
-                keys: "?",
-                action: "show these keys",
-            },
-            HelpKey {
-                keys: "Ctrl-C",
-                action: "stop waiting for Firestore, else close the popup, else drop the narrowing being typed, else quit",
-            },
-            HelpKey {
-                keys: "q",
-                action: "quit",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Narrowing",
-        keys: &[
-            HelpKey {
-                keys: "↑ ↓",
-                action: "move through the matches",
-            },
-            HelpKey {
-                keys: "Enter",
-                action: "keep the narrowing and give the keys back to the list",
-            },
-            HelpKey {
-                keys: "Esc",
-                action: "drop the narrowing",
-            },
-            HelpKey {
-                keys: "other keys",
-                action: "edit the text as in the filter editor",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Popup",
-        keys: &[
-            HelpKey {
-                keys: "↑ ↓  k j",
-                action: "scroll a line",
-            },
-            HelpKey {
-                keys: "Esc",
-                action: "close the popup",
-            },
-        ],
-    },
-];
-
-const HELP_SECTIONS: &[HelpSection] = &[
-    HelpSection {
-        title: "Documents and tree",
-        keys: &[
-            HelpKey {
-                keys: "↑ ↓  k j",
-                action: "move the cursor",
-            },
-            HelpKey {
-                keys: "PgUp PgDn",
-                action: "move a page",
-            },
-            HelpKey {
-                keys: "Ctrl-U Ctrl-D",
-                action: "move half a page",
-            },
-            HelpKey {
-                keys: "g G  Home End",
-                action: "go to the first or the last row",
-            },
-            HelpKey {
-                keys: "→ l",
-                action: "open the map, array or subcollection; from the documents, go to the tree",
-            },
-            HelpKey {
-                keys: "Enter",
-                action: "show the value whole, or open what → opens",
-            },
-            HelpKey {
-                keys: "Space",
-                action: "open or close the map, array or subcollections",
-            },
-            HelpKey {
-                keys: "← h",
-                action: "close the map or array, or go to the one it is in; from the top of the tree, go to the documents; from the documents, go up a level",
-            },
-            HelpKey {
-                keys: "Tab",
-                action: "switch between the documents and the tree",
-            },
-            HelpKey {
-                keys: "/",
-                action: "edit the filter",
-            },
-            HelpKey {
-                keys: "f",
-                action: "open the editor with a filter on the value under the cursor, WHERE <path> = <value>",
-            },
-            HelpKey {
-                keys: "y Y",
-                action: "copy the value under the cursor, or its path, to the clipboard",
-            },
-            HelpKey {
-                keys: "e",
-                action: "edit the value under the cursor on one line, or in $VISUAL or $EDITOR when it does not fit, then confirm the change; from the documents, the document",
-            },
-            HelpKey {
-                keys: "E",
-                action: "edit the value in $VISUAL or $EDITOR as tagged JSON",
-            },
-            HelpKey {
-                keys: "d",
-                action: "delete the field under the cursor, or from the documents, the document, once confirmed, and with R every document under it too; an element of an array is not deleted alone",
-            },
-            HelpKey {
-                keys: "a",
-                action: "add a field beside the one under the cursor, or inside the open map under it: its name, its type, then its value; not in an array",
-            },
-            HelpKey {
-                keys: "n",
-                action: "from the documents, create a document in $VISUAL or $EDITOR",
-            },
-            HelpKey {
-                keys: "D",
-                action: "from the documents, copy the document under a new ID",
-            },
-            HelpKey {
-                keys: "r",
-                action: "read the documents again with their filter",
-            },
-            HelpKey {
-                keys: "Esc Backspace",
-                action: "go back up from a subcollection",
-            },
-            HelpKey {
-                keys: "Ctrl-G",
-                action: "show the whole error of a failed filter or listing",
-            },
-            HelpKey {
-                keys: "?",
-                action: "show these keys",
-            },
-            HelpKey {
-                keys: "Ctrl-C",
-                action: "stop waiting for Firestore, else close the popup, the change or the editor, else quit",
-            },
-            HelpKey {
-                keys: "q",
-                action: "quit",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Filter editor",
-        keys: &[
-            HelpKey {
-                keys: "← →  Home End",
-                action: "move the cursor",
-            },
-            HelpKey {
-                keys: "↑ ↓",
-                action: "recall an earlier filter that ran, or a later one",
-            },
-            HelpKey {
-                keys: "Backspace Delete",
-                action: "delete the character before or after the cursor",
-            },
-            HelpKey {
-                keys: "Ctrl-W Ctrl-U",
-                action: "delete the word before the cursor, or everything before it",
-            },
-            HelpKey {
-                keys: "Enter",
-                action: "run the filter",
-            },
-            HelpKey {
-                keys: "Esc",
-                action: "close the editor and keep the filter before",
-            },
-            HelpKey {
-                keys: "Ctrl-G",
-                action: "show the whole error of the filter",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Value editor",
-        keys: &[
-            HelpKey {
-                keys: "Enter",
-                action: "show the change, to confirm it, or the error of a text that does not read as a value of the field's type",
-            },
-            HelpKey {
-                keys: "Esc",
-                action: "close the editor and change nothing",
-            },
-            HelpKey {
-                keys: "other keys",
-                action: "edit the line as in the filter editor",
-            },
-        ],
-    },
-    HelpSection {
-        title: "New field",
-        keys: &[
-            HelpKey {
-                keys: "Enter",
-                action: "go on from the name to the list of types, and from the type to the value",
-            },
-            HelpKey {
-                keys: "↑ ↓  k j",
-                action: "choose the type",
-            },
-            HelpKey {
-                keys: "Esc",
-                action: "drop the field and write nothing",
-            },
-            HelpKey {
-                keys: "other keys",
-                action: "edit the name as in the filter editor",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Confirmation",
-        keys: &[
-            HelpKey {
-                keys: "y",
-                action: "write the change, if the document is still as it was read; else read it again and show the change over it; a new document, if none has its name",
-            },
-            HelpKey {
-                keys: "R",
-                action: "delete the document and every document under it, at any depth: in batches of 500, each after the documents under it, and the document last; only for a document with subcollections",
-            },
-            HelpKey {
-                keys: "e",
-                action: "go back to the editor with the text as it was left",
-            },
-            HelpKey {
-                keys: "n Esc",
-                action: "discard the change",
-            },
-            HelpKey {
-                keys: "Ctrl-C",
-                action: "stop waiting for the write, or stop a delete with R once its batch in flight is answered and, a second time, stop waiting for that batch, else discard the change",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Text from $VISUAL or $EDITOR that does not read",
-        keys: &[
-            HelpKey {
-                keys: "e",
-                action: "open the editor again on the text as it was saved",
-            },
-            HelpKey {
-                keys: "n Esc",
-                action: "discard the change",
-            },
-        ],
-    },
-    HelpSection {
-        title: "Popup",
-        keys: &[
-            HelpKey {
-                keys: "↑ ↓  k j",
-                action: "scroll a line",
-            },
-            HelpKey {
-                keys: "PgUp PgDn",
-                action: "scroll a page",
-            },
-            HelpKey {
-                keys: "Ctrl-U Ctrl-D",
-                action: "scroll half a page",
-            },
-            HelpKey {
-                keys: "g G  Home End",
-                action: "go to the start or the end",
-            },
-            HelpKey {
-                keys: "y Y",
-                action: "copy the value, or its path, to the clipboard",
-            },
-            HelpKey {
-                keys: "e E",
-                action: "edit the value, as e and E do in the tree",
-            },
-            HelpKey {
-                keys: "d",
-                action: "delete the field",
-            },
-            HelpKey {
-                keys: "a",
-                action: "add a field to the map, or beside any other value",
-            },
-            HelpKey {
-                keys: "Esc",
-                action: "close the popup",
-            },
-        ],
-    },
-];
-
-fn help_keys(sections: &'static [HelpSection]) -> impl Iterator<Item = &'static HelpKey> {
-    sections.iter().flat_map(|section| section.keys)
-}
-
-/// The column the actions of the help start at, two after the longest keys.
-fn help_action_column(sections: &'static [HelpSection]) -> usize {
-    let keys = help_keys(sections)
-        .map(|key| Span::from(key.keys).width())
-        .max()
-        .unwrap_or_default();
-    HELP_INDENT + keys + 2
 }

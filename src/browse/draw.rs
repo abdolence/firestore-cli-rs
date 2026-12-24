@@ -1,6 +1,7 @@
 mod collections;
 mod databases;
 mod footer;
+mod help;
 mod list;
 mod order;
 mod popup;
