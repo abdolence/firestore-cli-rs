@@ -41,7 +41,38 @@ impl View<'_> {
                     .apply_to(format!("{{{}}}", cut(&keys)))
                     .to_string()
             }
-            Some(_) => self.scalar(value),
+            Some(ValueType::BooleanValue(flag)) => theme.boolean.apply_to(flag).to_string(),
+            Some(ValueType::IntegerValue(number)) => theme.number.apply_to(number).to_string(),
+            Some(ValueType::DoubleValue(number)) => {
+                theme.number.apply_to(format!("{number:?}")).to_string()
+            }
+            Some(ValueType::TimestampValue(timestamp)) => theme
+                .timestamp
+                .apply_to(TimestampText(timestamp))
+                .to_string(),
+            Some(ValueType::BytesValue(bytes)) => theme
+                .muted
+                .apply_to(counted(bytes.len(), "byte", "bytes"))
+                .to_string(),
+            Some(ValueType::ReferenceValue(name)) => theme
+                .reference
+                .apply_to(FirestoreDb::relative_document_name(
+                    self.documents_path,
+                    name,
+                ))
+                .to_string(),
+            Some(ValueType::GeoPointValue(point)) => theme
+                .number
+                .apply_to(format!("({:?}, {:?})", point.latitude, point.longitude))
+                .to_string(),
+            Some(
+                ValueType::FieldReferenceValue(text) | ValueType::VariableReferenceValue(text),
+            ) => theme.muted.apply_to(text).to_string(),
+            Some(ValueType::FunctionValue(function)) => theme
+                .muted
+                .apply_to(format!("{}(..)", function.name))
+                .to_string(),
+            Some(ValueType::PipelineValue(_)) => theme.muted.apply_to("pipeline").to_string(),
         }
     }
 
@@ -119,48 +150,7 @@ impl View<'_> {
                 out.push_str(&closing);
                 out.push('}');
             }
-            _ => out.push_str(&self.scalar(value)),
-        }
-    }
-
-    fn scalar(&self, value: &Value) -> String {
-        let theme = self.theme;
-        match &value.value_type {
-            None | Some(ValueType::NullValue(_)) => theme.null.apply_to("NULL").to_string(),
-            Some(ValueType::BooleanValue(flag)) => theme.boolean.apply_to(flag).to_string(),
-            Some(ValueType::IntegerValue(number)) => theme.number.apply_to(number).to_string(),
-            Some(ValueType::DoubleValue(number)) => {
-                theme.number.apply_to(format!("{number:?}")).to_string()
-            }
-            Some(ValueType::TimestampValue(timestamp)) => theme
-                .timestamp
-                .apply_to(TimestampText(timestamp))
-                .to_string(),
-            Some(ValueType::StringValue(text)) => theme.string.apply_to(text).to_string(),
-            Some(ValueType::BytesValue(bytes)) => theme
-                .muted
-                .apply_to(counted(bytes.len(), "byte", "bytes"))
-                .to_string(),
-            Some(ValueType::ReferenceValue(name)) => theme
-                .reference
-                .apply_to(FirestoreDb::relative_document_name(
-                    self.documents_path,
-                    name,
-                ))
-                .to_string(),
-            Some(ValueType::GeoPointValue(point)) => theme
-                .number
-                .apply_to(format!("({:?}, {:?})", point.latitude, point.longitude))
-                .to_string(),
-            Some(ValueType::ArrayValue(_) | ValueType::MapValue(_)) => self.compact_value(value),
-            Some(
-                ValueType::FieldReferenceValue(text) | ValueType::VariableReferenceValue(text),
-            ) => theme.muted.apply_to(text).to_string(),
-            Some(ValueType::FunctionValue(function)) => theme
-                .muted
-                .apply_to(format!("{}(..)", function.name))
-                .to_string(),
-            Some(ValueType::PipelineValue(_)) => theme.muted.apply_to("pipeline").to_string(),
+            _ => out.push_str(&self.compact_value(value)),
         }
     }
 

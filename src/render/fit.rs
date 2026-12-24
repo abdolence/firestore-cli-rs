@@ -47,37 +47,34 @@ impl TableText {
     }
 
     pub fn into_table(self) -> Table {
-        self.table(ContentArrangement::Disabled, ROUNDED_BORDERS)
+        self.table(ROUNDED_BORDERS, None)
     }
 
     /// The table within `width` columns, wrapping a cell at its spaces where [`Self::fit_to`]
     /// would cut it, for text that has to stay whole.
     pub fn into_wrapped_table(self, width: usize) -> Table {
-        let mut table = self.table(ContentArrangement::Dynamic, ROUNDED_BORDERS);
-        table.set_width(u16::try_from(width).unwrap_or(u16::MAX));
-        table
+        self.table(ROUNDED_BORDERS, Some(width))
     }
 
     /// The columns separated by space alone. With a `width` a cell wraps inside its column,
     /// breaking a word that is longer than the column, and nothing is cut.
     pub fn into_borderless_table(self, width: Option<usize>) -> Table {
-        let arrangement = match width {
-            Some(_) => ContentArrangement::Dynamic,
-            None => ContentArrangement::Disabled,
-        };
-        let mut table = self.table(arrangement, presets::NOTHING);
-        if let Some(width) = width {
-            table.set_width(u16::try_from(width).unwrap_or(u16::MAX));
-        }
-        table
+        self.table(presets::NOTHING, width)
     }
 
-    fn table(self, arrangement: ContentArrangement, style: TableStyle) -> Table {
+    /// With a `width`, a cell wraps to keep the table within it.
+    fn table(self, style: TableStyle, width: Option<usize>) -> Table {
         let mut table = Table::new();
         table
             .load_style(style)
-            .set_content_arrangement(arrangement)
+            .set_content_arrangement(match width {
+                Some(_) => ContentArrangement::Dynamic,
+                None => ContentArrangement::Disabled,
+            })
             .set_header(self.header.into_iter().map(TableCell::new));
+        if let Some(width) = width {
+            table.set_width(u16::try_from(width).unwrap_or(u16::MAX));
+        }
         for row in self.rows {
             table.add_row(row.into_iter().map(TableCell::new));
         }
