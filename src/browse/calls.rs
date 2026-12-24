@@ -1,6 +1,7 @@
 //! The Firestore calls the browser waits for, and the reads and writes they send.
 
-use super::state::{FilterTail, Message, BROWSE_DOCUMENT_LIMIT};
+use super::filter::FilterTail;
+use super::state::{Message, BROWSE_DOCUMENT_LIMIT};
 use super::write::{RecursiveDelete, RecursiveOutcome, WriteOperation, WriteOutcome};
 use crate::collection_path::CollectionPath;
 use crate::connection::{Connection, DatabaseId, ProjectId};

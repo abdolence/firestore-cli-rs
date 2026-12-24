@@ -1,4 +1,4 @@
-use super::state::FilterTail;
+use super::filter::FilterTail;
 use super::tree::{MaskPath, NodePath};
 use super::write::Change;
 use crate::errors::{FsqError, FsqResult, GeoPointProblem, InvalidValueText, ValueTextProblem};

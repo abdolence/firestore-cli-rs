@@ -1,9 +1,10 @@
 use super::Viewport;
 use crate::browse::editor::{FilterEditor, LineEditor, ValueEditor};
+use crate::browse::filter::FilterTail;
 use crate::browse::narrowing::Narrowing;
 use crate::browse::new_field::{NewField, NewFieldStep};
 use crate::browse::state::{
-    Browser, Copied, EditorChoice, Failure, FilterTail, Load, Mode, Pane, BROWSE_DOCUMENT_LIMIT,
+    Browser, Copied, EditorChoice, Failure, Load, Mode, Pane, BROWSE_DOCUMENT_LIMIT,
 };
 use crate::browse::tree::{FieldParent, Row};
 use crate::browse::write::Edit;
