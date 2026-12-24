@@ -20,18 +20,13 @@ pub struct Collections {
 }
 
 impl Collections {
-    pub fn open(documents_path: &str) -> (Self, Effect) {
-        let (list, request) = NarrowedList::open(None);
+    pub fn open(documents_path: &str, came_from: Option<FirestoreCollectionId>) -> (Self, Effect) {
+        let (list, request) = NarrowedList::open(came_from);
         let collections = Self {
             list,
             documents_path: documents_path.to_string(),
         };
         (collections, Effect::ListRootCollections { request })
-    }
-
-    pub fn coming_from(mut self, collection_id: FirestoreCollectionId) -> Self {
-        self.list = self.list.coming_from(collection_id);
-        self
     }
 
     pub fn list(&self) -> &NarrowedList<FirestoreCollectionId> {
@@ -102,7 +97,7 @@ mod tests {
     }
 
     fn listed(ids: &[&str]) -> Collections {
-        let (mut collections, effect) = Collections::open(DOCUMENTS_PATH);
+        let (mut collections, effect) = Collections::open(DOCUMENTS_PATH, None);
         collections.update(Message::CollectionsListed {
             request: request_of(effect),
             outcome: Ok(collection_ids(ids)),
@@ -125,9 +120,9 @@ mod tests {
 
     #[test]
     fn nothing_opens_while_the_list_is_pending_empty_failed_or_narrowed_to_nothing() {
-        let (mut pending, _) = Collections::open(DOCUMENTS_PATH);
+        let (mut pending, _) = Collections::open(DOCUMENTS_PATH, None);
         let mut empty = listed(&[]);
-        let (mut failed, effect) = Collections::open(DOCUMENTS_PATH);
+        let (mut failed, effect) = Collections::open(DOCUMENTS_PATH, None);
         failed.update(Message::CollectionsListed {
             request: request_of(effect),
             outcome: Err(firestore_error("Missing or insufficient permissions")),

@@ -142,7 +142,7 @@ impl Browser {
                 "stopped reading the document again, and y tries the write again",
                 Style::new().yellow(),
             )],
-            Stage::Asking(Some(Note::Exists)) => vec![MarkedLine::note(
+            Stage::Exists => vec![MarkedLine::note(
                 "nothing was written: a document of this name exists, and e gives the new one \
                  another",
                 Style::new().red(),
@@ -190,7 +190,7 @@ impl Browser {
                 change,
                 Change::Field { value: None, .. } | Change::Document(None)
             );
-            if !self.waits_for_listing() && !edit.exists_already() {
+            if !self.waits_for_listing() && edit.can_write() {
                 hints.push(Hint::new("y", if deletes { "delete" } else { "write" }, 4));
             }
             if self.offers_recursive_delete() {

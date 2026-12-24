@@ -100,7 +100,7 @@ pub async fn run(
             )
         }
         None => {
-            let (list, listing) = Collections::open(documents_path);
+            let (list, listing) = Collections::open(documents_path, None);
             (Page::Collections(list), listing)
         }
     };
@@ -253,9 +253,9 @@ impl Page {
                 (list, listing)
             }
             None => {
-                let (list, listing) = Collections::open(browser.documents_path());
                 let named = browser.level().path().collection_id().clone();
-                (list.coming_from(named), Some(listing))
+                let (list, listing) = Collections::open(browser.documents_path(), Some(named));
+                (list, Some(listing))
             }
         };
         *self = Self::Collections(list);
@@ -306,7 +306,7 @@ impl Page {
                 (browsing, query)
             }
             None => {
-                let (list, listing) = Collections::open(documents_path);
+                let (list, listing) = Collections::open(documents_path, None);
                 (Self::Collections(list), listing)
             }
         };
@@ -1255,7 +1255,8 @@ mod tests {
 
     /// A page of the list of the collections `ids`, listed, with the cursor on the first.
     fn listing_of(ids: &[&str]) -> Page {
-        let (mut list, Effect::ListRootCollections { request }) = Collections::open(DOCUMENTS_PATH)
+        let (mut list, Effect::ListRootCollections { request }) =
+            Collections::open(DOCUMENTS_PATH, None)
         else {
             panic!("no listing")
         };

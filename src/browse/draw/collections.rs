@@ -49,7 +49,7 @@ mod tests {
 
     fn collections(answer: Option<FsqResult<&[&str]>>) -> Collections {
         let (mut collections, Effect::ListRootCollections { request }) =
-            Collections::open(DOCUMENTS_PATH)
+            Collections::open(DOCUMENTS_PATH, None)
         else {
             panic!("no listing")
         };

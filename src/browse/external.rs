@@ -45,17 +45,11 @@ enum Subject {
     NewDocument {
         collection: CollectionPath,
         id: String,
-        template: Template,
+        /// The text the editor of a document without fields first opens with, which saved as it
+        /// is writes nothing. `None` for a copy of another document, which saved as it is writes
+        /// the copy.
+        empty_template: Option<String>,
     },
-}
-
-/// What the editor of a new document first opens with.
-#[derive(Debug)]
-enum Template {
-    /// No fields: this text, which saved as it is writes nothing.
-    Empty(String),
-    /// The fields of another document, which saved as they are write the copy.
-    Copy,
 }
 
 /// The form the external editor shows the value of a field in.
@@ -122,10 +116,7 @@ impl ExternalDraft {
         let subject = Subject::NewDocument {
             collection: collection.clone(),
             id: Uuid::now_v7().to_string(),
-            template: match copied {
-                Some(_) => Template::Copy,
-                None => Template::Empty(text.clone()),
-            },
+            empty_template: copied.is_none().then(|| text.clone()),
         };
         Self::new(subject, text, view)
     }
@@ -183,7 +174,7 @@ impl ExternalDraft {
     pub fn is_untouched_template(&self) -> bool {
         matches!(
             &self.subject,
-            Subject::NewDocument { template: Template::Empty(opened), .. } if *opened == self.text
+            Subject::NewDocument { empty_template: Some(opened), .. } if *opened == self.text
         )
     }
 

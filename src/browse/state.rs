@@ -3184,7 +3184,7 @@ mod tests {
                 .edit()
                 .and_then(Edit::confirmation)
                 .map(Confirmation::stage),
-            Some(Stage::Asking(Some(Note::Exists)))
+            Some(Stage::Exists)
         );
         let again = browser.update(Message::Confirm);
         let reopened = editor_file(browser.update(Message::EditAgain));

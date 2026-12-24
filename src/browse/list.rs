@@ -58,11 +58,6 @@ impl<Row: Named> NarrowedList<Row> {
         (list, request)
     }
 
-    pub fn coming_from(mut self, row: Row) -> Self {
-        self.came_from = Some(row);
-        self
-    }
-
     pub fn came_from(&self) -> Option<&Row> {
         self.came_from.as_ref()
     }

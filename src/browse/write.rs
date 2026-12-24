@@ -116,6 +116,9 @@ pub enum Stage {
     DeletingRecursively(RecursiveProgress),
     /// A recursive delete ended before the document went, and only `n` is left.
     DeletedPartly(PartialDelete),
+    /// A document of the new one's name exists, and nothing was written: only `e` and `n` are
+    /// left.
+    Exists,
     /// Reads the document again, after a write whose precondition did not hold.
     Reading(RequestId),
     Failed(FsqError),
@@ -128,8 +131,6 @@ pub enum Note {
     WriteStopped,
     /// Ctrl-C stopped waiting for the read again, so the change shows over the earlier read.
     ReadStopped,
-    /// A document of the new one's name exists, and nothing was written.
-    Exists,
 }
 
 /// The value a change replaces and the value it writes, of a field or of the document as a map.
@@ -188,13 +189,6 @@ impl Edit {
         matches!(
             self.confirmation().map(Confirmation::change),
             Some(Change::NewDocument { .. })
-        )
-    }
-
-    pub fn exists_already(&self) -> bool {
-        matches!(
-            self.confirmation().map(Confirmation::stage),
-            Some(Stage::Asking(Some(Note::Exists)))
         )
     }
 
@@ -280,7 +274,7 @@ impl Edit {
             self.confirmation().map(Confirmation::stage),
             Some(Stage::Asking(_) | Stage::Failed(_))
         );
-        answered && !self.is_gone() && !self.exists_already()
+        answered && !self.is_gone()
     }
 
     pub fn is_gone(&self) -> bool {
@@ -318,7 +312,7 @@ impl Edit {
         let step = match self.step {
             Step::Confirming(Confirmation {
                 draft: Some(draft),
-                stage: Stage::Asking(_) | Stage::Failed(_),
+                stage: Stage::Asking(_) | Stage::Failed(_) | Stage::Exists,
                 ..
             }) => Step::Editing(draft),
             step => step,
@@ -440,7 +434,7 @@ impl Edit {
     }
 
     pub fn refuse_existing(&mut self) {
-        self.set_stage(Stage::Asking(Some(Note::Exists)));
+        self.set_stage(Stage::Exists);
     }
 
     /// Stops waiting for the write or the read, and asks a recursive delete to stop, which it

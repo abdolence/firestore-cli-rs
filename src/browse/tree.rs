@@ -190,8 +190,9 @@ impl Display for Segment {
 
 /// The columns the name of the element at `index` of an array takes, such as `[12]`.
 fn index_width(index: usize) -> usize {
-    let digits = std::iter::successors(Some(index), |rest| (*rest >= 10).then(|| rest / 10));
-    digits.count() + 2
+    // 0 has no logarithm, and takes one digit as 1 does.
+    let digits = index.checked_ilog10().unwrap_or(0) as usize + 1;
+    digits + 2
 }
 
 /// Whether a row has rows inside it, and whether they show.
