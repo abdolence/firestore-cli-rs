@@ -818,7 +818,7 @@ impl Calls {
                 // Fails only once the browser dropped the receiver, and with it the call.
                 let _ = counts.unbounded_send(deleted);
             };
-            Ok(delete.run(&db, &stopped, count).await)
+            delete.run(&db, &stopped, count).await
         });
         self.recursive = Some(RecursiveCall {
             call,
